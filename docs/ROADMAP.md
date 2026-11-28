@@ -14,12 +14,12 @@ Each milestone ends in a deterministic, real-silicon verification gate. No miles
 - **Exit Gate (Passed):** `xcodegen generate` succeeds cleanly; `UpcelloMac`, `UpcelloCLI`, and `UpcelloiOS` (`generic/platform=iOS`) compile in Swift 6 `Release` with `-Werror` and `SWIFT_STRICT_MEMORY_SAFETY = YES`; offline `metal -std=metal4.1` builds `UpcelloSmokeKernels.metallib`; live Apple M6 GPU tests verify bit-exact `W8A8`, Dual-Scale `W4A16-BF16(UE8M0 blk-32)`, and exact `erf` GELU.
 
 ## M1 — Offline Model Packer (`tools/model-packer/`) & Golden Parity Oracle
-- [ ] Build reproducible Python packer ingesting a pinned commit of `kandinskylab/Kandinsky-ImageSR-2.0`
-- [ ] Implement bit-exact offline AdaLN + `xattn_bias_table` pre-baking (`-2.316 GB`, `68.49 MB` FP32 tables) & prune dead `encoder.conv_out[16..31]`
-- [ ] Export PyTorch BF16 golden dumps (per-stage tensors & `1024²` outputs across `×2` / `×4`, Creativity `0, 4, 8`, and edge-padded non-square inputs)
-- [ ] Implement `UPCM` v1 `.upcello` serializer (`16 KiB` block-slab alignment, `128 B` tensor/scale alignment, `HWIO` VAE weights, fused `[7680, 2560]` QKV, 16 MiB chunk SHA-256 table)
-- [ ] Calibrate SmoothQuant + Dual-Scale `UE8M0` + per-channel FP32 fine scales for `Compact` (`2.56 GB`) and `Studio` (`4.18 GB`), plus evaluate Hadamard unscaled `W4A8` candidate on mobile bulk blocks (`3..46`)
-- [ ] Publish verified containers + pinned `config/model-catalog.json` to `huggingface.co/PowerBeef/Upcello-Models`
+- [x] Build reproducible Python packer (`tools/model-packer/`) ingesting a pinned commit of `kandinskylab/Kandinsky-ImageSR-2.0`
+- [x] Implement bit-exact offline AdaLN + `xattn_bias_table` pre-baking (`-2.316 GB`, `68.49 MB` FP32 tables, `0.0` diff verified) & prune dead `encoder.conv_out[16..31]`
+- [x] Implement `UPCM` v1 `.upcello` streaming serializer (`16 KiB` slab & multi-plane `Int4` alignment, `128 B` tensor/scale alignment, `HWIO` VAE weights, fused QKV, `16 MiB` chunk SHA-256 table) + Swift/ObjC++ zero-copy `mmap` reader (`UPCMModelContainer`)
+- [x] Verify cross-language Python → `.upcello` → zero-copy `mmap` → `MTLTensorBufferAttachments` → live Apple M6 GPU matmul parity (`maxErr = 0.0` for both `W8A8` and Dual-Scale `W4A16-BF16(UE8M0)` under `MTL_DEBUG_LAYER=1`)
+- [ ] Run packer on full `10.42 GB` upstream `kandinskylab/Kandinsky-ImageSR-2.0` checkpoint, export PyTorch BF16 golden tile dumps, and verify real-weight PSNR/SSIM gates (`Studio W8A8 ≥ 49 dB`, `Compact ≥ 44 dB`, plus Hadamard `W4A8` eval)
+- [ ] Publish verified containers + pinned `config/model-catalog.json` to `huggingface.co/PowerBeef02/Upcello-Models`
 - **Exit Gate:** Pre-baked PyTorch matches raw HF with `0.000000` max error; `Studio W8A8 ≥ 49 dB PSNR / ≥ 0.995 SSIM`; `Compact ≥ 44 dB PSNR / ≥ 0.985 SSIM` across diverse SR torture patches (hair, skin, typography, architecture, HDR highlights).
 
 ## M2 — Custom Metal 4.1 Inference Engine (`Packages/UpcelloRuntime`)

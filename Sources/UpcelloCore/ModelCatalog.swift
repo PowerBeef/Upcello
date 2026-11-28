@@ -17,7 +17,7 @@ public struct ModelCatalogEntry: Codable, Equatable, Identifiable, Sendable {
 }
 
 public enum ModelCatalog {
-    public static let hostingRepo = "PowerBeef/Upcello-Models"
+    public static let hostingRepo = "PowerBeef02/Upcello-Models"
 
     public static let entries: [ModelCatalogEntry] = [
         ModelCatalogEntry(

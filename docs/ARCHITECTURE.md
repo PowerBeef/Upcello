@@ -100,7 +100,7 @@ graph TD
 - **iOS / iPadOS 27.0+:** `device.supportsFamily(.apple10) && physicalMemory >= 12 GiB` (iPhone 17 Pro, iPhone 17 Pro Max, iPhone Air, M5+ iPad Pro).
 - Devices below the floor (`Apple9` / M4 / A18 Pro or `< 12 GB` RAM) present `UnsupportedDeviceView` immediately without loading shaders or downloading models.
 
-### Canonical Pre-Baked Model Catalog (`huggingface.co/PowerBeef/Upcello-Models`)
+### Canonical Pre-Baked Model Catalog (`huggingface.co/PowerBeef02/Upcello-Models`)
 
 Reproducible offline packaging via `tools/model-packer/` turns a pinned upstream commit of `kandinskylab/Kandinsky-ImageSR-2.0` (`10.42 GB` raw) into 3 immutable, chunk-SHA-256-verified `.upcello` (`UPCM` v1) containers:
 

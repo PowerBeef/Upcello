@@ -44,7 +44,7 @@
     "upstreamLicense": "MIT",
     "vaeSource": "black-forest-labs/FLUX.1-schnell",
     "vaeLicense": "Apache-2.0",
-    "packagedHostRepo": "PowerBeef/Upcello-Models",
+    "packagedHostRepo": "PowerBeef02/Upcello-Models",
     "containerFormat": "UPCM-v1",
     "tileSizePx": 1024,
     "tileOverlap": 0.25,

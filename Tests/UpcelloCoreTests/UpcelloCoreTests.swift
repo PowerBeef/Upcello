@@ -85,8 +85,9 @@ struct UpcelloCoreTests {
         #expect(critical.shouldPauseAtTileBoundary)
     }
 
-    @Test("ModelCatalog exposes 3 canonical pre-baked tiers on PowerBeef/Upcello-Models")
+    @Test("ModelCatalog exposes 3 canonical pre-baked tiers on PowerBeef02/Upcello-Models")
     func modelCatalogEntries() {
+        #expect(ModelCatalog.hostingRepo == "PowerBeef02/Upcello-Models")
         #expect(ModelCatalog.entries.count == 3)
         #expect(ModelCatalog.entry(for: .compact).activationHeapMiB == 512)
         #expect(ModelCatalog.entry(for: .studio).activationHeapMiB == 768)

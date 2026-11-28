@@ -136,6 +136,54 @@ public enum UpcelloCLIRunner {
                 return 1
             }
 
+        case "verify-upcm":
+            guard args.count >= 2 else {
+                writeStderr("Usage: upcello verify-upcm <file.upcello> [--w8 <tensor>] [--w4 <tensor>] [--json]\n")
+                return 2
+            }
+            let fileURL = URL(fileURLWithPath: args[1])
+            func flagValue(_ name: String) -> String? {
+                guard let idx = args.firstIndex(of: name), idx + 1 < args.count else { return nil }
+                return args[idx + 1]
+            }
+            do {
+                let container = try UPCMModelContainer.inspect(at: fileURL)
+                let w8 = flagValue("--w8")
+                let w4 = flagValue("--w4")
+                if w8 != nil || w4 != nil {
+                    let report = try UPCMModelContainer.verifyGPURoundtrip(
+                        fileURL: fileURL,
+                        w8a8TensorName: w8,
+                        w4a16TensorName: w4
+                    )
+                    if wantJSON {
+                        emitJSON(CLIEnvelope(ok: report.succeeded, command: "verify-upcm", result: report, error: report.errorMessage))
+                    } else {
+                        print("UPCM v1 GPU Roundtrip: \(report.succeeded ? "PASS" : "FAIL")")
+                        print("  Catalog: \(container.manifest.catalogID) · \(container.manifest.tensors.count) tensors · \(container.manifest.slabs.count) slabs")
+                        print("  W8A8 zero-copy mmap: \(report.w8a8Passed) (maxErr=\(report.w8a8MaxAbsError))")
+                        print("  W4A16(UE8M0) zero-copy mmap: \(report.w4a16Passed) (maxErr=\(report.w4a16MaxAbsError))")
+                        if let err = report.errorMessage { print("  Error: \(err)") }
+                    }
+                    return report.succeeded ? 0 : 1
+                } else {
+                    if wantJSON {
+                        emitJSON(CLIEnvelope(ok: true, command: "verify-upcm", result: container.manifest))
+                    } else {
+                        print("UPCM v1 Header & Alignment: PASS")
+                        print("  Catalog: \(container.manifest.catalogID) · \(container.totalFileBytes) bytes · \(container.manifest.tensors.count) tensors · \(container.manifest.slabs.count) slabs")
+                    }
+                    return 0
+                }
+            } catch {
+                if wantJSON {
+                    emitJSON(CLIEnvelope<UPCMRoundtripReport>(ok: false, command: "verify-upcm", result: nil, error: error.localizedDescription))
+                } else {
+                    writeStderr("upcello verify-upcm error: \(error.localizedDescription)\n")
+                }
+                return 1
+            }
+
         case "--help", "-h", "help":
             printUsage()
             return 0
@@ -157,9 +205,10 @@ public enum UpcelloCLIRunner {
         upcello \(productVersion) — local AI image super-resolution for Apple Silicon (Metal 4.1)
 
         Commands:
-          doctor [--json]           Verify Apple10 + Metal 4.1 hardware floor and memory tier
-          smoke [--bench] [--json]  Compile and run live MSL 4.1 W8A8 & W4A16(UE8M0) GPU checks
-          version [--json]          Print CLI version
+          doctor [--json]                              Verify Apple10 + Metal 4.1 hardware floor and memory tier
+          smoke [--bench] [--json]                     Compile and run live MSL 4.1 W8A8 & W4A16(UE8M0) GPU checks
+          verify-upcm <file> [--w8 T] [--w4 T] [--json] Verify UPCM v1 container & zero-copy GPU matmul parity
+          version [--json]                             Print CLI version
         """)
     }
 

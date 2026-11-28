@@ -34,11 +34,29 @@ typedef struct {
     char errorMessage[512];
 } UpcelloMetal4SmokeReport;
 
+typedef struct {
+    bool succeeded;
+    bool w8a8Passed;
+    bool w4a16Passed;
+    double w8a8MaxAbsError;
+    double w4a16MaxAbsError;
+    char errorMessage[512];
+} UpcelloUPCMRoundtripReport;
+
 UpcelloHardwareProbeResult upcello_probe_hardware(void);
 
 UpcelloMetal4SmokeReport upcello_run_metal4_smoke(
     const char *mslSourceUTF8,
     bool runBenchmarks
+);
+
+/// Verifies zero-copy mmap -> MTLDevice.newBufferWithBytesNoCopy -> MTLTensorBufferAttachments
+/// directly against a Python-packed UPCM v1 `.upcello` file on the live Metal 4.1 GPU.
+UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
+    const char *upcmFilePathUTF8,
+    const char *mslSourceUTF8,
+    const char *w8a8TensorNameUTF8,
+    const char *w4a16TensorNameUTF8
 );
 
 #ifdef __cplusplus

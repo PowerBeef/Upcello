@@ -34,6 +34,8 @@ golden-dumps/
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+*.egg-info/
 
 # Misc & local tooling
 *.orig
