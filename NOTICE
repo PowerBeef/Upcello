@@ -1,0 +1,16 @@
+Upcello
+Copyright 2026 Patrice Déry
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Upcello downloads and executes pre-baked model containers derived from the
+following open-weight upstream models (never bundled inside the app binary):
+
+  Kandinsky-ImageSR-2.0 — Kandinsky Lab
+  Licensed under the MIT License
+  https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0
+  https://github.com/kandinskylab/kandinsky-image-sr
+
+  FLUX.1-schnell AutoencoderKL (VAE) — Black Forest Labs
+  Licensed under the Apache License, Version 2.0
+  https://huggingface.co/black-forest-labs/FLUX.1-schnell

@@ -1,0 +1,42 @@
+# Xcode
+.DS_Store
+build/
+DerivedData/
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+xcuserdata/
+*.xccheckout
+*.moved-aside
+*.xcuserstate
+*.xcscmblueprint
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Model artifacts & large local weights (never commit)
+*.upcello
+*.safetensors
+*.mlmodelc
+*.mlpackage
+*.metallib
+*.metalarchive
+Models/
+golden-dumps/
+
+# Python tooling (tools/model-packer)
+.venv/
+__pycache__/
+*.pyc
+
+# Misc & local tooling
+*.orig
+.mobilebuildmcp/config.yaml
+.playwright-mcp/
+buildServer.json

@@ -1,0 +1,86 @@
+{
+  "productName": "Upcello",
+  "cliName": "upcello",
+  "family": "ello",
+  "siblings": [
+    "https://github.com/PowerBeef/Vocello",
+    "https://github.com/PowerBeef/Agello"
+  ],
+  "license": "Apache-2.0",
+  "version": "0.1.0-plan",
+  "status": "architecture-plan",
+  "platforms": {
+    "macOS": {
+      "minimumVersion": "27.0",
+      "gpuFamily": "MTLGPUFamilyApple10",
+      "hardwareFloor": "Apple M5",
+      "minimumMemoryGiB": 16,
+      "bundleIdentifier": "com.patricedery.upcello.mac",
+      "cliBundleIdentifier": "com.patricedery.upcello.cli",
+      "distribution": "direct-dmg-sparkle"
+    },
+    "iOS": {
+      "minimumVersion": "27.0",
+      "gpuFamily": "MTLGPUFamilyApple10",
+      "hardwareFloor": "Apple A19 Pro / Apple M5",
+      "minimumMemoryGiB": 12,
+      "targetedDeviceFamily": "1,2",
+      "bundleIdentifier": "com.patricedery.upcello",
+      "appGroup": "group.com.patricedery.upcello",
+      "distribution": "app-store-testflight"
+    }
+  },
+  "brand": {
+    "primaryAccentName": "prism",
+    "primaryAccentHex": "#7AC4BA",
+    "canvasHex": "#161823",
+    "canvasBottomHex": "#0A0B0E",
+    "stageHex": "#1C1E26",
+    "cardHex": "#0D0E12",
+    "textPrimaryHex": "#F2F0EB"
+  },
+  "model": {
+    "upstreamRepo": "kandinskylab/Kandinsky-ImageSR-2.0",
+    "upstreamLicense": "MIT",
+    "vaeSource": "black-forest-labs/FLUX.1-schnell",
+    "vaeLicense": "Apache-2.0",
+    "packagedHostRepo": "PowerBeef/Upcello-Models",
+    "containerFormat": "UPCM-v1",
+    "tileSizePx": 1024,
+    "tileOverlap": 0.25,
+    "maxOutputSidePx": 8192,
+    "scales": [2, 4],
+    "creativityRange": [0, 8],
+    "defaultCreativity": 4,
+    "bakedTimestepCount": 19,
+    "tiers": [
+      {
+        "id": "kandinsky-sr2-compact",
+        "displayName": "Compact",
+        "defaultFor": ["iOS-12GB", "iPadOS-12GB"],
+        "quantization": "Blocks 3..46 Dual-Scale W4A16-BF16 (UE8M0 blk-32); Blocks 0..2, 47..49 W8A8; FP32 tables; BF16 VAE",
+        "downloadSizeGB": 2.56,
+        "activationHeapMiB": 512,
+        "peakAppRAMGiB": 3.31
+      },
+      {
+        "id": "kandinsky-sr2-studio",
+        "displayName": "Studio",
+        "defaultFor": ["macOS-16GB+", "iPadOS-16GB+"],
+        "quantization": "All 50 blocks unscaled W8A8 (int8 x int8 -> int32, SmoothQuant + FP32 epilogue); FP32 tables; BF16 VAE",
+        "downloadSizeGB": 4.18,
+        "activationHeapMiB": 768,
+        "peakAppRAMGiB": 5.10
+      },
+      {
+        "id": "kandinsky-sr2-reference",
+        "displayName": "Reference",
+        "defaultFor": ["macOS-optional-pro"],
+        "quantization": "Pre-baked BF16 lossless; FP32 tables; BF16 VAE",
+        "downloadSizeGB": 8.10,
+        "activationHeapMiB": 768,
+        "peakAppRAMGiB": 8.78
+      }
+    ]
+  }
+}
