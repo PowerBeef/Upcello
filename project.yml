@@ -1,0 +1,299 @@
+name: Upcello
+options:
+  bundleIdPrefix: com.patricedery.upcello
+  deploymentTarget:
+    macOS: "27.0"
+    iOS: "27.0"
+  xcodeVersion: "27.0"
+  generateEmptyDirectories: true
+  createIntermediateGroups: true
+
+# Single shippable Release configuration (matching Vocello & Guideline 2.5.19 discipline).
+# Local scripts override UPCELLO_OWNED_* for fast -Onone dev/test builds while keeping packages optimized.
+configs:
+  Release: release
+
+settings:
+  base:
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+    STRING_CATALOG_GENERATE_SYMBOLS: YES
+    SWIFT_VERSION: "6"
+    SWIFT_STRICT_MEMORY_SAFETY: YES
+    SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY: YES
+    SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT: YES
+    SWIFT_UPCOMING_FEATURE_INFER_ISOLATED_CONFORMANCES: YES
+    UPCELLO_OWNED_SWIFT_OPTIMIZATION: "-O"
+    UPCELLO_OWNED_SWIFT_COMPILATION_MODE: wholemodule
+    UPCELLO_OWNED_GCC_OPTIMIZATION: s
+    UPCELLO_OWNED_TESTABILITY: NO
+    SWIFT_OPTIMIZATION_LEVEL: $(UPCELLO_OWNED_SWIFT_OPTIMIZATION)
+    SWIFT_COMPILATION_MODE: $(UPCELLO_OWNED_SWIFT_COMPILATION_MODE)
+    GCC_OPTIMIZATION_LEVEL: $(UPCELLO_OWNED_GCC_OPTIMIZATION)
+    ENABLE_TESTABILITY: $(UPCELLO_OWNED_TESTABILITY)
+
+packages:
+  UpcelloRuntime:
+    path: Packages/UpcelloRuntime
+
+schemes:
+  UpcelloMac:
+    build:
+      targets:
+        UpcelloMac: all
+    run:
+      config: Release
+    test:
+      config: Release
+      targets:
+        - UpcelloCoreTests
+    profile:
+      config: Release
+    analyze:
+      config: Release
+    archive:
+      config: Release
+
+  UpcelloiOS:
+    build:
+      targets:
+        UpcelloiOS: all
+    run:
+      config: Release
+    test:
+      config: Release
+      targets: []
+    profile:
+      config: Release
+    analyze:
+      config: Release
+    archive:
+      config: Release
+
+  UpcelloCLI:
+    build:
+      targets:
+        UpcelloCLI: all
+    run:
+      config: Release
+    test:
+      config: Release
+      targets:
+        - UpcelloCoreTests
+    profile:
+      config: Release
+    analyze:
+      config: Release
+    archive:
+      config: Release
+
+targets:
+  UpcelloPolicies:
+    type: framework.static
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - path: Sources/UpcelloPolicies
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.policies
+        PRODUCT_NAME: UpcelloPolicies
+        PRODUCT_MODULE_NAME: UpcelloPolicies
+        SWIFT_VERSION: "6"
+        MACOSX_DEPLOYMENT_TARGET: "27.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+        GENERATE_INFOPLIST_FILE: YES
+
+  UpcelloCore:
+    type: framework.static
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - path: Sources/UpcelloCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.core
+        PRODUCT_NAME: UpcelloCore
+        PRODUCT_MODULE_NAME: UpcelloCore
+        SWIFT_VERSION: "6"
+        MACOSX_DEPLOYMENT_TARGET: "27.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+        GENERATE_INFOPLIST_FILE: YES
+        OTHER_SWIFT_FLAGS: "$(inherited) $(UPCELLO_INTERNAL_DIAGNOSTICS_SWIFT_FLAG)"
+    dependencies:
+      - target: UpcelloPolicies
+      - package: UpcelloRuntime
+        product: UpcelloEngine
+
+  UpcelloUI:
+    type: framework.static
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - path: Sources/UpcelloUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.ui
+        PRODUCT_NAME: UpcelloUI
+        PRODUCT_MODULE_NAME: UpcelloUI
+        SWIFT_VERSION: "6"
+        MACOSX_DEPLOYMENT_TARGET: "27.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: UpcelloCore
+      - target: UpcelloPolicies
+      - package: UpcelloRuntime
+        product: UpcelloEngine
+
+  UpcelloDesktopCore:
+    type: framework.static
+    platform: macOS
+    sources:
+      - path: Sources/UpcelloDesktopCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.desktop-core
+        PRODUCT_NAME: UpcelloDesktopCore
+        PRODUCT_MODULE_NAME: UpcelloDesktopCore
+        SWIFT_VERSION: "6"
+        MACOSX_DEPLOYMENT_TARGET: "27.0"
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: UpcelloCore
+      - target: UpcelloPolicies
+      - package: UpcelloRuntime
+        product: UpcelloEngine
+
+  UpcelloCLICore:
+    type: framework.static
+    platform: macOS
+    sources:
+      - path: Sources/UpcelloCLICore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.cli-core
+        PRODUCT_NAME: UpcelloCLICore
+        PRODUCT_MODULE_NAME: UpcelloCLICore
+        SWIFT_VERSION: "6"
+        MACOSX_DEPLOYMENT_TARGET: "27.0"
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: UpcelloDesktopCore
+      - target: UpcelloCore
+      - target: UpcelloPolicies
+      - package: UpcelloRuntime
+        product: UpcelloEngine
+
+  UpcelloCLI:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Sources/UpcelloCLI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.cli
+        PRODUCT_NAME: upcello
+        PRODUCT_MODULE_NAME: UpcelloCLI
+        SWIFT_VERSION: "6"
+        MACOSX_DEPLOYMENT_TARGET: "27.0"
+        GENERATE_INFOPLIST_FILE: YES
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        INFOPLIST_KEY_CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        INFOPLIST_KEY_CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CODE_SIGN_IDENTITY: "-"
+    dependencies:
+      - target: UpcelloCLICore
+      - target: UpcelloDesktopCore
+      - target: UpcelloCore
+      - target: UpcelloPolicies
+      - package: UpcelloRuntime
+        product: UpcelloEngine
+
+  UpcelloMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/UpcelloMac
+        excludes:
+          - Info.plist
+          - UpcelloMac.entitlements
+      - path: Sources/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.mac
+        PRODUCT_NAME: Upcello
+        WRAPPER_NAME: Upcello.app
+        PRODUCT_MODULE_NAME: UpcelloMac
+        SWIFT_VERSION: "6"
+        MACOSX_DEPLOYMENT_TARGET: "27.0"
+        INFOPLIST_FILE: Sources/UpcelloMac/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/UpcelloMac/UpcelloMac.entitlements
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: YES
+        COMBINE_HIDPI_IMAGES: YES
+    dependencies:
+      - target: UpcelloUI
+      - target: UpcelloCore
+      - target: UpcelloDesktopCore
+      - target: UpcelloPolicies
+      - package: UpcelloRuntime
+        product: UpcelloEngine
+
+  UpcelloiOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/UpcelloiOS
+        excludes:
+          - Info.plist
+          - UpcelloiOS.entitlements
+          - UpcelloiOSRelease.entitlements
+      - path: Sources/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello
+        PRODUCT_NAME: Upcello
+        PRODUCT_MODULE_NAME: UpcelloiOS
+        EXECUTABLE_NAME: Upcello
+        SWIFT_VERSION: "6"
+        IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Sources/UpcelloiOS/Info.plist
+        UPCELLO_IOS_APP_ENTITLEMENTS: Sources/UpcelloiOS/UpcelloiOS.entitlements
+        CODE_SIGN_ENTITLEMENTS: $(UPCELLO_IOS_APP_ENTITLEMENTS)
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: $(UPCELLO_DEVELOPMENT_TEAM)
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        OTHER_SWIFT_FLAGS: "$(inherited) $(UPCELLO_INTERNAL_DIAGNOSTICS_SWIFT_FLAG)"
+    dependencies:
+      - target: UpcelloUI
+      - target: UpcelloCore
+      - target: UpcelloPolicies
+      - package: UpcelloRuntime
+        product: UpcelloEngine
+
+  UpcelloCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/UpcelloCoreTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.core.tests
+        PRODUCT_NAME: UpcelloCoreTests
+        PRODUCT_MODULE_NAME: UpcelloCoreTests
+        SWIFT_VERSION: "6"
+        MACOSX_DEPLOYMENT_TARGET: "27.0"
+        CODE_SIGN_IDENTITY: "-"
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: UpcelloPolicies
+      - target: UpcelloCore
+      - target: UpcelloUI
+      - target: UpcelloDesktopCore
+      - target: UpcelloCLICore
+      - package: UpcelloRuntime
+        product: UpcelloEngine

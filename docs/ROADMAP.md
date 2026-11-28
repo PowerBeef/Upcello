@@ -9,9 +9,9 @@ Each milestone ends in a deterministic, real-silicon verification gate. No miles
 - [x] Complete Metal 4.1 + ANE runtime architecture & live Apple M6 MSL 4.1 verification (`docs/RUNTIME_ENGINE.md`)
 - [x] Complete `-ello` family DNA audit & UI/UX blueprint (`docs/DESIGN_SYSTEM.md`)
 - [x] Create `PowerBeef/Upcello` repository with Apache-2.0 `LICENSE`, `NOTICE`, `AGENTS.md`, `config/public-product-facts.json`, and `docs/`
-- [ ] Install Metal 4.1 compiler toolchain on dev Mac (`xcodebuild -downloadComponent MetalToolchain`)
-- [ ] Author `project.yml` (XcodeGen, single `Release` config, Swift 6 strict memory safety) + `Packages/UpcelloRuntime/Package.swift` + `scripts/dev.sh`
-- **Exit Gate:** `xcodegen generate` succeeds cleanly; all targets compile empty skeletons in Swift 6 `Release` with `-Werror`; `xcrun metal -std=metal4.1` compiles a live `mpp::tensor_ops::matmul2d` smoke kernel.
+- [x] Install Metal 4.1 compiler toolchain on dev Mac (`xcodebuild -downloadComponent MetalToolchain` → `27B47`)
+- [x] Author `project.yml` (XcodeGen, single `Release` config, Swift 6 strict memory safety) + `Packages/UpcelloRuntime/Package.swift` + `scripts/dev.sh`
+- **Exit Gate (Passed):** `xcodegen generate` succeeds cleanly; `UpcelloMac`, `UpcelloCLI`, and `UpcelloiOS` (`generic/platform=iOS`) compile in Swift 6 `Release` with `-Werror` and `SWIFT_STRICT_MEMORY_SAFETY = YES`; offline `metal -std=metal4.1` builds `UpcelloSmokeKernels.metallib`; live Apple M6 GPU tests verify bit-exact `W8A8`, Dual-Scale `W4A16-BF16(UE8M0 blk-32)`, and exact `erf` GELU.
 
 ## M1 — Offline Model Packer (`tools/model-packer/`) & Golden Parity Oracle
 - [ ] Build reproducible Python packer ingesting a pinned commit of `kandinskylab/Kandinsky-ImageSR-2.0`

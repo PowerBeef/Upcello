@@ -1,0 +1,100 @@
+import Foundation
+
+public enum UpscaleFactor: Int, Codable, Sendable, CaseIterable {
+    case x2 = 2
+    case x4 = 4
+
+    public var lqTileSize: Int {
+        switch self {
+        case .x2: 512
+        case .x4: 256
+        }
+    }
+
+    public var lqTileStride: Int {
+        switch self {
+        case .x2: 384
+        case .x4: 192
+        }
+    }
+}
+
+public enum ComputeTier: String, Codable, Sendable, CaseIterable {
+    case compact = "kandinsky-sr2-compact"
+    case studio = "kandinsky-sr2-studio"
+    case reference = "kandinsky-sr2-reference"
+
+    public var displayName: String {
+        switch self {
+        case .compact: "Compact"
+        case .studio: "Studio"
+        case .reference: "Reference"
+        }
+    }
+
+    public var downloadSizeGB: Double {
+        switch self {
+        case .compact: 2.56
+        case .studio: 4.18
+        case .reference: 8.10
+        }
+    }
+
+    public var activationHeapMiB: Int {
+        switch self {
+        case .compact: 512
+        case .studio, .reference: 768
+        }
+    }
+}
+
+public struct CreativityLevel: RawRepresentable, Hashable, Codable, Sendable {
+    public let rawValue: Int
+
+    public static let minimum = CreativityLevel(clamping: 0)
+    public static let balanced = CreativityLevel(clamping: 4)
+    public static let maximum = CreativityLevel(clamping: 8)
+
+    /// All 19 fixed timesteps baked into `kandinskylab/Kandinsky-ImageSR-2.0`.
+    public static let bakedTimesteps: [Float] = [
+        0.0700, 0.0860, 0.1000, 0.1180, 0.1340, 0.1500, 0.1700, 0.1800, 0.1885, 0.2070,
+        0.2100, 0.2255, 0.2440, 0.2700, 0.2780, 0.3000, 0.3120, 0.3460, 0.3800,
+    ]
+
+    private static let x2BakedIndices = [0, 1, 3, 4, 5, 7, 10, 13, 15]
+    private static let x4BakedIndices = [6, 8, 9, 11, 12, 14, 16, 17, 18]
+
+    public init?(rawValue: Int) {
+        guard (0...8).contains(rawValue) else { return nil }
+        self.rawValue = rawValue
+    }
+
+    public init(clamping value: Int) {
+        self.rawValue = min(max(value, 0), 8)
+    }
+
+    public var semanticLabel: String {
+        switch rawValue {
+        case 0: "Faithful"
+        case 1: "Crisp"
+        case 2: "Clean"
+        case 3: "Natural"
+        case 4: "Balanced"
+        case 5: "Detailed"
+        case 6: "Rich"
+        case 7: "Textured"
+        default: "Reimagined"
+        }
+    }
+
+    public func bakedIndex(for scale: UpscaleFactor) -> Int {
+        switch scale {
+        case .x2: Self.x2BakedIndices[rawValue]
+        case .x4: Self.x4BakedIndices[rawValue]
+        }
+    }
+
+    public func timestep(for scale: UpscaleFactor) -> Float {
+        Self.bakedTimesteps[bakedIndex(for: scale)]
+    }
+}

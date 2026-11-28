@@ -1,0 +1,4 @@
+module CUpcelloMetal4 {
+    header "CUpcelloMetal4.h"
+    export *
+}
