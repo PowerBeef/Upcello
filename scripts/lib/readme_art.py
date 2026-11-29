@@ -1022,25 +1022,30 @@ def alternatives_comparison(measured: Measured, *, narrow: bool = False) -> str:
 
 def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
     width = NARROW if narrow else WIDE
-    height = 436 if narrow else 382
+    row_count = len(measured.tiers)
+    top = 162.0 if narrow else 164.0
+    row_step = 78.0 if narrow else 60.0
+    bar_h = 22.0
+    bottom = top + (row_count - 1) * row_step + bar_h + 14.0
+    height = bottom + (82.0 if narrow else 72.0)
     margin = 24.0 if narrow else 36.0
-    defs, background = card(width, height, glows=((88, 0, 460, PRISM, 0.10),))
+    defs, background = card(width, height, glows=((88, 0, 460, PRISM, 0.10), (width - 80, height, 340, GOLD, 0.08)))
     body = [
         background,
-        text(margin, 46, "STAGE BREAKDOWN BY MODEL TIER", size=11.5 if narrow else 12, fill=MUTED, weight=600, spacing=1.3),
+        text(margin, 46, "STAGE BREAKDOWN BY MODEL TIER & SILICON", size=11.0 if narrow else 12, fill=MUTED, weight=600, spacing=1.2 if narrow else 1.3),
         text(
             margin,
             80,
-            "Sub-5s tiles on Studio" if narrow else "Every tier finishes a 1024² tile in 4.5 to 7.2 seconds",
-            size=22 if narrow else 26,
+            "4.7 s on Mac, 11.2 s on iPhone" if narrow else "4.5 to 7.2 s on Mac M6, 10.5 to 11.2 s on iPhone 17 Pro",
+            size=20.5 if narrow else 23.5,
             weight=600,
             family=DISPLAY,
         ),
         text(
             margin,
             104,
-            "VAE Encode + 50-Block DiT + VAE Decode (s)" if narrow else "Mean GPU seconds per 1024 × 1024 tile on Apple M6, 16 GB (Release, lower is faster)",
-            size=12.5 if narrow else 14.2,
+            "VAE Encode + 50-Block DiT + VAE Decode (s)" if narrow else "Mean GPU seconds per 1024 × 1024 tile (Apple M6 16 GB & iPhone 17 Pro 12 GB, lower is faster)",
+            size=12.2 if narrow else 13.8,
             fill=SECONDARY,
         ),
     ]
@@ -1053,19 +1058,14 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
         body.append(text(lx + 16, ly, lab, size=11.5, fill=SECONDARY, weight=600))
         lx += text_width(lab, 11.5, bold=True) + (28 if narrow else 36)
 
-    x0 = margin + (88.0 if narrow else 156.0)
-    x1 = width - margin - (78.0 if narrow else 242.0)
-    max_s = 8.5
+    x0 = margin + (98.0 if narrow else 166.0)
+    x1 = width - margin - (74.0 if narrow else 244.0)
+    max_s = 12.0
 
     def x_for(sec: float) -> float:
         return x0 + (sec / max_s) * (x1 - x0)
 
-    top = 162.0 if narrow else 164.0
-    row_step = 78.0 if narrow else 58.0
-    bar_h = 22.0
-    bottom = top + (len(measured.tiers) - 1) * row_step + bar_h + 12.0
-
-    for tick in (0, 2, 4, 6, 8):
+    for tick in (0, 3, 6, 9, 12):
         tx = x_for(float(tick))
         body.append(
             f'<line x1="{num(tx)}" y1="{num(top - 8)}" x2="{num(tx)}" y2="{num(bottom)}" '
@@ -1078,11 +1078,22 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
         enc_s = t.enc_ms / 1000.0
         dit_s = t.dit_ms / 1000.0
         tot_s = t.total_ms / 1000.0
+        is_mobile = t.key.startswith("iphone")
+
+        if is_mobile:
+            body.append(
+                f'<line x1="{num(margin)}" y1="{num(y - 14)}" x2="{num(width - margin)}" y2="{num(y - 14)}" '
+                f'stroke="{FIELD}" stroke-width="1" stroke-dasharray="4 4"/>'
+            )
 
         body.append(f'<circle cx="{num(margin + 6)}" cy="{num(y + bar_h / 2)}" r="5" fill="{t.color}"/>')
-        body.append(text(margin + 20, y + bar_h / 2 + 4.5, t.name, size=14 if narrow else 15.5, weight=600, family=DISPLAY))
-        sub = f"{t.disk_gb} · {t.heap_mib}M" if narrow else f"{t.disk_gb} · {t.heap_mib} MiB heap"
-        body.append(text(margin + 20, y + bar_h + 15, sub, size=11, fill=MUTED))
+        display_name = "A19 Pro" if (narrow and is_mobile) else t.name
+        body.append(text(margin + 20, y + bar_h / 2 + 4.5, display_name, size=13.5 if narrow else 15.0, weight=600, family=DISPLAY))
+        if is_mobile:
+            sub = "iPhone · 512M" if narrow else "Compact · 512 MiB strip"
+        else:
+            sub = f"{t.disk_gb} · {t.heap_mib}M" if narrow else f"{t.disk_gb} · {t.heap_mib} MiB heap"
+        body.append(text(margin + 20, y + bar_h + 15, sub, size=10.8 if narrow else 11.0, fill=MUTED))
 
         w_enc = max(3.0, x_for(enc_s) - x0)
         w_dit = max(3.0, x_for(enc_s + dit_s) - x_for(enc_s))
@@ -1110,17 +1121,18 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
             )
 
     foot = (
-        "v1.0.0 Release · vs PyTorch BF16 oracle"
+        "Mac M6 & iPhone 17 Pro Release · vs PyTorch BF16"
         if narrow
-        else "upcello bench --runs 2..3 (v1.0.0 Release) · PSNR & MS-SSIM vs upstream PyTorch BF16 oracle · benchmarks/HISTORY.md"
+        else "Apple M6 (v1.0.0) & iPhone 17 Pro A19 Pro (v1.0.1) · PSNR & MS-SSIM vs PyTorch BF16 · benchmarks/HISTORY.md"
     )
-    body.append(text(width - margin, height - 20, foot, size=11.2, fill=MUTED, anchor="end"))
+    body.append(text(width - margin, height - 20, foot, size=11.0, fill=MUTED, anchor="end"))
     return svg(
         width,
         height,
-        "Stage breakdown by Upcello model tier on Apple M6",
-        "Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency on Apple M6: "
-        "Compact 5.17 s (36.14 dB), Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB).",
+        "Stage breakdown by Upcello model tier on Apple M6 and iPhone 17 Pro",
+        "Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency: "
+        "Apple M6 Compact 5.17 s (36.14 dB), Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB), "
+        "and iPhone 17 Pro A19 Pro Compact 11.17 s mean / 10.52 s best (36.11 dB).",
         body,
         defs,
     )

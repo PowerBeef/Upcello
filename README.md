@@ -17,7 +17,7 @@
 
 ## What is Upcello
 
-Upcello is an image super-resolution studio for your Mac, with iPhone and iPad following next. Drop in a soft photograph, a tight crop or an illustration, pick a scale, and Upcello rebuilds crisp, natural detail in seconds with [Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) and the [FLUX.1](https://huggingface.co/black-forest-labs/FLUX.1-schnell) autoencoder running on your own Apple Silicon.
+Upcello is an image super-resolution studio for your Mac, iPhone and iPad. Drop in a soft photograph, a tight crop or an illustration, pick a scale, and Upcello rebuilds crisp, natural detail in seconds with [Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) and the [FLUX.1](https://huggingface.co/black-forest-labs/FLUX.1-schnell) autoencoder running on your own Apple Silicon.
 
 There is no account, no credits and no cloud. Your photographs, RAW files, color profiles and exports stay on your device unless you share them. Upcello belongs to the local-first `-ello` family alongside [Vocello](https://github.com/PowerBeef/Vocello) for voice and [Agello](https://github.com/PowerBeef/Agello) for language.
 
@@ -92,8 +92,10 @@ Compared against other local upscalers on the same 16 GB Mac, Upcello hits a swe
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/tiers-by-model-narrow.svg">
-  <img src="docs/readme/tiers-by-model.svg" width="100%" alt="Stage breakdown by Upcello model tier on Apple M6: Compact 5.17 s (36.14 dB), Studio 4.71 s (43.90 dB), and Reference 7.20 s (48.15 dB).">
+  <img src="docs/readme/tiers-by-model.svg" width="100%" alt="Stage breakdown by Upcello model tier on Apple M6 and iPhone 17 Pro: Mac M6 Compact 5.17 s (36.14 dB), Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB), and physical iPhone 17 Pro A19 Pro Compact 11.17 s mean / 10.52 s best (36.11 dB).">
 </picture>
+
+On a physical **iPhone 17 Pro (`Apple A19 Pro`, 12 GB, iOS 27.2.1)** running the same `512 MiB` strip-tiled **Compact (`3.05 GB`)** container, a `1024 × 1024` tile finishes in **10.52 s best (`11.17 s` 3-run mean)** with **620 MiB** peak dirty memory (`5.40 GiB` free headroom) and **1.31 ms** warm `MTL4Archive` shader startup. Output matches the desktop Mac M6 Compact run to **46.09 dB PSNR / 0.9984 MS-SSIM (`0.414` ΔE₀₀)**, a 25-tile **4K (`4096 × 4096`)** sustained soak completes at **971 MiB** peak footprint (`nominal` to `fair` thermal, zero timeouts), and thermal `.critical` checkpoint resume is bit-exact (`0.0` max error).
 
 Every SVG chart above is generated deterministically from tracked silicon measurements (`python3 scripts/generate_readme_art.py --check`), and Upcello ships an open-source parity harness (`./scripts/quality_eval.sh`) so anyone can check its output pixel-for-pixel against the upstream PyTorch `BF16` oracle. → [Benchmark history](benchmarks/HISTORY.md) · [Quality report](benchmarks/QUALITY_REPORT.md)
 
@@ -126,13 +128,13 @@ upcello upscale photo.png -o photo_4x.png --scale 4 --creativity 4
 claude mcp add --scope user upcello -- ~/.local/bin/upcello mcp --allow-dir ~/Pictures
 ```
 
-**On iPhone and iPad.** The shared `512 MiB` strip-tiled engine and `Compact` (`3.05 GB`) model are already built and verified bit-exact; the dedicated iOS and iPadOS 27 Pocket Studio (`M5` milestone) follows next. → [Roadmap](docs/ROADMAP.md) · [All releases](https://github.com/PowerBeef/Upcello/releases)
+**On iPhone and iPad.** The native iOS and iPadOS 27 Pocket Studio (`UpcelloiOS`, Share Extension, Widgets & Live Activities, GPU background tasks, and bit-exact per-tile thermal checkpoints) is complete and verified on physical iPhone 17 Pro (`A19 Pro`), with TestFlight and App Store submission next. → [Roadmap](docs/ROADMAP.md) · [All releases](https://github.com/PowerBeef/Upcello/releases)
 
 | Platform | Requirements | Models |
 | --- | --- | --- |
 | Mac | macOS 27.0 or newer, Apple Silicon M5 or newer (`Apple10+`), 16 GB of memory | **Studio (`4.20 GB`)** default; **Compact (`3.05 GB`)** and **Reference (`8.13 GB`)** optional |
 | Command line & MCP | macOS 27.0 or newer, Apple Silicon M5 or newer (`Apple10+`), 16 GB of memory | Shared with the Mac app |
-| iPhone & iPad *(next)* | iOS / iPadOS 27.0 or newer, A19 Pro or M5 (`Apple10+`), 12 GB+ of memory | **Compact (`3.05 GB`)** on 12 GB; **Studio (`4.20 GB`)** on 16 GB+ |
+| iPhone & iPad *(TestFlight next)* | iOS / iPadOS 27.0 or newer, A19 Pro or M5 (`Apple10+`), 12 GB+ of memory | **Compact (`3.05 GB`)** on 12 GB; **Studio (`4.20 GB`)** on 16 GB+ |
 
 Models are never bundled inside the app download. Each `.upcello` container downloads once from [`PowerBeef02/Upcello-Models`](https://huggingface.co/PowerBeef02/Upcello-Models) over 4 parallel HTTP Range streams with pause/resume, SHA-256 verification, and automatic exclusion from iCloud and Time Machine backups.
 

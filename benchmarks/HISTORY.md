@@ -4,6 +4,49 @@ All measurements below were captured directly on live Apple Silicon hardware usi
 
 ---
 
+## v1.0.1 iOS / iPadOS Verification - Physical iPhone 17 Pro (`Apple A19 Pro`, `12 GB`, `iOS 27.2.1`, `Xcode 27.2`)
+
+- **Date:** 2026-11-29
+- **Device & Build:** Physical `iPhone 17 Pro` (`iPhone18,1`, `Apple A19 Pro GPU`, `11.45 GiB` physical memory, `8.00 GiB` Metal recommended working set, `5.97 GiB` `os_proc_available_memory`, `iOS 27.2.1` build `24B156`), signed Release `UpcelloiOS` (`1.0.1`, build `101`).
+- **Saved Regression Baseline:** [`benchmarks/baselines/iphone17pro-compact-1.0.1.json`](baselines/iphone17pro-compact-1.0.1.json)
+- **Upstream & Cross-Silicon Quality Proof:** [`benchmarks/QUALITY_REPORT.md`](QUALITY_REPORT.md)
+
+### 1. End-to-End `1024 × 1024` Tile Latency, Memory & Parity (`kandinsky-sr2-compact`, `512 MiB` Strip Heap)
+
+| Hardware & Tier | Disk Size | Activation Heap | Warm `MTL4Archive` PSO | VAE Enc (ms) | 50-Blk DiT (ms) | VAE Dec (ms) | Mean Total (ms) | Best Total (ms) | Eff. TFLOPS | Peak Dirty RAM | PSNR vs. BF16 | MS-SSIM | Mean ΔE₀₀ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **iPhone 17 Pro (`A19 Pro`) · `Compact`** | `3.05 GB` | `512 MiB` (Strip) | **`1.31 ms`** (`9.38 ms` init; `1,854 ms` cold) | `1,900.90` | `5,142.69` | `4,130.76` | **`11,174.36`** | **`10,515.31`** | `5.04` (`5.35` best) | **`619.7 MiB`** (`5.40 GiB` free) | **`36.11 dB`** | **`0.98666`** | **`1.131`** |
+
+- **Hardware Metal 4.1 Smoke (`UpcelloiOSTests`):** `W8A8` (`int8 × int8 -> int32`) = **`12.16 TOPS`** (`4.41 ms`, `maxErr = 0.0`); `W4A16-BF16(UE8M0)` = **`4.05 TFLOPS`** (`13.27 ms`, `maxErr = 0.0`); exact `erf` GELU verified.
+- **Cross-Silicon Parity (iPhone 17 Pro `Apple10` vs. Apple M6 Mac `Apple11` on `Compact`):** `1024²` oracle tile = **`46.09 dB` PSNR**, **`0.99837` MS-SSIM**, **`0.414` Mean ΔE₀₀** (`92.1% < 1.0` JND, `99.8%` sharpness parity).
+
+### 2. Ranked `MTL4CounterHeap` Kernel Hotspot Profile on `Apple A19 Pro` (`Compact`, `11,723.2 ms` GPU / `11,742.5 ms` Wall, `619.7 MiB` Dirty Footprint)
+
+| Kernel Bucket | Stage | Dispatches | GPU Time (ms) | Share | Effective Throughput |
+|---|---|---:|---:|---:|---:|
+| `vae_dec.conv3x3` | VAE Dec | `204` | `3,209.3` | `27.4%` | Native BF16 `MPPTensorOpsConvolution2d` (512 MiB strip) |
+| `dit.flash_attn` | DiT | `50` | `1,634.9` | `13.9%` | Direct `MTLTensor` `Bk=64` FlashAttention |
+| `vae_enc.conv3x3` | VAE Enc | `115` | `1,122.9` | `9.6%` | Native BF16 `MPPTensorOpsConvolution2d` |
+| `dit.ff_in_w4` | DiT | `44` | `1,011.7` | `8.6%` | **`9.34 TFLOPS`** (`FWHT-128` `int8 × int4 -> int32`) |
+| `dit.ff_out_w4` | DiT | `44` | `982.2` | `8.4%` | **`9.62 TFLOPS`** (`FWHT-128` `int8 × int4 -> int32`) |
+| `dit.qkv_linear` | DiT | `50` | `868.4` | `7.4%` | **`9.27 TFLOPS`** (SmoothQuant `int8 × int8 -> int32`) |
+| `vae_enc.mid_attn` | VAE Enc | `4` | `553.1` | `4.7%` | Direct `MTLTensor` `D=512` FlashAttention |
+| `vae_dec.mid_attn` | VAE Dec | `4` | `544.4` | `4.6%` | Direct `MTLTensor` `D=512` FlashAttention |
+| `vae_dec.groupnorm_silu` | VAE Dec | `257` | `392.4` | `3.3%` | Two-stage parallel Chan's GroupNorm |
+| `dit.attn_out_linear` | DiT | `50` | `279.8` | `2.4%` | **`9.59 TFLOPS`** (SmoothQuant `int8 × int8 -> int32`) |
+| `vae_enc.groupnorm_silu` | VAE Enc | `188` | `233.4` | `2.0%` | Two-stage parallel Chan's GroupNorm |
+| Remaining 13 buckets | Mixed | `470` | `891.2` | `7.6%` | Boundary W8 FFNs, Quant, RoPE, Upsample, RGB I/O |
+
+### 3. Real Photo Pipeline, Bit-Exact Thermal Checkpoint Resume & Sustained 4K (`25`-Tile) Soak
+
+| Physical iPhone 17 Pro Test (`UpcelloiOSTests`) | Measured Receipt |
+|---|---|
+| **Real Display P3 Photo (`wildlife_384x256.png -> 1536×1024`, `×4`, 2 tiles)** | PNG **`23.83 s`** GPU · HEIC **`25.29 s`** GPU · GPS stripped (`true`) · Display P3 ICC & IPTC `DigitalSourceType` preserved · **`42.20 dB` PSNR / `0.99724` MS-SSIM** vs. Apple M6 Mac `Compact` |
+| **Forced `.critical` Thermal Pause & Per-Tile Checkpoint Resume** | Paused cleanly after Tile 1, persisted Hann ring + tile state to backup-excluded checkpoint, reloaded, resumed only Tile 2 (`13.78 s`): **`max_abs_diff = 0.0` (`PSNR = inf`, `SSIM = 1.00000`, 100% bit-exact)** |
+| **Sustained 4K Soak (`1024² -> 4096×4096`, `×4`, `5×5 = 25` tiles)** | **`344.72 s`** GPU (`347.31 s` wall, **`13.79 s/tile`** mean) · **`971.4 MiB`** peak `phys_footprint` (`5.15 GiB` `os_proc_available_memory` flat headroom across all 25 tiles) · thermal `nominal` tiles 1..20, `fair` tiles 21..25 (never `.serious`/`.critical`, zero timeouts/Jetsam) · `1.054×` mean seam continuity across 28 boundaries |
+
+---
+
 ## v1.0.0 macOS Release — Apple M6 (`macOS 27.2.1`, `16 GiB`, `Xcode 27.2`, `MetalToolchain 27B47`)
 
 - **Date:** 2026-11-29
