@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40" role="img" aria-labelledby="title desc">
-<title id="title">tiling icon</title>
-<desc id="desc">Upcello tiling highlight icon.</desc>
-<rect x="0" y="0" width="40" height="40" rx="10.8" fill="#EDCC8A" fill-opacity="0.13" stroke="#EDCC8A" stroke-opacity="0.38"/><g transform="translate(9 9) scale(0.92)" fill="none" stroke="#EDCC8A" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="10.5" height="10.5" rx="2"/><rect x="10" y="10" width="10.5" height="10.5" rx="2"/></g>
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">
+<rect width="40" height="40" rx="11" fill="#1C1E26"/>
+<rect x="0.5" y="0.5" width="39" height="39" rx="10.5" fill="none" stroke="#7AC4BA" stroke-opacity="0.35"/>
+<g fill="none" stroke="#7AC4BA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="11.5" y="11.5" width="10.5" height="10.5" rx="2"/><rect x="18" y="18" width="10.5" height="10.5" rx="2"/></g>
 </svg>

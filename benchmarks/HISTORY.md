@@ -39,6 +39,38 @@ Captured via `upcello bench --model Models/packed/kandinsky-sr2-studio.upcello -
 | `dit.attn_out_linear` | DiT | `50` | `99.9` | `2.2%` | **`26.88 TOPS`** (`2.68 TFLOPs`) |
 | Remaining 11 buckets | Mixed | `280` | `205.5` | `4.5%` | Quant/RoPE/Upsample/Patchify/RGB I/O |
 
+### 3. Same-Model & Popular Alternatives Comparison on Apple M6 (`16 GiB`, `macOS 27.2.1`)
+
+All entries below were measured sequentially on the same **Apple M6 (`16 GiB`, `macOS 27.2.1`)** host with no concurrent GPU workloads:
+
+#### A. Same Model (`kandinskylab/Kandinsky-ImageSR-2.0` 4.9B + `FLUX.1` VAE) Across Runtimes (`256² → 1024²` `×4` Tile)
+
+| Runtime / Project on Apple M6 (`16 GiB`) | Precision & Memory Strategy | Mean Tile Time | Best Tile Time | Speedup vs. Stage-Offload | Memory Footprint on `16 GiB` Mac |
+|---|---|---:|---:|---:|---|
+| **Upcello `1.0` (`Studio`)** | Native Metal 4.1 SmoothQuant `W8A8` + zero-copy `UPCM` v1 | **`4.71 s`** | **`4.53 s`** | **`12.9×`** | **`4.95 GB`** (`4.20 GB` mmap + `768 MiB` heap; `0.85 GiB` RSS) |
+| **Upcello `1.0` (`Compact`)** | Native Metal 4.1 `FWHT-128 W4A8 / W8A8` + strip-tiled VAE | **`5.17 s`** | **`5.00 s`** | **`11.7×`** | **`3.55 GB`** (`3.05 GB` mmap + `512 MiB` heap) |
+| **Upcello `1.0` (`Reference`)** | Native Metal 4.1 lossless pre-baked `BF16` | **`7.20 s`** | **`6.81 s`** | **`8.4×`** | **`8.88 GB`** (`8.13 GB` mmap + `768 MiB` heap) |
+| **Block-Streaming PyTorch `2.15` MPS** | Per-block `BF16` streaming (`oracle.py`) | `34.19 s` | `29.99 s` | `1.8×` | `8.96 GiB` (`7.70 GiB` MPS driver + `1.27 GiB` RSS) |
+| **ComfyUI / Diffusers Stage-Offload (`kandinsky-image-sr 1.1.1`\*)** | MPS-patched `BF16` + `enable_model_cpu_offload("mps")` | `60.67 s` | `47.06 s` | `1.0×` | `9.55 GiB` MPS driver + `8.10 GB` host weights |
+| **Official `kandinsky-image-sr 1.1.1` Resident (`pipe.to("mps")`\*)** | Full resident `BF16` DiT + `FLUX.1` VAE | **`> 100 s` (stalls)** | — | Swap-bound | **`> 16 GB`** (exceeds physical RAM; crashes unpatched) |
+
+*\*Unmodified upstream `kandinsky-image-sr 1.1.1` raises `ValueError: The baked modulation bundle requires BF16 CUDA autocast` on macOS; timings above include the MPS BF16 autocast patch used by Mac ComfyUI/Diffusers wrappers.*
+
+#### B. Popular Local Super-Resolution Alternatives (`256² → 1024²` Speed & 3-Sample `384×256 → 1536×1024` Fidelity)
+
+Evaluated across three diverse ground-truth `1536 × 1024` masters (editorial portrait, wildlife macro, and ink-and-gouache illustration downsampled `4×` to `384 × 256`):
+
+| Engine / Model on Apple M6 (`16 GiB`) | Architecture & Params | `1024²` Tile Time | Peak Memory | 3-Sample Mean PSNR | 3-Sample Mean MS-SSIM | 3-Sample Mean ΔE₀₀ | Notes on `16 GiB` Mac |
+|---|---|---:|---:|---:|---:|---:|---|
+| **Upcello `1.0` (`Studio`, `c=0` Faithful)** | 1-step Flow DiT + `FLUX.1` VAE (`4.9B`) | **`4.71 s`** | `4.95 GB` | **`25.93 dB`** | **`0.8864`** | **`3.44`** | Highest generative fidelity & color accuracy |
+| **Upcello `1.0` (`Reference`, `c=0` Faithful)** | 1-step Flow DiT `BF16` (`4.9B`) | `7.20 s` | `8.88 GB` | **`25.98 dB`** | **`0.8870`** | **`3.43`** | Lossless `BF16` reference ceiling |
+| **`Stable Diffusion ×4 Upscaler`** (`Diffusers 0.43`\*\*) | 20-step Diffusion UNet + VAE (`1.3B`) | `11.12 s` | `7.75 GiB` | `24.53 dB` | `0.8496` | `4.14` | `2.4×` slower; color drift; OOMs without slicing |
+| **`Swin2SR RealWorld ×4`** (`Transformers 5.24`) | Regression Swin Transformer (`12.0M`) | `1.39 s` | `3.37 GiB` | `27.57 dB` | `0.9092` | `2.84` | Non-generative regression (`+0.23 dB` vs. Lanczos) |
+| **`Real-ESRGAN ×4plus`** (Upscayl default GAN) | `RRDBNet-23B` GAN (`16.7M`) | `0.34 s` | `1.07 GiB` | `25.47 dB` | `0.8736` | `3.64` | Fast 2021 GAN; waxy skin & `-1.77 dB` on feathers |
+| **Apple Lanczos (`CoreImage` / Pillow)** | Non-AI resampling (`—`) | `< 0.01 s` | `< 0.1 GiB` | `27.34 dB` | `0.8905` | `2.59` | Blurry interpolation; zero high-frequency synthesis |
+
+*\*\*Default `StableDiffusionUpscalePipeline` on MPS raises `RuntimeError: Invalid buffer size: 16.00 GiB` during `1024²` VAE mid-block attention unless `vae.enable_tiling()` and `enable_attention_slicing("max")` are enabled.*
+
 ---
 
 ## M2 Exit Gate (Pre-Optimization Baseline) — Apple M6 (`macOS 27.2.1`, `16 GiB`, `Xcode 27.2`, `MetalToolchain 27B47`)

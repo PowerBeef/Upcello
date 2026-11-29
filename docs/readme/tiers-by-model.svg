@@ -1,62 +1,56 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="348" viewBox="0 0 880 348" role="img" aria-labelledby="title desc">
-<title id="title">End-to-end 1024x1024 tile latency by model tier on Apple M6</title>
-<desc id="desc">Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency on Apple M6 in v1.0.0: Compact 5.17 s (36.14 dB), Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB).</desc>
-<defs><linearGradient id="canvas" x1="0" y1="0" x2="0.85" y2="1"><stop offset="0" stop-color="#161823"/><stop offset="0.48" stop-color="#1C1E26"/><stop offset="1" stop-color="#0A0B0E"/></linearGradient><radialGradient id="glow0" cx="748" cy="0" r="360" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#7AC4BA" stop-opacity="0.09"/><stop offset="1" stop-color="#7AC4BA" stop-opacity="0"/></radialGradient></defs>
-<rect width="880" height="348" rx="24" fill="url(#canvas)"/><rect width="880" height="348" rx="24" fill="url(#glow0)"/><rect x="0.5" y="0.5" width="879" height="347" rx="23.5" fill="none" stroke="#F7EBD1" stroke-opacity="0.10"/>
-<text x="34" y="42" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#F2F0EB">End-to-end 1024² tile latency by tier</text>
-<text x="34" y="63" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="400" fill="#948F84">Mean GPU seconds per 1024 × 1024 tile on Apple M6 (Release, 2-run average, lower is faster)</text>
-<rect x="34" y="81" width="11" height="11" rx="3" fill="#8AB0C8"/>
-<text x="50" y="90" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#C7C2B8">VAE Encode</text>
-<rect x="131.82" y="81" width="11" height="11" rx="3" fill="#7AC4BA"/>
-<text x="147.82" y="90" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#C7C2B8">50-Block DiT</text>
-<rect x="236.37" y="81" width="11" height="11" rx="3" fill="#EDCC8A"/>
-<text x="252.37" y="90" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#C7C2B8">VAE Decode</text>
-<line x1="166" y1="114" x2="166" y2="270" stroke="#2F3342" stroke-width="1"/>
-<text x="166" y="288" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#948F84" text-anchor="middle">0s</text>
-<line x1="292.67" y1="114" x2="292.67" y2="270" stroke="#2F3342" stroke-width="1"/>
-<text x="292.67" y="288" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#948F84" text-anchor="middle">3s</text>
-<line x1="419.33" y1="114" x2="419.33" y2="270" stroke="#2F3342" stroke-width="1"/>
-<text x="419.33" y="288" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#948F84" text-anchor="middle">6s</text>
-<line x1="546" y1="114" x2="546" y2="270" stroke="#2F3342" stroke-width="1"/>
-<text x="546" y="288" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#948F84" text-anchor="middle">9s</text>
-<circle cx="40" cy="133" r="4.5" fill="#8AB0C8"/>
-<text x="52" y="137.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#F2F0EB">Compact</text>
-<text x="52" y="160" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#948F84">3.05 GB · 512 MiB heap</text>
-<rect x="166" y="120" width="380" height="26" rx="6" fill="#0A0B0E" fill-opacity="0.74" stroke="#F7EBD1" stroke-opacity="0.06"/>
-<rect x="166" y="120" width="42.14" height="26" rx="5" fill="#8AB0C8"/>
-<rect x="208.14" y="120" width="102.35" height="26" fill="#7AC4BA"/>
-<rect x="310.49" y="120" width="73.92" height="26" rx="5" fill="#EDCC8A"/>
-<rect x="207.14" y="120" width="2" height="26" fill="#0A0B0E" fill-opacity="0.55"/>
-<rect x="309.49" y="120" width="2" height="26" fill="#0A0B0E" fill-opacity="0.55"/>
-<text x="562" y="137.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">5.17 s</text>
-<rect x="628" y="123" width="70" height="20" rx="10" fill="#8AB0C8" fill-opacity="0.16" stroke="#8AB0C8" stroke-opacity="0.42"/>
-<text x="663" y="137" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#8AB0C8" text-anchor="middle">36.14 dB</text>
-<text x="708" y="137.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#948F84">SSIM 0.970 · 512M strip</text>
-<circle cx="40" cy="189" r="4.5" fill="#7AC4BA"/>
-<text x="52" y="193.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#F2F0EB">Studio</text>
-<text x="52" y="216" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#948F84">4.20 GB · 768 MiB heap</text>
-<rect x="166" y="176" width="380" height="26" rx="6" fill="#0A0B0E" fill-opacity="0.74" stroke="#F7EBD1" stroke-opacity="0.06"/>
-<rect x="166" y="176" width="30.22" height="26" rx="5" fill="#8AB0C8"/>
-<rect x="196.22" y="176" width="96.75" height="26" fill="#7AC4BA"/>
-<rect x="292.98" y="176" width="72.05" height="26" rx="5" fill="#EDCC8A"/>
-<rect x="195.22" y="176" width="2" height="26" fill="#0A0B0E" fill-opacity="0.55"/>
-<rect x="291.98" y="176" width="2" height="26" fill="#0A0B0E" fill-opacity="0.55"/>
-<text x="562" y="193.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">4.71 s</text>
-<rect x="628" y="179" width="70" height="20" rx="10" fill="#7AC4BA" fill-opacity="0.16" stroke="#7AC4BA" stroke-opacity="0.42"/>
-<text x="663" y="193" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#7AC4BA" text-anchor="middle">43.90 dB</text>
-<text x="708" y="193.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#948F84">SSIM 0.993 · Default W8A8</text>
-<circle cx="40" cy="245" r="4.5" fill="#BFAADC"/>
-<text x="52" y="249.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#F2F0EB">Reference</text>
-<text x="52" y="272" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#948F84">8.13 GB · 768 MiB heap</text>
-<rect x="166" y="232" width="380" height="26" rx="6" fill="#0A0B0E" fill-opacity="0.74" stroke="#F7EBD1" stroke-opacity="0.06"/>
-<rect x="166" y="232" width="32.62" height="26" rx="5" fill="#8AB0C8"/>
-<rect x="198.62" y="232" width="204.01" height="26" fill="#7AC4BA"/>
-<rect x="402.63" y="232" width="67.43" height="26" rx="5" fill="#EDCC8A"/>
-<rect x="197.62" y="232" width="2" height="26" fill="#0A0B0E" fill-opacity="0.55"/>
-<rect x="401.63" y="232" width="2" height="26" fill="#0A0B0E" fill-opacity="0.55"/>
-<text x="562" y="249.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">7.20 s</text>
-<rect x="628" y="235" width="70" height="20" rx="10" fill="#BFAADC" fill-opacity="0.16" stroke="#BFAADC" stroke-opacity="0.42"/>
-<text x="663" y="249" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#BFAADC" text-anchor="middle">48.15 dB</text>
-<text x="708" y="249.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#948F84">SSIM 0.996 · BF16 lossless</text>
-<text x="846" y="330" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#948F84" text-anchor="end">Measured via upcello bench --runs 2 on Apple M6 (16 GB) · E2E PSNR/SSIM vs PyTorch BF16 golden (golden_tile_arch_x4_c4)</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="382" viewBox="0 0 880 382" role="img" aria-labelledby="title desc">
+<title id="title">Stage breakdown by Upcello model tier on Apple M6</title>
+<desc id="desc">Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency on Apple M6: Compact 5.17 s (36.14 dB), Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB).</desc>
+<defs><linearGradient id="canvas" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1C1E26"/><stop offset="0.52" stop-color="#161823"/><stop offset="1" stop-color="#0A0B0E"/></linearGradient><radialGradient id="glow0" cx="88" cy="0" r="460" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#7AC4BA" stop-opacity="0.1"/><stop offset="1" stop-color="#7AC4BA" stop-opacity="0"/></radialGradient></defs>
+<rect width="880" height="382" rx="24" fill="url(#canvas)"/><rect width="880" height="382" rx="24" fill="url(#glow0)"/><rect x="0.5" y="0.5" width="879" height="381" rx="23.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<text x="36" y="46" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#928E85" letter-spacing="1.3">STAGE BREAKDOWN BY MODEL TIER</text>
+<text x="36" y="80" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="26" font-weight="600" fill="#F2F0EB">Every tier finishes a 1024² tile in 4.5 to 7.2 seconds</text>
+<text x="36" y="104" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.2" font-weight="400" fill="#C9C5BC">Mean GPU seconds per 1024 × 1024 tile on Apple M6, 16 GB (Release, lower is faster)</text>
+<rect x="36" y="121" width="11" height="11" rx="3" fill="#6B9EC0"/>
+<text x="52" y="130" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#C9C5BC">VAE Encode</text>
+<rect x="135.48" y="121" width="11" height="11" rx="3" fill="#5BB8AC"/>
+<text x="151.48" y="130" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#C9C5BC">50-Block DiT</text>
+<rect x="241.86" y="121" width="11" height="11" rx="3" fill="#C99A3B"/>
+<text x="257.86" y="130" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#C9C5BC">VAE Decode</text>
+<line x1="192" y1="156" x2="192" y2="314" stroke="#2D3140" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="192" y="334" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#928E85" text-anchor="middle">0 s</text>
+<line x1="288.47" y1="156" x2="288.47" y2="314" stroke="#2D3140" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="288.47" y="334" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#928E85" text-anchor="middle">2 s</text>
+<line x1="384.94" y1="156" x2="384.94" y2="314" stroke="#2D3140" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="384.94" y="334" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#928E85" text-anchor="middle">4 s</text>
+<line x1="481.41" y1="156" x2="481.41" y2="314" stroke="#2D3140" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="481.41" y="334" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#928E85" text-anchor="middle">6 s</text>
+<line x1="577.88" y1="156" x2="577.88" y2="314" stroke="#2D3140" stroke-width="1" stroke-dasharray="3 4"/>
+<text x="577.88" y="334" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#928E85" text-anchor="middle">8 s</text>
+<circle cx="42" cy="175" r="5" fill="#8AB0C8"/>
+<text x="56" y="179.5" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#F2F0EB">Compact</text>
+<text x="56" y="201" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#928E85">3.05 GB · 512 MiB heap</text>
+<rect x="192" y="164" width="48.14" height="22" fill="#6B9EC0"/>
+<rect x="240.14" y="164" width="116.93" height="22" fill="#5BB8AC"/>
+<path d="M357.07 164 h79.95 a4.5 4.5 0 0 1 4.5 4.5 v13 a4.5 4.5 0 0 1 -4.5 4.5 h-79.95 z" fill="#C99A3B"/>
+<rect x="239.39" y="164" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<rect x="356.32" y="164" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<text x="451.51" y="179.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">5.17 s</text>
+<text x="507.51" y="179.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C9C5BC">36.14 dB · 0.987 MS-SSIM</text>
+<circle cx="42" cy="233" r="5" fill="#7AC4BA"/>
+<text x="56" y="237.5" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#F2F0EB">Studio</text>
+<text x="56" y="259" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#928E85">4.20 GB · 768 MiB heap</text>
+<rect x="192" y="222" width="34.53" height="22" fill="#6B9EC0"/>
+<rect x="226.53" y="222" width="110.53" height="22" fill="#5BB8AC"/>
+<path d="M337.06 222 h77.81 a4.5 4.5 0 0 1 4.5 4.5 v13 a4.5 4.5 0 0 1 -4.5 4.5 h-77.81 z" fill="#C99A3B"/>
+<rect x="225.78" y="222" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<rect x="336.31" y="222" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<text x="429.37" y="237.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">4.71 s</text>
+<text x="485.37" y="237.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C9C5BC">43.90 dB · 0.997 MS-SSIM</text>
+<circle cx="42" cy="291" r="5" fill="#BFAADC"/>
+<text x="56" y="295.5" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#F2F0EB">Reference</text>
+<text x="56" y="317" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#928E85">8.13 GB · 768 MiB heap</text>
+<rect x="192" y="280" width="37.27" height="22" fill="#6B9EC0"/>
+<rect x="229.27" y="280" width="233.07" height="22" fill="#5BB8AC"/>
+<path d="M462.33 280 h72.53 a4.5 4.5 0 0 1 4.5 4.5 v13 a4.5 4.5 0 0 1 -4.5 4.5 h-72.53 z" fill="#C99A3B"/>
+<rect x="228.52" y="280" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<rect x="461.58" y="280" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<text x="549.36" y="295.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">7.20 s</text>
+<text x="605.36" y="295.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C9C5BC">48.15 dB · 0.999 MS-SSIM</text>
+<text x="844" y="362" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#928E85" text-anchor="end">upcello bench --runs 2..3 (v1.0.0 Release) · PSNR &amp; MS-SSIM vs upstream PyTorch BF16 oracle · benchmarks/HISTORY.md</text>
 </svg>

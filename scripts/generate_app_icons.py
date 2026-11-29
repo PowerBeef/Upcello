@@ -187,6 +187,56 @@ def render_master_icon(size: int = 1024, variant: str = "default") -> Image.Imag
     return Image.fromarray(rgb8, mode="RGB")
 
 
+def render_transparent_mark(size: int = 320) -> Image.Image:
+    """Render the freestanding 3D sculpted satin 'U' ribbon on a transparent background (for hero lockups)."""
+    # Tightly frame [-0.72, 0.72] so the sculpted U fills ~84% of the canvas with room for soft drop shadow
+    coords = np.linspace(-0.72, 0.72, size, dtype=np.float32)
+    xx, yy = np.meshgrid(coords, coords - 0.02)
+
+    stroke_r = 0.155
+    d_shadow, _, _ = _signed_distance_u(xx - 0.016, yy - 0.048)
+    shadow_mask = np.clip((stroke_r + 0.035 - d_shadow) / 0.075, 0.0, 1.0)
+    shadow_img = Image.fromarray((shadow_mask * 255).astype(np.uint8), mode="L").filter(
+        ImageFilter.GaussianBlur(radius=size * 0.036)
+    )
+    sh_a = (np.asarray(shadow_img, dtype=np.float32) / 255.0) * 0.48
+
+    d, t, n2d = _signed_distance_u(xx, yy)
+    aa_px = (1.44 * 2.2) / size
+    alpha = np.clip((stroke_r - d) / aa_px + 0.5, 0.0, 1.0)
+
+    u_frac = np.clip(d / stroke_r, 0.0, 0.995)
+    nz = np.sqrt(np.maximum(0.0, 1.0 - u_frac * u_frac))
+    nx = n2d[..., 0] * u_frac
+    ny = n2d[..., 1] * u_frac
+
+    key_dir = np.array([-0.42, -0.56, 0.71], dtype=np.float32)
+    key_dir /= np.linalg.norm(key_dir)
+    ndotl = np.clip(nx * key_dir[0] + ny * key_dir[1] + nz * key_dir[2], 0.0, 1.0)
+
+    view_dir = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    half_v = key_dir + view_dir
+    half_v /= np.linalg.norm(half_v)
+    ndoth = np.clip(nx * half_v[0] + ny * half_v[1] + nz * half_v[2], 0.0, 1.0)
+    spec = np.power(ndoth, 16.0) * 0.22
+    fresnel = np.power(1.0 - nz, 3.0) * 0.13
+
+    base_col = _color_ramp(t, "default")
+    lit = base_col * (0.50 + 0.56 * ndotl)[..., None] + (spec + fresnel)[..., None]
+    fold = np.exp(-((t - 0.50) / 0.12) ** 2) * (0.09 * (1.0 - nz))
+    lit = np.clip(lit - fold[..., None], 0.0, 1.0)
+
+    # Composite foreground ribbon over soft black drop shadow with exact straight-alpha math
+    out_a = alpha + sh_a * (1.0 - alpha)
+    safe_a = np.maximum(out_a, 1e-6)[..., None]
+    out_rgb = (lit * alpha[..., None]) / safe_a
+    rgba = np.dstack([
+        np.clip(np.round(out_rgb * 255.0), 0, 255).astype(np.uint8),
+        np.clip(np.round(out_a * 255.0), 0, 255).astype(np.uint8),
+    ])
+    return Image.fromarray(rgba, mode="RGBA")
+
+
 def _render_macos_squircle(master_rgb: Image.Image) -> Image.Image:
     """Place the sculpted icon inside Apple's standard macOS squircle safe frame (824/1024) with subtle drop shadow."""
     size = master_rgb.width
@@ -293,7 +343,28 @@ def main() -> None:
         "info": {"author": "xcode", "version": 1},
     }
     (APPICON / "Contents.json").write_text(json.dumps(contents, indent=2) + "\n", encoding="utf-8")
-    print(f"Generated {len(images_json)} AppIcon PNGs in {APPICON.relative_to(ROOT)}")
+
+    # Also emit freestanding 3D sculpted satin U mark for README hero lockup & launch screens
+    mark_dir = CATALOG / "UpcelloLaunchMark.imageset"
+    mark_dir.mkdir(parents=True, exist_ok=True)
+    mark_png = render_transparent_mark(320)
+    mark_png.save(mark_dir / "upcello_launch_mark@3x.png", optimize=True)
+    (mark_dir / "Contents.json").write_text(
+        json.dumps(
+            {
+                "images": [
+                    {"idiom": "universal", "scale": "1x"},
+                    {"idiom": "universal", "scale": "2x"},
+                    {"filename": "upcello_launch_mark@3x.png", "idiom": "universal", "scale": "3x"},
+                ],
+                "info": {"author": "xcode", "version": 1},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"Generated {len(images_json)} AppIcon PNGs + freestanding UpcelloLaunchMark in {CATALOG.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

@@ -1,34 +1,53 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="400" height="556" viewBox="0 0 400 556" role="img" aria-labelledby="title desc">
-<title id="title">Upcello Metal 4.1 architecture</title>
-<desc id="desc">End-to-end Metal 4.1 super-resolution pipeline.</desc>
-<defs><linearGradient id="canvas" x1="0" y1="0" x2="0.85" y2="1"><stop offset="0" stop-color="#161823"/><stop offset="0.48" stop-color="#1C1E26"/><stop offset="1" stop-color="#0A0B0E"/></linearGradient><radialGradient id="glow0" cx="60" cy="40" r="280" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#7AC4BA" stop-opacity="0.1"/><stop offset="1" stop-color="#7AC4BA" stop-opacity="0"/></radialGradient><radialGradient id="glow1" cx="340" cy="500" r="260" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#8AB0C8" stop-opacity="0.08"/><stop offset="1" stop-color="#8AB0C8" stop-opacity="0"/></radialGradient></defs>
-<rect width="400" height="556" rx="24" fill="url(#canvas)"/><rect width="400" height="556" rx="24" fill="url(#glow0)"/><rect width="400" height="556" rx="24" fill="url(#glow1)"/><rect x="0.5" y="0.5" width="399" height="555" rx="23.5" fill="none" stroke="#F7EBD1" stroke-opacity="0.10"/>
-<text x="22" y="38" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17.5" font-weight="600" fill="#F2F0EB">Ground-up Metal 4.1 architecture</text>
-<text x="22" y="57" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#948F84">Single Swift 6 actor · Zero Python · Zero private APIs</text>
-<rect x="22" y="76" width="356" height="54" rx="13" fill="#232632" fill-opacity="0.76" stroke="#ADB5C2" stroke-opacity="0.32"/>
-<text x="36" y="99" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#ADB5C2">UpcelloImageIO &amp; TileGridPlanner</text>
-<text x="36" y="117" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#C7C2B8">EXIF upright · ICC/P3 · Alpha · ISO 21496-1 Gain Map</text>
-<line x1="200" y1="130" x2="200" y2="142.5" stroke="#948F84" stroke-width="1.6" stroke-linecap="round"/><path d="M195.8 138 L200 143 L204.2 138" fill="none" stroke="#948F84" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="22" y="144" width="356" height="54" rx="13" fill="#232632" fill-opacity="0.76" stroke="#8AB0C8" stroke-opacity="0.32"/>
-<text x="36" y="167" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#8AB0C8">K7 · Keys Bicubic (a = −0.75)</text>
-<text x="36" y="185" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#C7C2B8">LQ crop → 1024² FP32 directly in GPU tile buffer</text>
-<line x1="200" y1="198" x2="200" y2="210.5" stroke="#948F84" stroke-width="1.6" stroke-linecap="round"/><path d="M195.8 206 L200 211 L204.2 206" fill="none" stroke="#948F84" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="22" y="212" width="356" height="54" rx="13" fill="#232632" fill-opacity="0.76" stroke="#7AC4BA" stroke-opacity="0.32"/>
-<text x="36" y="235" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#7AC4BA">K6 · FLUX.1 VAE Encoder (BF16)</text>
-<text x="36" y="253" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#C7C2B8">MPP Conv2D 19.34 TFLOPS · D=512 FlashAttn · 0.3611</text>
-<line x1="200" y1="266" x2="200" y2="278.5" stroke="#948F84" stroke-width="1.6" stroke-linecap="round"/><path d="M195.8 274 L200 279 L204.2 274" fill="none" stroke="#948F84" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="22" y="280" width="356" height="54" rx="13" fill="#232632" fill-opacity="0.76" stroke="#EDCC8A" stroke-opacity="0.32"/>
-<text x="36" y="303" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#EDCC8A">K1–K5 · 50-Block DiT + 1-Step Flow</text>
-<text x="36" y="321" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#C7C2B8">SmoothQuant W8A8 / FWHT-128 W4A8 / BF16 · 26 steps</text>
-<line x1="200" y1="334" x2="200" y2="346.5" stroke="#948F84" stroke-width="1.6" stroke-linecap="round"/><path d="M195.8 342 L200 347 L204.2 342" fill="none" stroke="#948F84" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="22" y="348" width="356" height="54" rx="13" fill="#232632" fill-opacity="0.76" stroke="#7AC4BA" stroke-opacity="0.32"/>
-<text x="36" y="371" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#7AC4BA">K6 · Strip-Tiled VAE Decoder (BF16)</text>
-<text x="36" y="389" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#C7C2B8">512 MiB iOS / 768 MiB Mac · 0.000000 seam diff</text>
-<line x1="200" y1="402" x2="200" y2="414.5" stroke="#948F84" stroke-width="1.6" stroke-linecap="round"/><path d="M195.8 410 L200 415 L204.2 410" fill="none" stroke="#948F84" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="22" y="416" width="356" height="54" rx="13" fill="#232632" fill-opacity="0.76" stroke="#8AB0C8" stroke-opacity="0.32"/>
-<text x="36" y="439" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#8AB0C8">K7 · Periodic Hann Ring (≤ 128 MiB)</text>
-<text x="36" y="457" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#C7C2B8">Row-streaming FP32 blend → 8/16-bit ICC/HDR export</text>
-<rect x="22" y="488" width="356" height="52" rx="13" fill="#0A0B0E" fill-opacity="0.72" stroke="#BFAADC" stroke-opacity="0.3"/>
-<text x="200" y="509" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.8" font-weight="600" fill="#BFAADC" text-anchor="middle">UPCM v1 zero-copy mmap · MTL4Archive (2.2 ms)</text>
-<text x="200" y="527" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#948F84" text-anchor="middle">Unified placement MTLHeap: 512 MiB (iOS) / 768 MiB (Mac)</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="968" viewBox="0 0 400 968" role="img" aria-labelledby="title desc">
+<title id="title">How Upcello works</title>
+<desc id="desc">Mac, iOS and upcello CLI host one Metal 4.1 engine running FLUX.1 VAE Encode, 50-Block DiT and Strip-Tiled VAE Decode.</desc>
+<defs><linearGradient id="canvas" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1C1E26"/><stop offset="0.52" stop-color="#161823"/><stop offset="1" stop-color="#0A0B0E"/></linearGradient><radialGradient id="glow0" cx="200" cy="470" r="320" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#7AC4BA" stop-opacity="0.08"/><stop offset="1" stop-color="#7AC4BA" stop-opacity="0"/></radialGradient><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L9 5L1 9" fill="none" stroke="#928E85" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<rect width="400" height="968" rx="24" fill="url(#canvas)"/><rect width="400" height="968" rx="24" fill="url(#glow0)"/><rect x="0.5" y="0.5" width="399" height="967" rx="23.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<text x="24" y="44" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#928E85" letter-spacing="1.2">ONE ENGINE, THREE HOSTS</text>
+<rect x="24" y="62" width="108" height="86" rx="14" fill="#232632" fill-opacity="0.75" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<rect x="59" y="74" width="38" height="38" rx="10.64" fill="#7AC4BA" fill-opacity="0.12" stroke="#7AC4BA" stroke-opacity="0.38"/><g transform="translate(67.36 82.36) scale(0.89)" fill="none" stroke="#7AC4BA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></g>
+<text x="78" y="134" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#F2F0EB" text-anchor="middle">Mac app</text>
+<rect x="146" y="62" width="108" height="86" rx="14" fill="#232632" fill-opacity="0.75" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<rect x="181" y="74" width="38" height="38" rx="10.64" fill="#7AC4BA" fill-opacity="0.12" stroke="#7AC4BA" stroke-opacity="0.38"/><g transform="translate(189.36 82.36) scale(0.89)" fill="none" stroke="#7AC4BA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 18h2"/></g>
+<text x="200" y="134" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#F2F0EB" text-anchor="middle">iOS app</text>
+<rect x="268" y="62" width="108" height="86" rx="14" fill="#232632" fill-opacity="0.75" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<rect x="303" y="74" width="38" height="38" rx="10.64" fill="#7AC4BA" fill-opacity="0.12" stroke="#7AC4BA" stroke-opacity="0.38"/><g transform="translate(311.36 82.36) scale(0.89)" fill="none" stroke="#7AC4BA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="M7.5 10l2.8 2.5-2.8 2.5"/><path d="M12.5 15.5h4"/></g>
+<text x="322" y="134" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#F2F0EB" text-anchor="middle">upcello</text>
+<path d="M200 148 L200 176" stroke="#928E85" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+<rect x="24" y="182" width="352" height="76" rx="14" fill="#232632" fill-opacity="0.75" stroke="#EDCC8A" stroke-opacity="0.35"/>
+<text x="42" y="210" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#EDCC8A">EngineStore &amp; Lease</text>
+<text x="42" y="232" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#C9C5BC">flock GPU arbitration, memory policy, cancellation</text>
+<path d="M200 258 L200 286" stroke="#928E85" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+<rect x="24" y="292" width="352" height="330" rx="14" fill="#0A0B0E" fill-opacity="0.62" stroke="#7AC4BA" stroke-opacity="0.4"/>
+<text x="42" y="322" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#7AC4BA">UpcelloInferenceEngine</text>
+<text x="42" y="343" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#928E85">an actor on Metal 4.1</text>
+<rect x="42" y="362" width="316" height="62" rx="14" fill="#232632" fill-opacity="0.85" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<text x="58" y="389" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#F2F0EB">FLUX.1 VAE Encode</text>
+<text x="58" y="409" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#928E85">1024² tile to 128²×16 latent</text>
+<path d="M200 424 L200 438" stroke="#928E85" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+<rect x="42" y="440" width="316" height="62" rx="14" fill="#232632" fill-opacity="0.85" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<text x="58" y="467" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#F2F0EB">50-Block Kandinsky DiT</text>
+<text x="58" y="487" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#928E85">1-step flow, 26 baked steps</text>
+<path d="M200 502 L200 516" stroke="#928E85" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+<rect x="42" y="518" width="316" height="62" rx="14" fill="#232632" fill-opacity="0.85" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<text x="58" y="545" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#F2F0EB">Strip-Tiled VAE Decode</text>
+<text x="58" y="565" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#928E85">bit-exact on 512 or 768 MiB</text>
+<text x="42" y="610" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#C9C5BC">Zero-copy UPCM v1 · 2.2 ms warm PSOs</text>
+<path d="M200 622 L200 650" stroke="#928E85" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+<text x="212" y="642" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#928E85">≤ 128 MiB Hann ring</text>
+<rect x="84" y="656" width="232" height="34" rx="17" fill="#232632" fill-opacity="0.75" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<text x="200" y="678" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#F2F0EB" text-anchor="middle">Hann blend</text>
+<path d="M200 690 L200 710" stroke="#928E85" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+<rect x="84" y="712" width="232" height="34" rx="17" fill="#232632" fill-opacity="0.75" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<text x="200" y="734" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#F2F0EB" text-anchor="middle">ICC &amp; Gain Map</text>
+<path d="M200 746 L200 766" stroke="#928E85" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+<rect x="84" y="768" width="232" height="34" rx="17" fill="#232632" fill-opacity="0.75" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<text x="200" y="790" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#F2F0EB" text-anchor="middle">Parallel PNG</text>
+<path d="M200 802 L200 822" stroke="#928E85" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+<rect x="84" y="824" width="232" height="34" rx="17" fill="#232632" fill-opacity="0.75" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<text x="200" y="846" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#F2F0EB" text-anchor="middle">Privacy policy</text>
+<path d="M200 858 L200 878" stroke="#928E85" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+<rect x="84" y="880" width="232" height="34" rx="17" fill="#232632" fill-opacity="0.75" stroke="#EDCC8A" stroke-opacity="0.3"/>
+<text x="200" y="902" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#EDCC8A" text-anchor="middle">History</text>
+<text x="24" y="942" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#928E85">Cancelled renders never reach History.</text>
 </svg>
