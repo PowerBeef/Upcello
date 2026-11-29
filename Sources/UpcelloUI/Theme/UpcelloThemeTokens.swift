@@ -72,4 +72,42 @@ public enum UpcelloTheme {
         public static let stage: CGFloat = 22
         public static let dock: CGFloat = 28
     }
+
+    public enum Typography {
+        public static let title: Font = .system(size: 17, weight: .semibold, design: .rounded)
+        public static let body: Font = .system(size: 15, weight: .regular)
+        public static let bodyMedium: Font = .system(size: 15, weight: .medium)
+        public static let subhead: Font = .system(size: 13, weight: .regular)
+        public static let subheadMedium: Font = .system(size: 13, weight: .medium)
+        public static let caption: Font = .system(size: 12, weight: .medium)
+        public static let micro: Font = .system(size: 11, weight: .medium)
+        public static let monoMetric: Font = .system(size: 12, weight: .medium, design: .monospaced)
+    }
+
+    public enum MotionKind: Sendable {
+        /// Geometric / layout transitions — disabled when Reduce Motion is active.
+        case spatial
+        /// Opacity / crossfade transitions — softens to 0.18 s linear dissolve under Reduce Motion.
+        case dissolve
+    }
+
+    public enum Motion {
+        /// Critically-damped `-ello` spring (response 0.31, damping 0.84, zero bounce).
+        public static let spring: Animation = .spring(response: 0.31, dampingFraction: 0.84)
+        public static let quickSpring: Animation = .spring(response: 0.22, dampingFraction: 0.88)
+        public static let dissolve: Animation = .easeOut(duration: 0.18)
+
+        public static func animation(for kind: MotionKind, reduceMotion: Bool) -> Animation? {
+            if reduceMotion {
+                switch kind {
+                case .spatial: return nil
+                case .dissolve: return dissolve
+                }
+            }
+            switch kind {
+            case .spatial: return spring
+            case .dissolve: return dissolve
+            }
+        }
+    }
 }

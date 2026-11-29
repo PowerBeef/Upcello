@@ -556,6 +556,24 @@ public enum UpcelloImageIO {
         _ = try fm.replaceItemAt(url, withItemAt: tmpURL, backupItemName: nil, options: [])
     }
 
+    /// Creates an 8-bit display-ready `CGImage` from floating-point `[0, 1]` HWC RGB (+ optional alpha)
+    /// in the requested color space (used for 120 Hz Metal viewport display without temporary disk writes).
+    public static func makeDisplayCGImage(
+        rgbHWC: [Float],
+        alphaPlane: [Float]?,
+        width: Int,
+        height: Int,
+        colorSpace: CGColorSpace
+    ) throws -> CGImage {
+        try make8BitCGImage(
+            rgbHWC: rgbHWC,
+            alphaPlane: alphaPlane,
+            width: width,
+            height: height,
+            colorSpace: colorSpace
+        )
+    }
+
     private static func make8BitCGImage(
         rgbHWC: [Float],
         alphaPlane: [Float]?,
@@ -1051,6 +1069,277 @@ public enum UpcelloImagePipeline {
             tilingGpuMilliseconds: upscaled.tilingGpuMilliseconds,
             totalGpuMilliseconds: upscaled.totalGpuMilliseconds,
             totalWallMilliseconds: wallMs
+        )
+    }
+
+    public struct InMemoryResult: Sendable {
+        public let rgbHWC: [Float]
+        public let alphaPlane: [Float]?
+        public let gainMap: UpcelloGainMapData?
+        public let width: Int
+        public let height: Int
+        public let isPreviewCrop: Bool
+        public let previewCropNormalizedRect: CGRect
+        public let summary: UpcelloFileUpscaleSummary
+    }
+
+    /// Runs full super-resolution in memory for interactive darkroom inspection prior to explicit export.
+    public static func upscaleInMemory(
+        decoded: UpcelloDecodedImage,
+        inputPath: String,
+        modelURL: URL,
+        scale: UpscaleFactor,
+        creativity: CreativityLevel = .balanced,
+        forceStrip512MiB: Bool = false,
+        engine: UpcelloInferenceEngine = .shared,
+        onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
+    ) async throws -> InMemoryResult {
+        let wallStart = CFAbsoluteTimeGetCurrent()
+        let plan = TileGridPlanner.plan(
+            inputSize: PixelSize(width: decoded.width, height: decoded.height),
+            scale: scale.rawValue
+        )
+        let loadStats = try await engine.loadModel(at: modelURL)
+
+        let workingRGB: [Float]
+        let workingAlpha: [Float]?
+        if plan.wasDownscaledForOutputCap {
+            workingRGB = try await engine.bicubicResizeHWC(
+                srcHWC: decoded.rgbHWC,
+                srcWidth: decoded.width,
+                srcHeight: decoded.height,
+                channels: 3,
+                dstWidth: plan.workingInputSize.width,
+                dstHeight: plan.workingInputSize.height,
+                clamp01: true
+            )
+            if let alpha = decoded.alphaPlane {
+                workingAlpha = try await engine.bicubicResizeHWC(
+                    srcHWC: alpha,
+                    srcWidth: decoded.width,
+                    srcHeight: decoded.height,
+                    channels: 1,
+                    dstWidth: plan.workingInputSize.width,
+                    dstHeight: plan.workingInputSize.height,
+                    clamp01: true
+                )
+            } else {
+                workingAlpha = nil
+            }
+        } else {
+            workingRGB = decoded.rgbHWC
+            workingAlpha = decoded.alphaPlane
+        }
+
+        let upscaled = try await engine.upscaleRGBImage(
+            srcRGBHWC: workingRGB,
+            srcWidth: plan.workingInputSize.width,
+            srcHeight: plan.workingInputSize.height,
+            scale: scale,
+            creativity: creativity,
+            forceStrip512MiB: forceStrip512MiB,
+            onTileProgress: onTileProgress,
+            shouldCancel: { Task.isCancelled }
+        )
+
+        let outputAlpha: [Float]?
+        if let alpha = workingAlpha {
+            outputAlpha = (scale == .x1) ? alpha : try await engine.bicubicResizeHWC(
+                srcHWC: alpha,
+                srcWidth: plan.workingInputSize.width,
+                srcHeight: plan.workingInputSize.height,
+                channels: 1,
+                dstWidth: upscaled.outputWidth,
+                dstHeight: upscaled.outputHeight,
+                clamp01: true
+            )
+        } else {
+            outputAlpha = nil
+        }
+
+        let outputGainMap: UpcelloGainMapData?
+        if let gm = decoded.gainMap {
+            let ratioW = Double(upscaled.outputWidth) / Double(decoded.width)
+            let ratioH = Double(upscaled.outputHeight) / Double(decoded.height)
+            let gmOutW = max(1, Int((Double(gm.width) * ratioW).rounded()))
+            let gmOutH = max(1, Int((Double(gm.height) * ratioH).rounded()))
+            let resizedGM = try await engine.bicubicResizeHWC(
+                srcHWC: gm.plane,
+                srcWidth: gm.width,
+                srcHeight: gm.height,
+                channels: 1,
+                dstWidth: gmOutW,
+                dstHeight: gmOutH,
+                clamp01: true
+            )
+            outputGainMap = UpcelloGainMapData(
+                auxiliaryType: gm.auxiliaryType,
+                width: gmOutW,
+                height: gmOutH,
+                plane: resizedGM,
+                metadata: gm.metadata
+            )
+        } else {
+            outputGainMap = nil
+        }
+
+        let wallMs = (CFAbsoluteTimeGetCurrent() - wallStart) * 1000.0
+        let summary = UpcelloFileUpscaleSummary(
+            inputPath: inputPath,
+            outputPath: "",
+            format: "memory",
+            bitDepth: decoded.originalBitDepth,
+            inputWidth: decoded.width,
+            inputHeight: decoded.height,
+            workingWidth: plan.workingInputSize.width,
+            workingHeight: plan.workingInputSize.height,
+            outputWidth: upscaled.outputWidth,
+            outputHeight: upscaled.outputHeight,
+            scale: scale.rawValue,
+            creativity: creativity.rawValue,
+            creativityLabel: creativity.semanticLabel,
+            wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
+            preservedICCProfile: decoded.colorSpaceICCData != nil,
+            preservedAlpha: outputAlpha != nil,
+            preservedGainMap: outputGainMap != nil,
+            tierID: loadStats.tierID,
+            heapMiB: upscaled.heapSizeBytes / (1024 * 1024),
+            ringBufferMiB: Double(upscaled.ringBufferBytes) / (1024.0 * 1024.0),
+            psoArchiveHit: loadStats.psoArchiveHit,
+            psoCompileMilliseconds: loadStats.psoCompileMilliseconds,
+            tileRows: upscaled.tileRows,
+            tileColumns: upscaled.tileColumns,
+            totalTiles: upscaled.totalTiles,
+            vaeEncGpuMilliseconds: upscaled.vaeEncGpuMilliseconds,
+            ditGpuMilliseconds: upscaled.ditGpuMilliseconds,
+            vaeDecGpuMilliseconds: upscaled.vaeDecGpuMilliseconds,
+            tilingGpuMilliseconds: upscaled.tilingGpuMilliseconds,
+            totalGpuMilliseconds: upscaled.totalGpuMilliseconds,
+            totalWallMilliseconds: wallMs
+        )
+        return InMemoryResult(
+            rgbHWC: upscaled.rgbHWC,
+            alphaPlane: outputAlpha,
+            gainMap: outputGainMap,
+            width: upscaled.outputWidth,
+            height: upscaled.outputHeight,
+            isPreviewCrop: false,
+            previewCropNormalizedRect: CGRect(x: 0, y: 0, width: 1, height: 1),
+            summary: summary
+        )
+    }
+
+    /// Runs a single-tile (`1024 × 1024` output) preview crop in memory for instant Creativity testing.
+    public static func previewCropInMemory(
+        decoded: UpcelloDecodedImage,
+        inputPath: String,
+        modelURL: URL,
+        scale: UpscaleFactor,
+        creativity: CreativityLevel = .balanced,
+        cropOriginX: Int,
+        cropOriginY: Int,
+        forceStrip512MiB: Bool = false,
+        engine: UpcelloInferenceEngine = .shared
+    ) async throws -> InMemoryResult {
+        let wallStart = CFAbsoluteTimeGetCurrent()
+        let loadStats = try await engine.loadModel(at: modelURL)
+
+        let lqSize = scale.lqTileSize
+        let cropW = min(decoded.width, lqSize)
+        let cropH = min(decoded.height, lqSize)
+        let ox = min(max(cropOriginX, 0), max(0, decoded.width - cropW))
+        let oy = min(max(cropOriginY, 0), max(0, decoded.height - cropH))
+
+        var cropRGB = [Float](repeating: 0, count: cropW * cropH * 3)
+        var cropAlpha: [Float]? = decoded.alphaPlane != nil ? [Float](repeating: 1, count: cropW * cropH) : nil
+        for y in 0..<cropH {
+            for x in 0..<cropW {
+                let srcP = (oy + y) * decoded.width + (ox + x)
+                let dstP = y * cropW + x
+                cropRGB[dstP * 3 + 0] = decoded.rgbHWC[srcP * 3 + 0]
+                cropRGB[dstP * 3 + 1] = decoded.rgbHWC[srcP * 3 + 1]
+                cropRGB[dstP * 3 + 2] = decoded.rgbHWC[srcP * 3 + 2]
+                if let a = decoded.alphaPlane {
+                    cropAlpha?[dstP] = a[srcP]
+                }
+            }
+        }
+
+        let upscaled = try await engine.upscaleRGBImage(
+            srcRGBHWC: cropRGB,
+            srcWidth: cropW,
+            srcHeight: cropH,
+            scale: scale,
+            creativity: creativity,
+            forceStrip512MiB: forceStrip512MiB,
+            onTileProgress: nil,
+            shouldCancel: { Task.isCancelled }
+        )
+
+        let outputAlpha: [Float]?
+        if let a = cropAlpha {
+            outputAlpha = (scale == .x1) ? a : try await engine.bicubicResizeHWC(
+                srcHWC: a,
+                srcWidth: cropW,
+                srcHeight: cropH,
+                channels: 1,
+                dstWidth: upscaled.outputWidth,
+                dstHeight: upscaled.outputHeight,
+                clamp01: true
+            )
+        } else {
+            outputAlpha = nil
+        }
+
+        let normRect = CGRect(
+            x: Double(ox) / Double(max(1, decoded.width)),
+            y: Double(oy) / Double(max(1, decoded.height)),
+            width: Double(cropW) / Double(max(1, decoded.width)),
+            height: Double(cropH) / Double(max(1, decoded.height))
+        )
+        let wallMs = (CFAbsoluteTimeGetCurrent() - wallStart) * 1000.0
+        let summary = UpcelloFileUpscaleSummary(
+            inputPath: inputPath,
+            outputPath: "",
+            format: "preview",
+            bitDepth: decoded.originalBitDepth,
+            inputWidth: cropW,
+            inputHeight: cropH,
+            workingWidth: cropW,
+            workingHeight: cropH,
+            outputWidth: upscaled.outputWidth,
+            outputHeight: upscaled.outputHeight,
+            scale: scale.rawValue,
+            creativity: creativity.rawValue,
+            creativityLabel: creativity.semanticLabel,
+            wasDownscaledForOutputCap: false,
+            preservedICCProfile: decoded.colorSpaceICCData != nil,
+            preservedAlpha: outputAlpha != nil,
+            preservedGainMap: false,
+            tierID: loadStats.tierID,
+            heapMiB: upscaled.heapSizeBytes / (1024 * 1024),
+            ringBufferMiB: 0,
+            psoArchiveHit: loadStats.psoArchiveHit,
+            psoCompileMilliseconds: loadStats.psoCompileMilliseconds,
+            tileRows: 1,
+            tileColumns: 1,
+            totalTiles: 1,
+            vaeEncGpuMilliseconds: upscaled.vaeEncGpuMilliseconds,
+            ditGpuMilliseconds: upscaled.ditGpuMilliseconds,
+            vaeDecGpuMilliseconds: upscaled.vaeDecGpuMilliseconds,
+            tilingGpuMilliseconds: upscaled.tilingGpuMilliseconds,
+            totalGpuMilliseconds: upscaled.totalGpuMilliseconds,
+            totalWallMilliseconds: wallMs
+        )
+        return InMemoryResult(
+            rgbHWC: upscaled.rgbHWC,
+            alphaPlane: outputAlpha,
+            gainMap: nil,
+            width: upscaled.outputWidth,
+            height: upscaled.outputHeight,
+            isPreviewCrop: true,
+            previewCropNormalizedRect: normRect,
+            summary: summary
         )
     }
 }

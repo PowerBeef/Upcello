@@ -219,8 +219,11 @@ targets:
           - UpcelloMac.entitlements
       - path: Sources/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: Sources/Resources/Assets.xcassets
+        buildPhase: resources
     settings:
       base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.mac
         PRODUCT_NAME: Upcello
         WRAPPER_NAME: Upcello.app
@@ -251,8 +254,11 @@ targets:
           - UpcelloiOSRelease.entitlements
       - path: Sources/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: Sources/Resources/Assets.xcassets
+        buildPhase: resources
     settings:
       base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello
         PRODUCT_NAME: Upcello
         PRODUCT_MODULE_NAME: UpcelloiOS
