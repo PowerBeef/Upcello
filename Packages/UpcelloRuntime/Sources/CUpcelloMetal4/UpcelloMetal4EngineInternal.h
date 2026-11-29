@@ -661,6 +661,43 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLComputePipelineState> psoVaeUpConv2x2_128 = nil;
     id<MTLComputePipelineState> psoVaeUpConv2x2_256 = nil;
     id<MTLComputePipelineState> psoVaeUpConv2x2_512 = nil;
+
+    // === Phase 2 VAE fields ===
+    // V3: Compile-time specialized conv3x3 PSOs [epilogueMode: 0=store, 1=resInPlace, 2=resOutOfPlace][emitGN: 0=no, 1=yes]
+    id<MTLComputePipelineState> psoVaeConvS1_128_ep[2][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS1_256_ep[2][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS1_512_ep[3][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS1_512x34_ep[3][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS1_1024_ep[2][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS1_1024x68_ep[1][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS1_1024x66_ep[2][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS1_1024x34_ep[2][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS1_1024x18_ep[1][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS1_1024x960_ep[2][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS2_256_ep[1][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS2_512_ep[1][2] = {};
+    id<MTLComputePipelineState> psoVaeConvS2_1024_ep[1][2] = {};
+    id<MTLComputePipelineState> psoVaeUpConv2x2_128_gn = nil;
+    id<MTLComputePipelineState> psoVaeUpConv2x2_256_gn = nil;
+    id<MTLComputePipelineState> psoVaeUpConv2x2_512_gn = nil;
+    id<MTLComputePipelineState> psoVaeGNFinalize256 = nil;
+
+    // V3c: SLC-resident ping-pong strip buffers (0 MiB extra heap!)
+    id<MTLBuffer> vaeBufStrip512Act34 = nil;     // [384 .. 393 MiB) (9 MiB: 34x512x256/128 BF16, 512M & 768M!)
+    id<MTLBuffer> vaeBufStrip512Act34B = nil;    // [393 .. 402 MiB) (9 MiB: ping-pong partner for 512²!)
+    id<MTLBuffer> vaeBuf512_StripT0B = nil;      // [176 .. 193 MiB) (17 MiB: ping-pong partner for Studio 512M up2.up!)
+    id<MTLBuffer> vaeBuf512_StripH1ActB = nil;   // [149 .. 158 MiB) (9 MiB: ping-pong partner for Studio 512M up3!)
+    id<MTLBuffer> vaeBuf512_StripH1B = nil;      // [173 .. 181 MiB) (8 MiB: ping-pong partner for Studio 512M up3 conv1!)
+    id<MTLBuffer> vaeBuf768_Res1024Act66A = nil; // [512 .. 529 MiB) (17 MiB: 66x1024x128 BF16, 768M down0/up3.res1..2)
+    id<MTLBuffer> vaeBuf768_Res1024Act66B = nil; // [529 .. 546 MiB) (17 MiB: ping-pong partner!)
+    id<MTLBuffer> vaeBuf768_Up3Res0Act66A = nil; // [256 .. 273 MiB) (17 MiB: 66x1024x128 BF16, 768M up3.res0.conv2)
+    id<MTLBuffer> vaeBuf768_Up3Res0Act66B = nil; // [273 .. 290 MiB) (17 MiB: ping-pong partner!)
+
+    // V3b: Aliased 4 MiB fused GNPartial buffers for 1024² (8,192 blocks = 4 MiB, 0 MiB extra heap!)
+    id<MTLBuffer> vaeBufGNPartials_196 = nil;    // [196 .. 200 MiB) (Studio 512M up3 conv2)
+    id<MTLBuffer> vaeBufGNPartials_260 = nil;    // [260 .. 264 MiB) (Enc CB0 rgb_to_conv_in3, 512M & 768M)
+    id<MTLBuffer> vaeBufGNPartials_768_292 = nil;// [292 .. 296 MiB) (768M up3.res0.conv2)
+    id<MTLBuffer> vaeBufGNPartials_768_548 = nil;// [548 .. 552 MiB) (768M down0 & up3.res1..2)
 };
 
 namespace upcello {
