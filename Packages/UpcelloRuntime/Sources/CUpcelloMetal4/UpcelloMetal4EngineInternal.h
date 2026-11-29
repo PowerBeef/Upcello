@@ -26,6 +26,7 @@ namespace upcello {
 constexpr NSUInteger kPageAlign = 16384u;
 constexpr uint32_t kModelDim = 2560u;
 constexpr uint32_t kFFDim = 10240u;
+constexpr uint32_t kFFStride = 10368u; // +128B (INT8) / +256B (BF16) L1 set de-aliasing stride (128B aligned)
 constexpr uint32_t kQKVDim = 7680u;
 constexpr uint32_t kSeqLen = 4096u;
 constexpr uint32_t kNumHeads = 20u;
@@ -36,12 +37,14 @@ constexpr float kVAEScalingFactor = 0.3611f;
 struct K1Params {
     uint32_t dim;
     uint32_t mode; // 0=BF16, 1=SmoothQuant i8
+    uint32_t inStride;
+    uint32_t outStride;
 };
 
 struct K2Params {
-    uint32_t epilogueMode;
-    uint32_t hasBias;
     uint32_t N;
+    uint32_t M;
+    uint32_t outStride;
     uint32_t reserved;
 };
 
@@ -548,6 +551,17 @@ struct UpcelloMetal4EngineOpaque {
     std::vector<ProfileSpan> cbSpans;
     UpcelloKernelProfileReport lastProfile{};
     os_log_t signpostLog = nil;
+
+    // === Phase 1C DiT fields ===
+    id<MTLTensor> tenHBF16_7680 = nil;
+    id<MTLComputePipelineState> psoW8A8QKV = nil;
+    id<MTLComputePipelineState> psoW8A8AttnOut = nil;
+    id<MTLComputePipelineState> psoW8A8FFIn = nil;
+    id<MTLComputePipelineState> psoW8A8FFOut = nil;
+    id<MTLComputePipelineState> psoBF16QKV = nil;
+    id<MTLComputePipelineState> psoBF16AttnOut = nil;
+    id<MTLComputePipelineState> psoBF16FFIn = nil;
+    id<MTLComputePipelineState> psoBF16FFOut = nil;
 };
 
 namespace upcello {
@@ -922,6 +936,8 @@ struct PSOBatchItem {
     NSUInteger reqThreads = 0;
     bool tgMultipleOf32 = true;
     __strong id<MTLComputePipelineState> *targetSlot = nullptr;
+    MTLFunctionConstantValues *constantValues = nil;
+    NSString *specializedName = nil;
 };
 
 void collectVAEPSOs(

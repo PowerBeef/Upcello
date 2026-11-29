@@ -175,13 +175,36 @@ bool bindLinearWeight(
     return false;
 }
 
+enum class DiTProjKind : uint8_t {
+    QKV = 0,
+    AttnOut = 1,
+    FFIn = 2,
+    FFOut = 3
+};
+
+inline MTLFunctionConstantValues *makeDiTSpecConstants(
+    uint32_t epilogueMode,
+    bool hasBias,
+    uint32_t staticK,
+    uint32_t swizzleMode
+) {
+    MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
+    [fcv setConstantValue:&epilogueMode type:MTLDataTypeUInt atIndex:0];
+    [fcv setConstantValue:&hasBias type:MTLDataTypeBool atIndex:1];
+    [fcv setConstantValue:&staticK type:MTLDataTypeUInt atIndex:2];
+    [fcv setConstantValue:&swizzleMode type:MTLDataTypeUInt atIndex:3];
+    return fcv;
+}
+
 inline void encodeMatmulProjection(
     UpcelloMetal4EngineOpaque *eng,
     id<MTL4ComputeCommandEncoder> enc,
+    DiTProjKind kind,
     const LinearWeightBinding &wb,
     id<MTLTensor> actBF16,
     id<MTLTensor> actI8,
     id<MTLBuffer> outBuf,
+    id<MTLTensor> outTensor,
     uint64_t gateOffset,
     uint64_t xattnBiasOffset,
     uint64_t k2ParamSlot
@@ -191,30 +214,87 @@ inline void encodeMatmulProjection(
     const uint64_t biasGPU = wb.hasBias ? (mmapGPU + wb.biasOffset) : dummyGPU;
     const uint64_t gateGPU = (gateOffset != 0) ? (mmapGPU + gateOffset) : dummyGPU;
     const uint64_t xattnGPU = (xattnBiasOffset != 0) ? (mmapGPU + xattnBiasOffset) : dummyGPU;
+    const uint64_t paramGPU = eng->bufParams.gpuAddress + k2ParamSlot;
 
     if (wb.dtype == 45u) {
         [eng->argTable setResource:actI8.gpuResourceID atBufferIndex:0];
         [eng->argTable setResource:wb.weightTensor.gpuResourceID atBufferIndex:1];
-        [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
-        [eng->argTable setAddress:eng->bufActScale.gpuAddress atIndex:3];
-        [eng->argTable setAddress:(mmapGPU + wb.chScaleOffset) atIndex:4];
-        [eng->argTable setAddress:biasGPU atIndex:5];
-        [eng->argTable setAddress:gateGPU atIndex:6];
-        [eng->argTable setAddress:xattnGPU atIndex:7];
-        [eng->argTable setAddress:(eng->bufParams.gpuAddress + k2ParamSlot) atIndex:8];
-        [enc setComputePipelineState:eng->psoMatmulW8A8];
+        switch (kind) {
+            case DiTProjKind::QKV:
+            case DiTProjKind::FFIn: {
+                [eng->argTable setResource:outTensor.gpuResourceID atBufferIndex:2];
+                [eng->argTable setAddress:eng->bufActScale.gpuAddress atIndex:3];
+                [eng->argTable setAddress:(mmapGPU + wb.chScaleOffset) atIndex:4];
+                [eng->argTable setAddress:biasGPU atIndex:5];
+                [eng->argTable setAddress:paramGPU atIndex:6];
+                [enc setComputePipelineState:(kind == DiTProjKind::QKV) ? eng->psoW8A8QKV : eng->psoW8A8FFIn];
+                const MTLSize grid = (kind == DiTProjKind::FFIn)
+                    ? MTLSizeMake((wb.N / 256u) * (kSeqLen / 32u), 1, 1) // 1D N-group=4 L2/SLC swizzle
+                    : MTLSizeMake(wb.N / 256u, kSeqLen / 32u, 1);        // Native 2D raster
+                [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                break;
+            }
+            case DiTProjKind::AttnOut: {
+                [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
+                [eng->argTable setAddress:eng->bufActScale.gpuAddress atIndex:3];
+                [eng->argTable setAddress:(mmapGPU + wb.chScaleOffset) atIndex:4];
+                [eng->argTable setAddress:biasGPU atIndex:5];
+                [eng->argTable setAddress:gateGPU atIndex:6];
+                [eng->argTable setAddress:xattnGPU atIndex:7];
+                [eng->argTable setAddress:paramGPU atIndex:8];
+                [enc setComputePipelineState:eng->psoW8A8AttnOut];
+                [enc dispatchThreadgroups:MTLSizeMake(wb.N / 128u, kSeqLen / 64u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                break;
+            }
+            case DiTProjKind::FFOut: {
+                [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
+                [eng->argTable setAddress:eng->bufActScale.gpuAddress atIndex:3];
+                [eng->argTable setAddress:(mmapGPU + wb.chScaleOffset) atIndex:4];
+                [eng->argTable setAddress:gateGPU atIndex:5];
+                [eng->argTable setAddress:paramGPU atIndex:6];
+                [enc setComputePipelineState:eng->psoW8A8FFOut];
+                [enc dispatchThreadgroups:MTLSizeMake(wb.N / 256u, kSeqLen / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                break;
+            }
+        }
     } else {
         [eng->argTable setResource:actBF16.gpuResourceID atBufferIndex:0];
         [eng->argTable setResource:wb.weightTensor.gpuResourceID atBufferIndex:1];
-        [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
-        [eng->argTable setAddress:biasGPU atIndex:3];
-        [eng->argTable setAddress:gateGPU atIndex:4];
-        [eng->argTable setAddress:xattnGPU atIndex:5];
-        [eng->argTable setAddress:(eng->bufParams.gpuAddress + k2ParamSlot) atIndex:6];
-        [enc setComputePipelineState:eng->psoMatmulBF16];
+        switch (kind) {
+            case DiTProjKind::QKV:
+            case DiTProjKind::FFIn: {
+                [eng->argTable setResource:outTensor.gpuResourceID atBufferIndex:2];
+                [eng->argTable setAddress:biasGPU atIndex:3];
+                [eng->argTable setAddress:paramGPU atIndex:4];
+                [enc setComputePipelineState:(kind == DiTProjKind::QKV) ? eng->psoBF16QKV : eng->psoBF16FFIn];
+                [enc dispatchThreadgroups:MTLSizeMake(wb.N / 256u, kSeqLen / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                break;
+            }
+            case DiTProjKind::AttnOut: {
+                [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
+                [eng->argTable setAddress:biasGPU atIndex:3];
+                [eng->argTable setAddress:gateGPU atIndex:4];
+                [eng->argTable setAddress:xattnGPU atIndex:5];
+                [eng->argTable setAddress:paramGPU atIndex:6];
+                [enc setComputePipelineState:eng->psoBF16AttnOut];
+                [enc dispatchThreadgroups:MTLSizeMake(wb.N / 256u, kSeqLen / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                break;
+            }
+            case DiTProjKind::FFOut: {
+                [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
+                [eng->argTable setAddress:gateGPU atIndex:3];
+                [eng->argTable setAddress:paramGPU atIndex:4];
+                [enc setComputePipelineState:eng->psoBF16FFOut];
+                [enc dispatchThreadgroups:MTLSizeMake(wb.N / 256u, kSeqLen / 64u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                break;
+            }
+        }
     }
-    [enc dispatchThreadgroups:MTLSizeMake(wb.N / 64u, kSeqLen / 64u, 1)
-        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 bool snapshotXResToFloat(UpcelloMetal4EngineOpaque *eng, float *dstFloat, NSString **outErr) {
@@ -549,17 +629,48 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
             }
         }
 
-        // Assemble unified PSO batch (DiT + VAE + Tiling) — all 36 kernels dispatch exact multiples of 32 threads!
+        // Assemble unified PSO batch (DiT + VAE + Tiling) — all kernels dispatch exact multiples of 32 threads!
         std::vector<PSOBatchItem> psoBatch;
-        psoBatch.reserve(36);
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_patchify_in_layer",     0,   true, &eng->psoPatchify});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_adaln_quant",           0,   true, &eng->psoAdaLNQuant});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_quantize_tokens",       0,   true, &eng->psoQuantTokens});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_matmul_w8a8",           128, true, &eng->psoMatmulW8A8});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_matmul_bf16",           128, true, &eng->psoMatmulBF16});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_qk_rmsnorm_rope_split", 0,   true, &eng->psoQKRopeSplit});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_flash_attention_d128",  128, true, &eng->psoFlashAttnD128});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_out_unpatchify_flow",   0,   true, &eng->psoOutUnpatchFlow});
+        psoBatch.reserve(48);
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_patchify_in_layer",       0,   true, &eng->psoPatchify});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_adaln_quant",             0,   true, &eng->psoAdaLNQuant});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_quantize_tokens",         0,   true, &eng->psoQuantTokens});
+        // Phase 1C specialized DiT GEMM PSOs (static K + specialized epilogue + winning tile & swizzle)
+        psoBatch.push_back(PSOBatchItem{
+            ditLib, @"dit_matmul_w8a8_32x256_store",  128, true, &eng->psoW8A8QKV,
+            makeDiTSpecConstants(0u, true,  kModelDim, 0u), @"dit_w8a8_qkv"
+        });
+        psoBatch.push_back(PSOBatchItem{
+            ditLib, @"dit_matmul_w8a8_64x128_res",    128, true, &eng->psoW8A8AttnOut,
+            makeDiTSpecConstants(2u, true,  kModelDim, 0u), @"dit_w8a8_attn_out"
+        });
+        psoBatch.push_back(PSOBatchItem{
+            ditLib, @"dit_matmul_w8a8_32x256_store",  128, true, &eng->psoW8A8FFIn,
+            makeDiTSpecConstants(1u, false, kModelDim, 1u), @"dit_w8a8_ff_in"
+        });
+        psoBatch.push_back(PSOBatchItem{
+            ditLib, @"dit_matmul_w8a8_32x256_res_tg", 128, true, &eng->psoW8A8FFOut,
+            makeDiTSpecConstants(3u, false, kFFDim,    0u), @"dit_w8a8_ff_out"
+        });
+        psoBatch.push_back(PSOBatchItem{
+            ditLib, @"dit_matmul_bf16_32x256_store",  128, true, &eng->psoBF16QKV,
+            makeDiTSpecConstants(0u, true,  kModelDim, 0u), @"dit_bf16_qkv"
+        });
+        psoBatch.push_back(PSOBatchItem{
+            ditLib, @"dit_matmul_bf16_32x256_res",    128, true, &eng->psoBF16AttnOut,
+            makeDiTSpecConstants(2u, true,  kModelDim, 0u), @"dit_bf16_attn_out"
+        });
+        psoBatch.push_back(PSOBatchItem{
+            ditLib, @"dit_matmul_bf16_32x256_store",  128, true, &eng->psoBF16FFIn,
+            makeDiTSpecConstants(1u, false, kModelDim, 0u), @"dit_bf16_ff_in"
+        });
+        psoBatch.push_back(PSOBatchItem{
+            ditLib, @"dit_matmul_bf16_64x256_res_tg", 256, true, &eng->psoBF16FFOut,
+            makeDiTSpecConstants(3u, false, kFFDim,    0u), @"dit_bf16_ff_out"
+        });
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_qk_rmsnorm_rope_split",   0,   true, &eng->psoQKRopeSplit});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_flash_attention_d128",    128, true, &eng->psoFlashAttnD128});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_out_unpatchify_flow",     0,   true, &eng->psoOutUnpatchFlow});
         if (wantVAE) {
             collectVAEPSOs(eng, vaeLib, psoBatch);
         }
@@ -600,7 +711,15 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
             fn.library = item.library;
             fn.name = item.fnName;
             MTL4ComputePipelineDescriptor *pd = [[MTL4ComputePipelineDescriptor alloc] init];
-            pd.computeFunctionDescriptor = fn;
+            if (item.constantValues != nil) {
+                MTL4SpecializedFunctionDescriptor *specFn = [[MTL4SpecializedFunctionDescriptor alloc] init];
+                specFn.functionDescriptor = fn;
+                specFn.constantValues = item.constantValues;
+                specFn.specializedName = item.specializedName ?: item.fnName;
+                pd.computeFunctionDescriptor = specFn;
+            } else {
+                pd.computeFunctionDescriptor = fn;
+            }
             pd.threadGroupSizeIsMultipleOfThreadExecutionWidth = item.tgMultipleOf32 ? YES : NO;
             if (item.reqThreads > 0) {
                 pd.requiredThreadsPerThreadgroup = MTLSizeMake(item.reqThreads, 1, 1);
@@ -621,7 +740,7 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
             psoWaitGuard.active = true;
             [psoDescs addObject:pd];
             __strong id<MTLComputePipelineState> *slot = item.targetSlot;
-            NSString *nameCopy = item.fnName;
+            NSString *nameCopy = item.specializedName ?: item.fnName;
             dispatch_group_enter(psoGroup);
             id<MTL4CompilerTask> task = [eng->compiler newComputePipelineStateWithDescriptor:pd
                                                                          compilerTaskOptions:eng->lookupTaskOpts
@@ -683,6 +802,10 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
             !requireOffset(@"rope.sin_h", ropeTableBytes, eng->ropeSinHOffset) ||
             !requireOffset(@"rope.cos_w", ropeTableBytes, eng->ropeCosWOffset) ||
             !requireOffset(@"rope.sin_w", ropeTableBytes, eng->ropeSinWOffset)) {
+            return nullptr;
+        }
+        if ((eng->inLayerWeightOffset % 8ull) != 0ull || (eng->outLayerWeightOffset % 8ull) != 0ull) {
+            copyErr(errorMessageOut, @"UPCM in_layer/out_layer weights must be at least 8-byte aligned for bfloat4 loads.");
             return nullptr;
         }
 
@@ -758,12 +881,12 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         };
 
         eng->bufXRes      = placeBuf(kSeqLen * kModelDim * sizeof(uint16_t));
-        eng->bufHBF16     = placeBuf(kSeqLen * kFFDim * sizeof(uint16_t));
+        eng->bufHBF16     = placeBuf(kSeqLen * kFFStride * sizeof(uint16_t)); // 81.0 MiB (+1.0 MiB de-alias pad)
         eng->bufQ         = placeBuf(kNumHeads * kSeqLen * kHeadDim * sizeof(uint16_t));
         eng->bufK         = placeBuf(kNumHeads * kSeqLen * kHeadDim * sizeof(uint16_t));
         eng->bufV         = placeBuf(kNumHeads * kSeqLen * kHeadDim * sizeof(uint16_t));
         eng->bufOBF16     = placeBuf(kSeqLen * kModelDim * sizeof(uint16_t));
-        eng->bufHI8       = placeBuf(kSeqLen * kFFDim * sizeof(int8_t));
+        eng->bufHI8       = placeBuf(kSeqLen * kFFStride * sizeof(int8_t));   // 40.5 MiB (+0.5 MiB de-alias pad)
         eng->bufActScale  = placeBuf(kSeqLen * sizeof(float));
         eng->bufDecInNHWC = placeBuf(128u * 128u * 16u * sizeof(uint16_t));
 
@@ -773,27 +896,28 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
             return nullptr;
         }
 
-        auto makePrivTensor2D = [&](id<MTLBuffer> buf, MTLTensorDataType dt, NSInteger d0, NSInteger d1) -> id<MTLTensor> {
+        auto makePrivTensor2D = [&](id<MTLBuffer> buf, MTLTensorDataType dt, NSInteger d0, NSInteger d1, NSInteger stride1) -> id<MTLTensor> {
             MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
             td.dataType = dt;
             td.dimensions = makeExtents2D(d0, d1);
-            td.strides = makeExtents2D(1, d0);
+            td.strides = makeExtents2D(1, stride1);
             td.usage = MTLTensorUsageCompute;
             td.storageMode = MTLStorageModePrivate;
             td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
             return [buf newTensorWithDescriptor:td offset:0 error:&error];
         };
 
-        eng->tenHBF16_2560  = makePrivTensor2D(eng->bufHBF16, MTLTensorDataTypeBFloat16, kModelDim, kSeqLen);
-        eng->tenHBF16_10240 = makePrivTensor2D(eng->bufHBF16, MTLTensorDataTypeBFloat16, kFFDim, kSeqLen);
-        eng->tenOBF16_2560  = makePrivTensor2D(eng->bufOBF16, MTLTensorDataTypeBFloat16, kModelDim, kSeqLen);
-        eng->tenHI8_2560    = makePrivTensor2D(eng->bufHI8,   MTLTensorDataTypeInt8,     kModelDim, kSeqLen);
-        eng->tenHI8_10240   = makePrivTensor2D(eng->bufHI8,   MTLTensorDataTypeInt8,     kFFDim, kSeqLen);
-        eng->tenQ           = makePrivTensor2D(eng->bufQ,     MTLTensorDataTypeBFloat16, kHeadDim, kNumHeads * kSeqLen);
-        eng->tenK           = makePrivTensor2D(eng->bufK,     MTLTensorDataTypeBFloat16, kHeadDim, kNumHeads * kSeqLen);
-        eng->tenV           = makePrivTensor2D(eng->bufV,     MTLTensorDataTypeBFloat16, kHeadDim, kNumHeads * kSeqLen);
+        eng->tenHBF16_2560  = makePrivTensor2D(eng->bufHBF16, MTLTensorDataTypeBFloat16, kModelDim, kSeqLen, kModelDim);
+        eng->tenHBF16_7680  = makePrivTensor2D(eng->bufHBF16, MTLTensorDataTypeBFloat16, kQKVDim,   kSeqLen, kQKVDim);
+        eng->tenHBF16_10240 = makePrivTensor2D(eng->bufHBF16, MTLTensorDataTypeBFloat16, kFFDim,    kSeqLen, kFFStride);
+        eng->tenOBF16_2560  = makePrivTensor2D(eng->bufOBF16, MTLTensorDataTypeBFloat16, kModelDim, kSeqLen, kModelDim);
+        eng->tenHI8_2560    = makePrivTensor2D(eng->bufHI8,   MTLTensorDataTypeInt8,     kModelDim, kSeqLen, kModelDim);
+        eng->tenHI8_10240   = makePrivTensor2D(eng->bufHI8,   MTLTensorDataTypeInt8,     kFFDim,    kSeqLen, kFFStride);
+        eng->tenQ           = makePrivTensor2D(eng->bufQ,     MTLTensorDataTypeBFloat16, kHeadDim,  kNumHeads * kSeqLen, kHeadDim);
+        eng->tenK           = makePrivTensor2D(eng->bufK,     MTLTensorDataTypeBFloat16, kHeadDim,  kNumHeads * kSeqLen, kHeadDim);
+        eng->tenV           = makePrivTensor2D(eng->bufV,     MTLTensorDataTypeBFloat16, kHeadDim,  kNumHeads * kSeqLen, kHeadDim);
 
-        if (!eng->tenHBF16_2560 || !eng->tenHBF16_10240 || !eng->tenOBF16_2560 ||
+        if (!eng->tenHBF16_2560 || !eng->tenHBF16_7680 || !eng->tenHBF16_10240 || !eng->tenOBF16_2560 ||
             !eng->tenHI8_2560 || !eng->tenHI8_10240 || !eng->tenQ || !eng->tenK || !eng->tenV) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"Activation MTLTensor bind failed: %@", error.localizedDescription]);
             return nullptr;
@@ -821,13 +945,13 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         auto writeParam = ^(uint64_t slotOff, const void *src, size_t len) {
             std::memcpy(static_cast<uint8_t *>(eng->bufParams.contents) + slotOff, src, len);
         };
-        const K1Params pK1BF16       = {kModelDim, 0u};
-        const K1Params pK1SQ2560     = {kModelDim, 1u};
-        const K1Params pK1SQ10240    = {kFFDim,    1u};
-        const K2Params pK2QKV        = {0u, 1u, kQKVDim,   0u};
-        const K2Params pK2AttnOut    = {2u, 1u, kModelDim, 0u};
-        const K2Params pK2FFIn       = {1u, 0u, kFFDim,    0u};
-        const K2Params pK2FFOut      = {3u, 0u, kModelDim, 0u};
+        const K1Params pK1BF16       = {kModelDim, 0u, kModelDim, kModelDim};
+        const K1Params pK1SQ2560     = {kModelDim, 1u, kModelDim, kModelDim};
+        const K1Params pK1SQ10240    = {kFFDim,    1u, kFFStride, kFFStride};
+        const K2Params pK2QKV        = {kQKVDim,   kSeqLen, kQKVDim,   0u};
+        const K2Params pK2AttnOut    = {kModelDim, kSeqLen, kModelDim, 0u};
+        const K2Params pK2FFIn       = {kFFDim,    kSeqLen, kFFStride, 0u};
+        const K2Params pK2FFOut      = {kModelDim, kSeqLen, kModelDim, 0u};
         writeParam(kSlotK1_BF16,       &pK1BF16,      sizeof(K1Params));
         writeParam(kSlotK1_SQ_2560,    &pK1SQ2560,    sizeof(K1Params));
         writeParam(kSlotK1_SQ_10240,   &pK1SQ10240,   sizeof(K1Params));
@@ -855,7 +979,7 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         }
         for (const PSOBatchItem &item : psoBatch) {
             if (*(item.targetSlot) == nil) {
-                copyErr(errorMessageOut, [NSString stringWithFormat:@"Missing compiled Metal 4.1 PSO '%@'.", item.fnName]);
+                copyErr(errorMessageOut, [NSString stringWithFormat:@"Missing compiled Metal 4.1 PSO '%@'.", item.specializedName ?: item.fnName]);
                 return nullptr;
             }
         }
@@ -933,7 +1057,7 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
             eng->activationHeap,
             eng->bufXRes, eng->bufHBF16, eng->bufQ, eng->bufK, eng->bufV,
             eng->bufOBF16, eng->bufHI8, eng->bufActScale, eng->bufDecInNHWC,
-            eng->tenHBF16_2560, eng->tenHBF16_10240, eng->tenOBF16_2560,
+            eng->tenHBF16_2560, eng->tenHBF16_7680, eng->tenHBF16_10240, eng->tenOBF16_2560,
             eng->tenHI8_2560, eng->tenHI8_10240, eng->tenQ, eng->tenK, eng->tenV,
             eng->bufZLqShared, eng->bufPredShared, eng->bufZHrShared, eng->bufRgbShared,
             eng->bufParams, eng->bufVAEParams, eng->bufDummy
@@ -1100,7 +1224,12 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
 
             {
                 ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_QKV_LINEAR, BarrierKind::Compute);
-                encodeMatmulProjection(engine, enc, blk.qkv, engine->tenOBF16_2560, engine->tenHI8_2560, engine->bufHBF16, 0, 0, kSlotK2_QKV);
+                encodeMatmulProjection(
+                    engine, enc, DiTProjKind::QKV, blk.qkv,
+                    engine->tenOBF16_2560, engine->tenHI8_2560,
+                    engine->bufHBF16, engine->tenHBF16_7680,
+                    0, 0, kSlotK2_QKV
+                );
             }
 
             {
@@ -1144,9 +1273,9 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             {
                 ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ATTN_OUT_LINEAR, BarrierKind::Compute);
                 encodeMatmulProjection(
-                    engine, enc, blk.attnOut,
+                    engine, enc, DiTProjKind::AttnOut, blk.attnOut,
                     engine->tenOBF16_2560, engine->tenHI8_2560,
-                    engine->bufXRes,
+                    engine->bufXRes, nil,
                     blockCondSlotOffset(i, 2u),
                     blockCondSlotOffset(i, 3u),
                     kSlotK2_AttnOut
@@ -1171,7 +1300,12 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
 
             {
                 ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_IN_W8_BF16, BarrierKind::Compute);
-                encodeMatmulProjection(engine, enc, blk.ffIn, engine->tenOBF16_2560, engine->tenHI8_2560, engine->bufHBF16, 0, 0, kSlotK2_FFIn);
+                encodeMatmulProjection(
+                    engine, enc, DiTProjKind::FFIn, blk.ffIn,
+                    engine->tenOBF16_2560, engine->tenHI8_2560,
+                    engine->bufHBF16, engine->tenHBF16_10240,
+                    0, 0, kSlotK2_FFIn
+                );
             }
 
             if (blk.ffOut.dtype == 45u) {
@@ -1189,9 +1323,9 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             {
                 ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_OUT_W8_BF16, trailingBarrier);
                 encodeMatmulProjection(
-                    engine, enc, blk.ffOut,
+                    engine, enc, DiTProjKind::FFOut, blk.ffOut,
                     engine->tenHBF16_10240, engine->tenHI8_10240,
-                    engine->bufXRes,
+                    engine->bufXRes, nil,
                     blockCondSlotOffset(i, 6u),
                     0,
                     kSlotK2_FFOut
@@ -1233,7 +1367,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             [engine->argTable setAddress:(mmapGPU + engine->inLayerBiasOffset) atIndex:2];
             [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:3];
             [enc setComputePipelineState:engine->psoPatchify];
-            [enc dispatchThreadgroups:MTLSizeMake(kModelDim / 64u, kSeqLen, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(kModelDim / 64u, kSeqLen / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         };
 
         auto encodeFinalOut = ^(id<MTL4ComputeCommandEncoder> enc) {
@@ -1259,7 +1393,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             [engine->argTable setAddress:decInTarget.gpuAddress atIndex:6];
             [engine->argTable setAddress:(paramsGPU + kSlotK5b_Flow) atIndex:7];
             [enc setComputePipelineState:engine->psoOutUnpatchFlow];
-            [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         };
 
         if (wantDiags) {
