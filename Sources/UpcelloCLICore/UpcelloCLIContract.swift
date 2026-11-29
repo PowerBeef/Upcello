@@ -1,0 +1,290 @@
+import Foundation
+
+/// Standard BSD / sysexits.h exit codes per Upcello CLI v1 machine contract (`docs/DESIGN_SYSTEM.md`).
+public enum UpcelloExitCode: Int32, Sendable {
+    case ok = 0
+    case generalError = 1
+    case usageError = 2
+    case noInput = 66
+    case unavailable = 69
+    case cantCreate = 73
+    case ioError = 74
+    case tempFail = 75      // e.g. GPU EngineHostLease held by another Upcello process
+    case noPerm = 77
+    case cancelled = 130
+}
+
+public struct CLIResponseMeta: Codable, Equatable, Sendable {
+    public let version: String
+    public let timestampISO8601: String
+
+    public init(version: String, timestamp: Date = Date()) {
+        self.version = version
+        self.timestampISO8601 = ISO8601DateFormatter().string(from: timestamp)
+    }
+}
+
+public struct CLIEnvelope<T: Codable & Sendable>: Codable, Sendable {
+    public let schemaVersion: Int
+    public let ok: Bool
+    public let command: String
+    public let requestID: String
+    public let result: T?
+    public let error: String?
+    public let warnings: [String]
+    public let meta: CLIResponseMeta
+
+    public init(
+        schemaVersion: Int = 1,
+        ok: Bool,
+        command: String,
+        requestID: String = UUID().uuidString,
+        result: T?,
+        error: String? = nil,
+        warnings: [String] = [],
+        version: String = UpcelloCLIRunner.productVersion
+    ) {
+        self.schemaVersion = schemaVersion
+        self.ok = ok
+        self.command = command
+        self.requestID = requestID
+        self.result = result
+        self.error = error
+        self.warnings = warnings
+        self.meta = CLIResponseMeta(version: version)
+    }
+}
+
+public struct CLINDJSONEvent: Codable, Sendable {
+    public let schemaVersion: Int
+    public let event: String // "started" | "model_loading" | "tile_completed" | "output_published" | "result" | "error"
+    public let requestID: String
+    public let command: String
+    public let timestampISO8601: String
+    public let inputPath: String?
+    public let outputPath: String?
+    public let itemIndex: Int?
+    public let totalItems: Int?
+    public let completedTiles: Int?
+    public let totalTiles: Int?
+    public let tileGpuMilliseconds: Double?
+    public let message: String?
+
+    public init(
+        event: String,
+        requestID: String,
+        command: String,
+        inputPath: String? = nil,
+        outputPath: String? = nil,
+        itemIndex: Int? = nil,
+        totalItems: Int? = nil,
+        completedTiles: Int? = nil,
+        totalTiles: Int? = nil,
+        tileGpuMilliseconds: Double? = nil,
+        message: String? = nil
+    ) {
+        self.schemaVersion = 1
+        self.event = event
+        self.requestID = requestID
+        self.command = command
+        self.timestampISO8601 = ISO8601DateFormatter().string(from: Date())
+        self.inputPath = inputPath
+        self.outputPath = outputPath
+        self.itemIndex = itemIndex
+        self.totalItems = totalItems
+        self.completedTiles = completedTiles
+        self.totalTiles = totalTiles
+        self.tileGpuMilliseconds = tileGpuMilliseconds
+        self.message = message
+    }
+}
+
+public struct CLIOptionSpec: Codable, Equatable, Sendable {
+    public let flags: [String]
+    public let valueHint: String?
+    public let summary: String
+}
+
+public struct CLICommandSpec: Codable, Equatable, Sendable {
+    public let name: String
+    public let usage: String
+    public let summary: String
+    public let options: [CLIOptionSpec]
+}
+
+public struct CLICapabilitiesPayload: Codable, Equatable, Sendable {
+    public let product: String
+    public let version: String
+    public let schemaVersion: Int
+    public let formats: [String]
+    public let scales: [Int]
+    public let creativityRange: [Int]
+    public let maxOutputSidePx: Int
+    public let commands: [CLICommandSpec]
+}
+
+public enum UpcelloCommandTree {
+    public static let commands: [CLICommandSpec] = [
+        CLICommandSpec(
+            name: "upscale",
+            usage: "upcello upscale <input> -o <output> [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format png|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--srgb-reference] [--strip-512] [--json|--ndjson]",
+            summary: "Super-resolve a single image locally on Apple Silicon (Metal 4.1)",
+            options: [
+                CLIOptionSpec(flags: ["-o", "--out", "--output"], valueHint: "<path>", summary: "Output image file path"),
+                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|compact|studio|reference>", summary: "UPCM v1 file or installed tier ID"),
+                CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
+                CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (0 Faithful .. 4 Balanced .. 8 Reimagined)"),
+                CLIOptionSpec(flags: ["--format"], valueHint: "png|jpeg|heic|tiff|tiff16", summary: "Explicit output format"),
+                CLIOptionSpec(flags: ["--bit-depth"], valueHint: "8|16", summary: "Output bit depth for PNG/TIFF"),
+                CLIOptionSpec(flags: ["--strip-gps"], valueHint: nil, summary: "Strip GPS location metadata on export"),
+                CLIOptionSpec(flags: ["--srgb-reference"], valueHint: nil, summary: "Force strict sRGB color space instead of preserving wide-gamut ICC"),
+                CLIOptionSpec(flags: ["--strip-512"], valueHint: nil, summary: "Force 512 MiB iOS strip-tiled VAE mode"),
+                CLIOptionSpec(flags: ["--json", "--ndjson"], valueHint: nil, summary: "Emit v1 JSON envelope or NDJSON streaming events"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "preview",
+            usage: "upcello preview <input> -o <output> [--crop <x,y>] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--json]",
+            summary: "Render a single 1024x1024 preview crop tile before committing to a full render",
+            options: [
+                CLIOptionSpec(flags: ["-o", "--out", "--output"], valueHint: "<path>", summary: "Output preview image path"),
+                CLIOptionSpec(flags: ["--crop"], valueHint: "<x,y>", summary: "Top-left crop origin in input pixel coordinates (defaults to center)"),
+                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|tier>", summary: "UPCM v1 file or installed tier ID"),
+                CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
+                CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (default: 4)"),
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "batch",
+            usage: "upcello batch <input-dir-or-files...> --out-dir <dir> [--recursive] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format ...] [--json|--ndjson]",
+            summary: "Batch-upscale a folder or list of images under one loaded model and exclusive GPU lease",
+            options: [
+                CLIOptionSpec(flags: ["--out-dir"], valueHint: "<dir>", summary: "Destination directory for upscaled outputs"),
+                CLIOptionSpec(flags: ["--recursive", "-r"], valueHint: nil, summary: "Recurse into subdirectories"),
+                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|tier>", summary: "UPCM v1 file or installed tier ID"),
+                CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
+                CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (default: 4)"),
+                CLIOptionSpec(flags: ["--format"], valueHint: "png|jpeg|heic|tiff|tiff16", summary: "Override output format for all items"),
+                CLIOptionSpec(flags: ["--strip-gps"], valueHint: nil, summary: "Strip GPS location metadata"),
+                CLIOptionSpec(flags: ["--json", "--ndjson"], valueHint: nil, summary: "Emit v1 JSON summary or NDJSON streaming events"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "models",
+            usage: "upcello models <list|install|verify|remove> [compact|studio|reference] [--verify-sha] [--json]",
+            summary: "List, download (resumable with SHA-256 verification), verify, or remove UPCM v1 model tiers",
+            options: [
+                CLIOptionSpec(flags: ["--verify-sha"], valueHint: nil, summary: "Compute full streaming SHA-256 while listing"),
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "doctor",
+            usage: "upcello doctor [--json]",
+            summary: "Inspect Apple10+ Metal 4.1 hardware floor, memory tier, and active GPU lease",
+            options: [
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "bench",
+            usage: "upcello bench [<model-or-tier>] [--runs N] [--strip-512] [--no-pso-cache] [--json]",
+            summary: "Measure MTL4Archive PSO startup and 1024x1024 end-to-end GPU latency",
+            options: [
+                CLIOptionSpec(flags: ["--runs", "--iterations"], valueHint: "<N>", summary: "Number of timed 1024x1024 tile runs (default: 2)"),
+                CLIOptionSpec(flags: ["--strip-512"], valueHint: nil, summary: "Force 512 MiB strip-tiled VAE mode"),
+                CLIOptionSpec(flags: ["--no-pso-cache"], valueHint: nil, summary: "Bypass MTL4Archive disk cache for cold compile measurement"),
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "mcp",
+            usage: "upcello mcp --allow-dir <path> [--allow-dir <path>...]",
+            summary: "Run stdio JSON-RPC 2.0 MCP server for AI agents with strict allowlisted directory sandboxing",
+            options: [
+                CLIOptionSpec(flags: ["--allow-dir"], valueHint: "<dir>", summary: "Repeatable allowlisted directory for image reads and writes"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "capabilities",
+            usage: "upcello capabilities [--json]",
+            summary: "Print machine-readable CLI schema, supported formats, scales, and options",
+            options: [
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "completions",
+            usage: "upcello completions <zsh|bash|fish>",
+            summary: "Generate shell completion script from declarative UpcelloCommandTree",
+            options: []
+        ),
+        CLICommandSpec(
+            name: "smoke",
+            usage: "upcello smoke [--bench] [--json]",
+            summary: "Run live Metal 4.1 W8A8, W4A16(UE8M0), and exact erf GELU GPU self-check",
+            options: []
+        ),
+        CLICommandSpec(
+            name: "verify-upcm",
+            usage: "upcello verify-upcm <file> [--w8 T] [--w4 T] [--json]",
+            summary: "Verify UPCM v1 header, alignment, and optional zero-copy GPU matmul parity",
+            options: []
+        ),
+        CLICommandSpec(
+            name: "version",
+            usage: "upcello version [--json]",
+            summary: "Print CLI version",
+            options: []
+        ),
+    ]
+
+    public static func capabilities(version: String) -> CLICapabilitiesPayload {
+        CLICapabilitiesPayload(
+            product: "Upcello",
+            version: version,
+            schemaVersion: 1,
+            formats: ["png", "jpeg", "heic", "tiff", "tiff16"],
+            scales: [1, 2, 4],
+            creativityRange: [0, 8],
+            maxOutputSidePx: 8192,
+            commands: commands
+        )
+    }
+
+    public static func completionScript(for shell: String) -> String? {
+        let names = commands.map(\.name).joined(separator: " ")
+        switch shell.lowercased() {
+        case "zsh":
+            let entries = commands.map { "'\($0.name):\($0.summary.replacingOccurrences(of: "'", with: ""))'" }.joined(separator: "\n    ")
+            return """
+            #compdef upcello
+            _upcello() {
+              local -a commands
+              commands=(
+                \(entries)
+              )
+              _describe 'command' commands
+            }
+            compdef _upcello upcello
+            """
+        case "bash":
+            return """
+            _upcello_completions() {
+              local cur="${COMP_WORDS[COMP_CWORD]}"
+              if [[ $COMP_CWORD -eq 1 ]]; then
+                COMPREPLY=( $(compgen -W "\(names)" -- "$cur") )
+              fi
+            }
+            complete -F _upcello_completions upcello
+            """
+        case "fish":
+            return commands.map {
+                "complete -c upcello -n '__fish_use_subcommand' -a '\($0.name)' -d '\($0.summary.replacingOccurrences(of: "'", with: ""))'"
+            }.joined(separator: "\n")
+        default:
+            return nil
+        }
+    }
+}

@@ -15,22 +15,8 @@ public struct CLIDoctorPayload: Codable, Sendable {
     public let defaultTierID: String?
     public let unsupportedReason: String?
     public let leaseDirectory: String
-}
-
-public struct CLIEnvelope<T: Codable & Sendable>: Codable, Sendable {
-    public let schemaVersion: Int
-    public let ok: Bool
-    public let command: String
-    public let result: T?
-    public let error: String?
-
-    public init(schemaVersion: Int = 1, ok: Bool, command: String, result: T?, error: String? = nil) {
-        self.schemaVersion = schemaVersion
-        self.ok = ok
-        self.command = command
-        self.result = result
-        self.error = error
-    }
+    public let activeLeaseOwner: EngineHostLeaseDescriptor?
+    public let modelsDirectory: String
 }
 
 public enum UpcelloCLIRunner {
@@ -66,7 +52,9 @@ public enum UpcelloCLIRunner {
             eligible: eligibility.isSupported,
             defaultTierID: defaultTier,
             unsupportedReason: reason,
-            leaseDirectory: EngineHostLeaseDescriptor.defaultLeaseDirectory().path
+            leaseDirectory: EngineHostLeaseDescriptor.defaultLeaseDirectory().path,
+            activeLeaseOwner: EngineHostLease.currentOwner(),
+            modelsDirectory: ModelStore.defaultModelsDirectory().path
         )
     }
 
@@ -78,23 +66,48 @@ public enum UpcelloCLIRunner {
         }
 
         let wantJSON = args.contains("--json")
+        let wantNDJSON = args.contains("--ndjson")
+        let requestID = UUID().uuidString
         switch command {
         case "--version", "-v", "version":
             if wantJSON {
-                emitJSON(CLIEnvelope(ok: true, command: "version", result: ["version": productVersion]))
+                emitJSON(CLIEnvelope(ok: true, command: "version", requestID: requestID, result: ["version": productVersion]))
             } else {
                 print("upcello \(productVersion)")
             }
             return 0
 
+        case "capabilities":
+            let payload = UpcelloCommandTree.capabilities(version: productVersion)
+            if wantJSON {
+                emitJSON(CLIEnvelope(ok: true, command: "capabilities", requestID: requestID, result: payload))
+            } else {
+                emitJSON(payload)
+            }
+            return 0
+
+        case "completions":
+            guard args.count >= 2, let script = UpcelloCommandTree.completionScript(for: args[1]) else {
+                writeStderr("Usage: upcello completions <zsh|bash|fish>\n")
+                return UpcelloExitCode.usageError.rawValue
+            }
+            print(script)
+            return 0
+
         case "doctor":
             let payload = doctorPayload()
             if wantJSON {
-                emitJSON(CLIEnvelope(ok: payload.eligible, command: "doctor", result: payload, error: payload.unsupportedReason))
+                emitJSON(CLIEnvelope(ok: payload.eligible, command: "doctor", requestID: requestID, result: payload, error: payload.unsupportedReason))
             } else {
                 print("Upcello \(payload.version) · \(payload.deviceName)")
                 let ramText = payload.physicalMemoryGiB.formatted(.number.precision(.fractionLength(1)))
                 print("Apple10: \(payload.supportsApple10) · Apple11: \(payload.supportsApple11) · Metal 4: \(payload.supportsMetal4) · RAM: \(ramText) GiB")
+                if let owner = payload.activeLeaseOwner {
+                    print("GPU Lease: Busy (\(owner.hostKind), PID \(owner.processID))")
+                } else {
+                    print("GPU Lease: Idle")
+                }
+                print("Models Dir: \(payload.modelsDirectory)")
                 if let tier = payload.defaultTierID {
                     print("Status: Ready (default tier: \(tier))")
                 } else if let err = payload.unsupportedReason {
@@ -422,10 +435,14 @@ public enum UpcelloCLIRunner {
 
         case "upscale":
             guard args.count >= 2 else {
-                writeStderr("Usage: upcello upscale <input-image> -o <output-image> --model <path.upcello> [--scale 1|2|4] [--creativity 0..8] [--bit-depth 8|16] [--format png|jpeg|heic|tiff] [--strip-512] [--json]\n")
-                return 2
+                writeStderr("Usage: upcello upscale <input> -o <output> [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format png|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--srgb-reference] [--strip-512] [--json|--ndjson]\n")
+                return UpcelloExitCode.usageError.rawValue
             }
-            let inputURL = URL(fileURLWithPath: args[1])
+            let inputURL = URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath)
+            guard FileManager.default.fileExists(atPath: inputURL.path) else {
+                writeStderr("Input file not found: \(inputURL.path)\n")
+                return UpcelloExitCode.noInput.rawValue
+            }
             func uFlag(_ names: String...) -> String? {
                 for name in names {
                     if let idx = args.firstIndex(of: name), idx + 1 < args.count {
@@ -434,40 +451,65 @@ public enum UpcelloCLIRunner {
                 }
                 return nil
             }
-            guard let outputPath = uFlag("-o", "--output") else {
+            guard let outputPath = uFlag("-o", "--out", "--output") else {
                 writeStderr("Missing required output path: -o <output-image>\n")
-                return 2
+                return UpcelloExitCode.usageError.rawValue
             }
-            guard let modelPath = uFlag("--model", "-m") else {
-                writeStderr("Missing required model path: --model <path.upcello>\n")
-                return 2
-            }
+            let modelSpec = uFlag("--model", "-m")
             let scaleInt = uFlag("--scale", "-s").flatMap(Int.init) ?? 4
             guard let scale = UpscaleFactor(rawValue: scaleInt) else {
                 writeStderr("Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.\n")
-                return 2
+                return UpcelloExitCode.usageError.rawValue
             }
             let creativityInt = uFlag("--creativity", "-c").flatMap(Int.init) ?? 4
             let creativity = CreativityLevel(clamping: creativityInt)
-            let bitDepth = uFlag("--bit-depth").flatMap(Int.init)
-            let format = uFlag("--format").flatMap { UpcelloImageFormat(rawValue: $0.lowercased()) }
+            let (format, formatImpliedBits) = parseFormatFlag(uFlag("--format"))
+            let bitDepth = uFlag("--bit-depth").flatMap(Int.init) ?? formatImpliedBits
             let forceStrip = args.contains("--strip-512")
+            let metadataPolicy = MetadataExportPolicy(
+                stripGPS: args.contains("--strip-gps"),
+                includeIPTCDigitalSourceType: !args.contains("--no-iptc-ai-tag"),
+                colorManagement: args.contains("--srgb-reference") ? .sRGBReference : .wideGamutPreserve
+            )
+            let outputURL = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath)
 
             do {
+                let modelURL = try await ModelStore.shared.resolveModelURL(specifier: modelSpec)
+                let lease = try EngineHostLease.acquire(hostKind: "upcello-cli")
+                defer { lease.release() }
+
+                if wantNDJSON {
+                    emitNDJSON(CLINDJSONEvent(event: "started", requestID: requestID, command: "upscale", inputPath: inputURL.path, outputPath: outputURL.path))
+                    emitNDJSON(CLINDJSONEvent(event: "model_loading", requestID: requestID, command: "upscale", message: modelURL.lastPathComponent))
+                }
                 let engine = UpcelloInferenceEngine()
-                let quietJSON = wantJSON
+                let quiet = wantJSON || wantNDJSON
+                let streamNDJSON = wantNDJSON
+                let reqID = requestID
+                let inPath = inputURL.path
                 let summary = try await UpcelloImagePipeline.upscaleFile(
                     inputURL: inputURL,
-                    outputURL: URL(fileURLWithPath: outputPath),
-                    modelURL: URL(fileURLWithPath: modelPath),
+                    outputURL: outputURL,
+                    modelURL: modelURL,
                     scale: scale,
                     creativity: creativity,
                     requestedBitDepth: bitDepth,
                     requestedFormat: format,
+                    metadataPolicy: metadataPolicy,
                     forceStrip512MiB: forceStrip,
                     engine: engine,
                     onTileProgress: { completed, total, tileMs in
-                        if !quietJSON {
+                        if streamNDJSON {
+                            Self.emitNDJSON(CLINDJSONEvent(
+                                event: "tile_completed",
+                                requestID: reqID,
+                                command: "upscale",
+                                inputPath: inPath,
+                                completedTiles: completed,
+                                totalTiles: total,
+                                tileGpuMilliseconds: tileMs
+                            ))
+                        } else if !quiet {
                             let pct = Int((Double(completed) / Double(max(1, total)) * 100.0).rounded())
                             let line = "  [Tile \(completed)/\(total) · \(pct)%] \(tileMs.formatted(.number.precision(.fractionLength(1)))) ms GPU\n"
                             if let data = line.data(using: .utf8) {
@@ -476,8 +518,11 @@ public enum UpcelloCLIRunner {
                         }
                     }
                 )
-                if wantJSON {
-                    emitJSON(CLIEnvelope(ok: true, command: "upscale", result: summary))
+                if wantNDJSON {
+                    emitNDJSON(CLINDJSONEvent(event: "output_published", requestID: requestID, command: "upscale", inputPath: summary.inputPath, outputPath: summary.outputPath))
+                    emitJSONCompactLine(CLIEnvelope(ok: true, command: "upscale", requestID: requestID, result: summary))
+                } else if wantJSON {
+                    emitJSON(CLIEnvelope(ok: true, command: "upscale", requestID: requestID, result: summary))
                 } else {
                     print("Upcello Upscale: PASS")
                     print("  \(summary.inputWidth)x\(summary.inputHeight) -> \(summary.outputWidth)x\(summary.outputHeight) (x\(summary.scale), creativity \(summary.creativity) \(summary.creativityLabel), \(summary.format.uppercased()) \(summary.bitDepth)-bit)")
@@ -485,27 +530,382 @@ public enum UpcelloCLIRunner {
                     print("  GPU: \(summary.totalGpuMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms (Enc \(summary.vaeEncGpuMilliseconds.formatted(.number.precision(.fractionLength(1)))) + DiT \(summary.ditGpuMilliseconds.formatted(.number.precision(.fractionLength(1)))) + Dec \(summary.vaeDecGpuMilliseconds.formatted(.number.precision(.fractionLength(1)))) + Tile \(summary.tilingGpuMilliseconds.formatted(.number.precision(.fractionLength(1))))) · Wall: \(summary.totalWallMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms")
                     print("  Saved: \(summary.outputPath)")
                 }
-                return 0
+                return UpcelloExitCode.ok.rawValue
             } catch {
-                if wantJSON {
-                    emitJSON(CLIEnvelope<UpcelloFileUpscaleSummary>(ok: false, command: "upscale", result: nil, error: error.localizedDescription))
+                let code = mapExitCode(for: error)
+                if wantNDJSON {
+                    emitNDJSON(CLINDJSONEvent(event: "error", requestID: requestID, command: "upscale", message: error.localizedDescription))
+                } else if wantJSON {
+                    emitJSON(CLIEnvelope<UpcelloFileUpscaleSummary>(ok: false, command: "upscale", requestID: requestID, result: nil, error: error.localizedDescription))
                 } else {
                     writeStderr("upcello upscale error: \(error.localizedDescription)\n")
                 }
-                return 1
+                return code.rawValue
             }
 
-        case "bench":
+        case "preview":
             guard args.count >= 2 else {
-                writeStderr("Usage: upcello bench <model.upcello> [--runs N] [--strip-512] [--no-pso-cache] [--json]\n")
-                return 2
+                writeStderr("Usage: upcello preview <input> -o <output> [--crop <x,y>] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--json]\n")
+                return UpcelloExitCode.usageError.rawValue
             }
-            let modelURL = URL(fileURLWithPath: args[1])
-            func bFlag(_ name: String) -> String? {
-                guard let idx = args.firstIndex(of: name), idx + 1 < args.count else { return nil }
-                return args[idx + 1]
+            let inputURL = URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath)
+            guard FileManager.default.fileExists(atPath: inputURL.path) else {
+                writeStderr("Input file not found: \(inputURL.path)\n")
+                return UpcelloExitCode.noInput.rawValue
             }
-            let runs = max(1, bFlag("--runs").flatMap(Int.init) ?? 2)
+            func pFlag(_ names: String...) -> String? {
+                for name in names {
+                    if let idx = args.firstIndex(of: name), idx + 1 < args.count { return args[idx + 1] }
+                }
+                return nil
+            }
+            guard let outPath = pFlag("-o", "--out", "--output") else {
+                writeStderr("Missing required output path: -o <output-preview>\n")
+                return UpcelloExitCode.usageError.rawValue
+            }
+            let scaleInt = pFlag("--scale", "-s").flatMap(Int.init) ?? 4
+            guard let scale = UpscaleFactor(rawValue: scaleInt) else {
+                writeStderr("Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.\n")
+                return UpcelloExitCode.usageError.rawValue
+            }
+            let creativity = CreativityLevel(clamping: pFlag("--creativity", "-c").flatMap(Int.init) ?? 4)
+            var cropX: Int?
+            var cropY: Int?
+            if let cropStr = pFlag("--crop") {
+                let parts = cropStr.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                guard parts.count == 2 else {
+                    writeStderr("Invalid --crop '\(cropStr)'. Expected <x,y> integer pixel coordinates.\n")
+                    return UpcelloExitCode.usageError.rawValue
+                }
+                cropX = parts[0]
+                cropY = parts[1]
+            }
+            let (format, formatImpliedBits) = parseFormatFlag(pFlag("--format"))
+            let bitDepth = pFlag("--bit-depth").flatMap(Int.init) ?? formatImpliedBits
+            let outputURL = URL(fileURLWithPath: (outPath as NSString).expandingTildeInPath)
+
+            do {
+                let modelURL = try await ModelStore.shared.resolveModelURL(specifier: pFlag("--model", "-m"))
+                let lease = try EngineHostLease.acquire(hostKind: "upcello-cli")
+                defer { lease.release() }
+                let summary = try await UpcelloImagePipeline.previewCrop(
+                    inputURL: inputURL,
+                    outputURL: outputURL,
+                    modelURL: modelURL,
+                    scale: scale,
+                    creativity: creativity,
+                    cropOriginX: cropX,
+                    cropOriginY: cropY,
+                    requestedBitDepth: bitDepth,
+                    requestedFormat: format,
+                    forceStrip512MiB: args.contains("--strip-512")
+                )
+                if wantJSON {
+                    emitJSON(CLIEnvelope(ok: true, command: "preview", requestID: requestID, result: summary))
+                } else {
+                    print("Upcello Preview Crop: PASS")
+                    print("  Crop \(summary.inputWidth)x\(summary.inputHeight) -> \(summary.outputWidth)x\(summary.outputHeight) (x\(summary.scale), c=\(summary.creativity) \(summary.creativityLabel))")
+                    print("  GPU: \(summary.totalGpuMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms · Saved: \(summary.outputPath)")
+                }
+                return UpcelloExitCode.ok.rawValue
+            } catch {
+                let code = mapExitCode(for: error)
+                if wantJSON {
+                    emitJSON(CLIEnvelope<UpcelloFileUpscaleSummary>(ok: false, command: "preview", requestID: requestID, result: nil, error: error.localizedDescription))
+                } else {
+                    writeStderr("upcello preview error: \(error.localizedDescription)\n")
+                }
+                return code.rawValue
+            }
+
+        case "batch":
+            func batchFlag(_ names: String...) -> String? {
+                for name in names {
+                    if let idx = args.firstIndex(of: name), idx + 1 < args.count { return args[idx + 1] }
+                }
+                return nil
+            }
+            guard let outDirPath = batchFlag("--out-dir", "-o") else {
+                writeStderr("Usage: upcello batch <input-dir-or-files...> --out-dir <dir> [--recursive] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format ...] [--json|--ndjson]\n")
+                return UpcelloExitCode.usageError.rawValue
+            }
+            // Collect positional inputs before/around flags
+            let valueFlags: Set<String> = ["--out-dir", "-o", "--model", "-m", "--scale", "-s", "--creativity", "-c", "--format", "--bit-depth"]
+            var rawInputs: [URL] = []
+            var i = 1
+            while i < args.count {
+                let tok = args[i]
+                if valueFlags.contains(tok) {
+                    i += 2
+                    continue
+                }
+                if tok.hasPrefix("-") {
+                    i += 1
+                    continue
+                }
+                rawInputs.append(URL(fileURLWithPath: (tok as NSString).expandingTildeInPath))
+                i += 1
+            }
+            let recursive = args.contains("--recursive") || args.contains("-r")
+            let images = BatchQueueCoordinator.discoverImages(from: rawInputs, recursive: recursive)
+            guard !images.isEmpty else {
+                writeStderr("No supported image files found in inputs.\n")
+                return UpcelloExitCode.noInput.rawValue
+            }
+            let scaleInt = batchFlag("--scale", "-s").flatMap(Int.init) ?? 4
+            guard let scale = UpscaleFactor(rawValue: scaleInt) else {
+                writeStderr("Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.\n")
+                return UpcelloExitCode.usageError.rawValue
+            }
+            let creativity = CreativityLevel(clamping: batchFlag("--creativity", "-c").flatMap(Int.init) ?? 4)
+            let (format, formatImpliedBits) = parseFormatFlag(batchFlag("--format"))
+            let bitDepth = batchFlag("--bit-depth").flatMap(Int.init) ?? formatImpliedBits
+            let metadataPolicy = MetadataExportPolicy(
+                stripGPS: args.contains("--strip-gps"),
+                includeIPTCDigitalSourceType: !args.contains("--no-iptc-ai-tag"),
+                colorManagement: args.contains("--srgb-reference") ? .sRGBReference : .wideGamutPreserve
+            )
+
+            do {
+                let modelURL = try await ModelStore.shared.resolveModelURL(specifier: batchFlag("--model", "-m"))
+                let cfg = BatchUpscaleConfiguration(
+                    modelURL: modelURL,
+                    outputDirectory: URL(fileURLWithPath: (outDirPath as NSString).expandingTildeInPath, isDirectory: true),
+                    scale: scale,
+                    creativity: creativity,
+                    format: format,
+                    bitDepth: bitDepth,
+                    metadataPolicy: metadataPolicy,
+                    forceStrip512MiB: args.contains("--strip-512")
+                )
+                let streamNDJSON = wantNDJSON
+                let quiet = wantJSON || wantNDJSON
+                let reqID = requestID
+                let summary = try await BatchQueueCoordinator.run(
+                    inputs: images,
+                    config: cfg,
+                    hostKind: "upcello-cli",
+                    onEvent: { ev in
+                        switch ev {
+                        case .started(let total):
+                            if streamNDJSON {
+                                Self.emitNDJSON(CLINDJSONEvent(event: "started", requestID: reqID, command: "batch", totalItems: total))
+                            }
+                        case .itemStarted(let idx, let total, let url):
+                            if !quiet {
+                                Self.writeStderr("[\(idx + 1)/\(total)] \(url.lastPathComponent)...\n")
+                            }
+                        case .tileCompleted(let itemIdx, let totalItems, let doneTiles, let totalTiles, let tileMs):
+                            if streamNDJSON {
+                                Self.emitNDJSON(CLINDJSONEvent(
+                                    event: "tile_completed",
+                                    requestID: reqID,
+                                    command: "batch",
+                                    itemIndex: itemIdx,
+                                    totalItems: totalItems,
+                                    completedTiles: doneTiles,
+                                    totalTiles: totalTiles,
+                                    tileGpuMilliseconds: tileMs
+                                ))
+                            }
+                        case .itemCompleted(let outcome):
+                            if streamNDJSON {
+                                Self.emitNDJSON(CLINDJSONEvent(
+                                    event: outcome.succeeded ? "output_published" : "error",
+                                    requestID: reqID,
+                                    command: "batch",
+                                    inputPath: outcome.inputPath,
+                                    outputPath: outcome.outputPath,
+                                    itemIndex: outcome.index,
+                                    totalItems: outcome.totalItems,
+                                    message: outcome.error
+                                ))
+                            } else if !quiet {
+                                if outcome.succeeded, let out = outcome.outputPath {
+                                    Self.writeStderr("  -> Saved \(URL(fileURLWithPath: out).lastPathComponent)\n")
+                                } else {
+                                    Self.writeStderr("  -> FAILED: \(outcome.error ?? "unknown error")\n")
+                                }
+                            }
+                        }
+                    }
+                )
+                if wantNDJSON {
+                    emitJSONCompactLine(CLIEnvelope(ok: summary.failedCount == 0 && !summary.cancelled, command: "batch", requestID: requestID, result: summary))
+                } else if wantJSON {
+                    emitJSON(CLIEnvelope(ok: summary.failedCount == 0 && !summary.cancelled, command: "batch", requestID: requestID, result: summary))
+                } else {
+                    print("Upcello Batch: \(summary.succeededCount)/\(summary.totalItems) succeeded (\(summary.failedCount) failed)")
+                    print("  GPU: \(summary.totalGpuMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms · Wall: \(summary.totalWallMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms")
+                }
+                return (summary.failedCount == 0 && !summary.cancelled) ? UpcelloExitCode.ok.rawValue : UpcelloExitCode.generalError.rawValue
+            } catch {
+                let code = mapExitCode(for: error)
+                if wantJSON || wantNDJSON {
+                    emitJSON(CLIEnvelope<BatchRunSummary>(ok: false, command: "batch", requestID: requestID, result: nil, error: error.localizedDescription))
+                } else {
+                    writeStderr("upcello batch error: \(error.localizedDescription)\n")
+                }
+                return code.rawValue
+            }
+
+        case "models":
+            let sub = (args.count >= 2) ? args[1] : "list"
+            switch sub {
+            case "list":
+                let verify = args.contains("--verify-sha")
+                let statuses = await ModelStore.shared.listStatuses(verifyChecksums: verify)
+                if wantJSON {
+                    emitJSON(CLIEnvelope(ok: true, command: "models.list", requestID: requestID, result: statuses))
+                } else {
+                    print("Upcello UPCM v1 Models (\(ModelStore.defaultModelsDirectory().path)):")
+                    for st in statuses {
+                        let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(st.entry.approximateBytes), countStyle: .file)
+                        let statusText: String
+                        switch st.state {
+                        case .notInstalled: statusText = "not installed"
+                        case .partial(let done, let tot):
+                            let pct = Int((Double(done) / Double(max(1, tot)) * 100.0).rounded())
+                            statusText = "partial (\(pct)%)"
+                        case .installed(_, let shaOK):
+                            statusText = shaOK ? "installed (SHA-256 verified)" : "installed"
+                        }
+                        print("  - \(st.entry.id) [\(st.entry.displayName)] · \(sizeStr) · \(st.entry.activationHeapMiB) MiB heap · \(statusText)")
+                    }
+                }
+                return 0
+
+            case "install":
+                guard args.count >= 3 else {
+                    writeStderr("Usage: upcello models install <compact|studio|reference> [--allow-cellular] [--json]\n")
+                    return UpcelloExitCode.usageError.rawValue
+                }
+                let tierSpec = args[2]
+                let allowCell = args.contains("--allow-cellular")
+                struct InstallPayload: Codable, Sendable {
+                    let id: String
+                    let localPath: String
+                    let bytes: UInt64
+                    let sha256: String
+                }
+                do {
+                    guard let entry = ModelCatalog.entry(id: tierSpec) else {
+                        throw ModelStoreError.unknownModelID(tierSpec)
+                    }
+                    let quiet = wantJSON
+                    let installedURL = try await ModelStore.shared.installModel(
+                        id: entry.id,
+                        allowExpensiveNetwork: allowCell,
+                        onProgress: { prog in
+                            if !quiet {
+                                let pct = Int((prog.fractionCompleted * 100.0).rounded())
+                                let mbps = prog.bytesPerSecond / 1_048_576.0
+                                let line = "\r  [\(prog.phase)] \(entry.id): \(pct)% (\(mbps.formatted(.number.precision(.fractionLength(1)))) MiB/s)   "
+                                if let d = line.data(using: .utf8) {
+                                    try? FileHandle.standardError.write(contentsOf: d)
+                                }
+                            }
+                        }
+                    )
+                    if !quiet { writeStderr("\n") }
+                    let payload = InstallPayload(id: entry.id, localPath: installedURL.path, bytes: entry.approximateBytes, sha256: entry.sha256)
+                    if wantJSON {
+                        emitJSON(CLIEnvelope(ok: true, command: "models.install", requestID: requestID, result: payload))
+                    } else {
+                        print("Installed & SHA-256 verified: \(entry.id)")
+                        print("  Path: \(installedURL.path)")
+                    }
+                    return 0
+                } catch {
+                    if wantJSON {
+                        emitJSON(CLIEnvelope<InstallPayload>(ok: false, command: "models.install", requestID: requestID, result: nil, error: error.localizedDescription))
+                    } else {
+                        writeStderr("\nupcello models install error: \(error.localizedDescription)\n")
+                    }
+                    return mapExitCode(for: error).rawValue
+                }
+
+            case "verify":
+                guard args.count >= 3 else {
+                    writeStderr("Usage: upcello models verify <compact|studio|reference> [--json]\n")
+                    return UpcelloExitCode.usageError.rawValue
+                }
+                struct VerifyPayload: Codable, Sendable {
+                    let id: String
+                    let path: String
+                    let bytes: UInt64
+                    let sha256: String
+                    let verified: Bool
+                }
+                do {
+                    let res = try await ModelStore.shared.verifyInstalledModel(id: args[2])
+                    let payload = VerifyPayload(id: args[2], path: res.url.path, bytes: res.bytes, sha256: res.sha256, verified: true)
+                    if wantJSON {
+                        emitJSON(CLIEnvelope(ok: true, command: "models.verify", requestID: requestID, result: payload))
+                    } else {
+                        print("Model SHA-256 Verify: PASS (\(res.url.lastPathComponent), \(res.bytes) bytes)")
+                    }
+                    return 0
+                } catch {
+                    if wantJSON {
+                        emitJSON(CLIEnvelope<VerifyPayload>(ok: false, command: "models.verify", requestID: requestID, result: nil, error: error.localizedDescription))
+                    } else {
+                        writeStderr("upcello models verify error: \(error.localizedDescription)\n")
+                    }
+                    return mapExitCode(for: error).rawValue
+                }
+
+            case "remove":
+                guard args.count >= 3 else {
+                    writeStderr("Usage: upcello models remove <compact|studio|reference> [--json]\n")
+                    return UpcelloExitCode.usageError.rawValue
+                }
+                do {
+                    try await ModelStore.shared.removeModel(id: args[2])
+                    if wantJSON {
+                        emitJSON(CLIEnvelope(ok: true, command: "models.remove", requestID: requestID, result: ["removed": args[2]]))
+                    } else {
+                        print("Removed model: \(args[2])")
+                    }
+                    return 0
+                } catch {
+                    if wantJSON {
+                        emitJSON(CLIEnvelope<[String: String]>(ok: false, command: "models.remove", requestID: requestID, result: nil, error: error.localizedDescription))
+                    } else {
+                        writeStderr("upcello models remove error: \(error.localizedDescription)\n")
+                    }
+                    return mapExitCode(for: error).rawValue
+                }
+
+            default:
+                writeStderr("Unknown models subcommand '\(sub)'. Expected: list, install, verify, remove.\n")
+                return UpcelloExitCode.usageError.rawValue
+            }
+
+        case "mcp":
+            var allowDirs: [URL] = []
+            var idx = 1
+            while idx < args.count {
+                if args[idx] == "--allow-dir", idx + 1 < args.count {
+                    let expanded = (args[idx + 1] as NSString).expandingTildeInPath
+                    allowDirs.append(URL(fileURLWithPath: expanded, isDirectory: true))
+                    idx += 2
+                } else {
+                    idx += 1
+                }
+            }
+            let allowlist = MCPDirectoryAllowlist(directories: allowDirs)
+            return await UpcelloMCPServer.runStdio(allowlist: allowlist)
+
+        case "bench":
+            func bFlag(_ names: String...) -> String? {
+                for name in names {
+                    if let idx = args.firstIndex(of: name), idx + 1 < args.count { return args[idx + 1] }
+                }
+                return nil
+            }
+            let positionalModel: String? = (args.count >= 2 && !args[1].hasPrefix("-")) ? args[1] : bFlag("--model", "-m")
+            let runs = max(1, bFlag("--runs", "--iterations").flatMap(Int.init) ?? 2)
             let forceStrip = args.contains("--strip-512")
             let useCache = !args.contains("--no-pso-cache")
 
@@ -528,10 +928,12 @@ public enum UpcelloCLIRunner {
             }
 
             do {
+                let modelURL = try await ModelStore.shared.resolveModelURL(specifier: positionalModel)
+                let lease = try EngineHostLease.acquire(hostKind: "upcello-cli")
+                defer { lease.release() }
                 let engine = UpcelloInferenceEngine()
                 let hw = await engine.probeHardware()
                 let stats = try await engine.loadModel(at: modelURL, usePSOArchiveCache: useCache)
-                // Deterministic synthetic 1024x1024 test tile in [0, 1]
                 var synthRGB = [Float](repeating: 0.5, count: 3 * 1024 * 1024)
                 for y in 0..<1024 {
                     let yf = Float(y) / 1024.0
@@ -581,7 +983,7 @@ public enum UpcelloCLIRunner {
                     effectiveTFLOPS: tflops
                 )
                 if wantJSON {
-                    emitJSON(CLIEnvelope(ok: true, command: "bench", result: payload))
+                    emitJSON(CLIEnvelope(ok: true, command: "bench", requestID: requestID, result: payload))
                 } else {
                     print("Upcello Metal 4.1 Benchmark (\(payload.deviceName)): PASS")
                     print("  Tier: \(payload.tierID) · Heap: \(payload.heapMiB) MiB · Strip512: \(payload.strip512Mode)")
@@ -591,11 +993,11 @@ public enum UpcelloCLIRunner {
                 return 0
             } catch {
                 if wantJSON {
-                    emitJSON(CLIEnvelope<BenchPayload>(ok: false, command: "bench", result: nil, error: error.localizedDescription))
+                    emitJSON(CLIEnvelope<BenchPayload>(ok: false, command: "bench", requestID: requestID, result: nil, error: error.localizedDescription))
                 } else {
                     writeStderr("upcello bench error: \(error.localizedDescription)\n")
                 }
-                return 1
+                return mapExitCode(for: error).rawValue
             }
 
         case "--help", "-h", "help":
@@ -604,8 +1006,49 @@ public enum UpcelloCLIRunner {
 
         default:
             writeStderr("Unknown command '\(command)'. Run 'upcello --help' for usage.\n")
-            return 2
+            return UpcelloExitCode.usageError.rawValue
         }
+    }
+
+    private static func parseFormatFlag(_ raw: String?) -> (UpcelloImageFormat?, Int?) {
+        guard let raw else { return (nil, nil) }
+        switch raw.lowercased() {
+        case "png": return (.png, nil)
+        case "png16": return (.png, 16)
+        case "jpg", "jpeg": return (.jpeg, 8)
+        case "heic", "heif": return (.heic, 8)
+        case "tif", "tiff": return (.tiff, nil)
+        case "tiff16": return (.tiff, 16)
+        default: return (UpcelloImageFormat(rawValue: raw.lowercased()), nil)
+        }
+    }
+
+    private static func mapExitCode(for error: Error) -> UpcelloExitCode {
+        if error is CancellationError {
+            return .cancelled
+        }
+        if case UpcelloEngineError.cancelled = error {
+            return .cancelled
+        }
+        if case EngineHostLeaseError.leaseBusy = error {
+            return .tempFail
+        }
+        if let imgErr = error as? UpcelloImageIOError {
+            switch imgErr {
+            case .cannotOpenSource, .missingPrimaryImage: return .noInput
+            case .encodeDestinationFailed, .encodeFinalizeFailed: return .cantCreate
+            default: return .ioError
+            }
+        }
+        if let msErr = error as? ModelStoreError {
+            switch msErr {
+            case .unknownModelID: return .usageError
+            case .modelNotInstalled: return .unavailable
+            case .admissionDenied: return .cantCreate
+            default: return .ioError
+            }
+        }
+        return .generalError
     }
 
     private static func writeStderr(_ message: String) {
@@ -615,27 +1058,34 @@ public enum UpcelloCLIRunner {
     }
 
     private static func printUsage() {
-        print("""
-        upcello \(productVersion) — local AI image super-resolution for Apple Silicon (Metal 4.1)
-
-        Commands:
-          upscale <in> -o <out> --model <upcm> [opts]  Upscale image (--scale 1|2|4, --creativity 0..8, --bit-depth 8|16, --strip-512, --json)
-          bench <model.upcello> [--runs N] [--json]    Measure cold/warm MTL4Archive PSO init & 1024x1024 end-to-end tile latency
-          doctor [--json]                              Verify Apple10 + Metal 4.1 hardware floor and memory tier
-          smoke [--bench] [--json]                     Compile and run live MSL 4.1 W8A8 & W4A16(UE8M0) GPU checks
-          verify-upcm <file> [--w8 T] [--w4 T] [--json] Verify UPCM v1 container & zero-copy GPU matmul parity
-          bench-dit <model.upcello> [opts]             Run standalone 50-block DiT parity benchmark
-          bench-vae <model.upcello> [opts]             Run standalone FLUX.1 VAE encoder/decoder parity benchmark
-          bench-tile <model.upcello> [opts]            Run raw FP32 1024x1024 end-to-end tile benchmark
-          version [--json]                             Print CLI version
-        """)
+        print("upcello \(productVersion) — local AI image super-resolution for Apple Silicon (Metal 4.1)\n")
+        print("Commands:")
+        for spec in UpcelloCommandTree.commands {
+            let padded = spec.name.padding(toLength: 14, withPad: " ", startingAt: 0)
+            print("  \(padded) \(spec.summary)")
+        }
+        print("\nRun 'upcello capabilities --json' for the complete machine-readable v1 schema.")
     }
 
     private static func emitJSON<T: Encodable>(_ value: T) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
         if let data = try? encoder.encode(value), let text = String(data: data, encoding: .utf8) {
             print(text)
         }
+    }
+
+    private static func emitJSONCompactLine<T: Encodable>(_ value: T) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(value), let text = String(data: data, encoding: .utf8) {
+            print(text)
+        }
+    }
+
+    private static func emitNDJSON(_ event: CLINDJSONEvent) {
+        emitJSONCompactLine(event)
     }
 }

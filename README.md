@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/hero-narrow.svg">
-  <img src="docs/readme/hero.svg" width="100%" alt="Upcello: private AI image super-resolution, built natively for Apple Silicon. Upscale photographs and artwork 1x, 2x, or 4x right on your Mac, iPhone, and iPad with Kandinsky-ImageSR-2.0 and a ground-up Metal 4.1 runtime. Early Dev — M2 Engine Live.">
+  <img src="docs/readme/hero.svg" width="100%" alt="Upcello: private AI image super-resolution, built natively for Apple Silicon. Upscale photographs and artwork 1x, 2x, or 4x right on your Mac, iPhone, and iPad with Kandinsky-ImageSR-2.0 and a ground-up Metal 4.1 runtime. Early Dev — M3 CLI and MCP Live.">
 </picture>
 
 <br>
@@ -25,8 +25,8 @@ There is no account, no cloud upload, no credit meter, and no Python at runtime.
 <p align="center"><sub><b>Real Apple M6 output (<code>upcello upscale --scale 4 --creativity 4</code>)</b> · <code>400×300 → 1600×1200</code> · 4 seamless Hann-blended tiles · <code>Studio W8A8</code></sub></p>
 
 > [!NOTE]
-> **Early development — M2 runtime verified, desktop & mobile UI in progress.**
-> Upcello is **not** available as a signed DMG, CLI installer, or App Store / TestFlight build yet. Today, the complete **Metal 4.1 inference engine** (50-block DiT, FLUX.1-schnell VAE, 512 MiB iOS strip-tiling, Keys Bicubic + Hann ring, `MTL4Archive` PSO disk cache, `UpcelloImageIO`) and the **`upcello` CLI** (`upscale`, `bench`, `doctor`, `smoke`, `verify-upcm`) build and run live on Apple Silicon M5/M6 Macs. The macOS 27 Studio Darkroom UI, iOS 27 Pocket Studio, in-app model manager, batch queue, and MCP server are actively being built across [Milestones M3–M6](#development-status).
+> **Early development — M3 runtime, core imaging, CLI & MCP verified; desktop & iOS Studio UI in progress.**
+> Upcello is **not** available as a signed DMG, CLI installer, or App Store / TestFlight build yet. Today, the complete **Metal 4.1 inference engine** (`Packages/UpcelloRuntime`), **all 3 verified `.upcello` containers** live on [`PowerBeef02/Upcello-Models`](https://huggingface.co/PowerBeef02/Upcello-Models), the **cross-platform imaging & storage core** (`UpcelloImageIO` with ProRAW/DNG, Display P3/16-bit/HDR Gain Map, parallel multi-slab PNG encoder, resumable SHA-256 `ModelStore`, SwiftData history), and the full **`upcello` CLI & stdio MCP server** (`upscale`, `preview`, `batch`, `models`, `capabilities`, `completions`, `mcp`, `bench`, `doctor`, `smoke`) build and pass live on Apple Silicon M5/M6 Macs. The 120 Hz macOS 27 Darkroom Studio app and iOS 27 Pocket Studio are up next across [Milestones M4–M6](#development-status).
 
 ---
 
@@ -43,7 +43,7 @@ There is no account, no cloud upload, no credit meter, and no Python at runtime.
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/features-narrow.svg">
-  <img src="docs/readme/features.svg" width="100%" alt="Eight capability cards labeled LIVE (Metal 4.1 engine, 8K Hann tiling, Color & HDR I/O, upcello CLI), M3 (Batch & MCP), M4 (120 Hz Darkroom), M5 (iOS 27 Studio), and ALWAYS (100% local-first privacy).">
+  <img src="docs/readme/features.svg" width="100%" alt="Eight capability cards labeled LIVE (Metal 4.1 engine, 8K Hann tiling, Color & HDR I/O, upcello CLI, Batch & MCP), M4 (120 Hz Darkroom), M5 (iOS 27 Studio), and ALWAYS (100% local-first privacy).">
 </picture>
 
 ---
@@ -136,11 +136,11 @@ Measured in Release (`-O`, `SWIFT_STRICT_MEMORY_SAFETY = YES`, `MTLLanguageVersi
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/roadmap-narrow.svg">
-  <img src="docs/readme/roadmap.svg" width="100%" alt="Development status across Milestones M0 through M6: M0 Foundation, M1 Model Packer, and M2 Metal 4.1 Engine are DONE; M3 Core and CLI/MCP is NEXT; M4 macOS Studio, M5 iOS/iPadOS Pocket Studio, and M6 v1.0 Launch are PLANNED.">
+  <img src="docs/readme/roadmap.svg" width="100%" alt="Development status across Milestones M0 through M6: M0 Foundation, M1 Model Packer, M2 Metal 4.1 Engine, and M3 Core and CLI/MCP are DONE; M4 macOS Studio is NEXT; M5 iOS/iPadOS Pocket Studio and M6 v1.0 Launch are PLANNED.">
 </picture>
 
-- **Working today (`M0–M2`):** Offline Python packer (`tools/model-packer/`), 3 verified `.upcello` containers hosted on [`PowerBeef02/Upcello-Models`](https://huggingface.co/PowerBeef02/Upcello-Models), complete Metal 4.1 DiT + FLUX.1 VAE + K7 tiling engine (`Packages/UpcelloRuntime`), `UpcelloImageIO`, and the `upcello` CLI (`upscale`, `bench`, `doctor`, `smoke`, `verify-upcm`).
-- **In progress next (`M3–M6`):** In-app `ModelStore` resumable downloads with SHA-256 verification, SwiftData history, ProRAW/DNG decoding, parallel PNG export, Watch Folders & MCP server (`M3`); 120 Hz macOS 27 Darkroom Studio app (`M4`); iOS/iPadOS 27 Pocket Studio with `BGContinuedProcessingTask` `.gpu` and physical iPhone 17 Pro 8K soak testing (`M5`); signed DMG/CLI `.pkg` & App Store conformance (`M6`). → [Full Roadmap](docs/ROADMAP.md)
+- **Working today (`M0–M3`):** Offline Python packer (`tools/model-packer/`), all 3 verified `.upcello` containers live on [`PowerBeef02/Upcello-Models`](https://huggingface.co/PowerBeef02/Upcello-Models), complete Metal 4.1 DiT + FLUX.1 VAE + K7 tiling engine (`Packages/UpcelloRuntime`), `UpcelloPolicies` + `UpcelloCore` (ProRAW/DNG, Display P3/16-bit/HDR Gain Map, parallel multi-slab PNG encoder, resumable SHA-256 `ModelStore`, SwiftData history), `UpcelloDesktopCore` (exclusive `flock` GPU lease, `BatchQueueCoordinator`, `FolderWatcher`), and the `upcello` CLI & stdio MCP server (`upscale`, `preview`, `batch`, `models`, `capabilities`, `completions`, `mcp`, `bench`, `doctor`, `smoke`, `verify-upcm`).
+- **In progress next (`M4–M6`):** 120 Hz macOS 27 Darkroom Studio app with zero-copy `CAMetalLayer` wipe/loupe (`M4`); iOS/iPadOS 27 Pocket Studio with `BGContinuedProcessingTask` `.gpu` and physical iPhone 17 Pro 8K soak testing (`M5`); signed DMG/CLI `.pkg` & App Store conformance (`M6`). → [Full Roadmap](docs/ROADMAP.md)
 
 ---
 
@@ -166,13 +166,15 @@ cd Upcello
 ./scripts/dev.sh check          # XcodeGen + 4 MSL 4.1 shaders (-Werror) + Release macOS/iOS builds + tests + GPU smoke
 ```
 
-Download a pre-packed `.upcello` container from [`PowerBeef02/Upcello-Models`](https://huggingface.co/PowerBeef02/Upcello-Models) (or pack one locally from upstream weights with [`tools/model-packer/`](tools/model-packer/README.md)), then run:
+Install a verified `.upcello` container directly from [`PowerBeef02/Upcello-Models`](https://huggingface.co/PowerBeef02/Upcello-Models) with resumable downloads and streaming SHA-256 verification (or pack locally with [`tools/model-packer/`](tools/model-packer/README.md)), then upscale, preview, batch, or connect via MCP:
 
 ```sh
 ./build/DerivedData/Build/Products/Release/upcello doctor
-./build/DerivedData/Build/Products/Release/upcello bench Models/packed/kandinsky-sr2-studio.upcello --runs 2
-./build/DerivedData/Build/Products/Release/upcello upscale input.png -o output_4x.png \
-  --model Models/packed/kandinsky-sr2-studio.upcello --scale 4 --creativity 4
+./build/DerivedData/Build/Products/Release/upcello models install studio
+./build/DerivedData/Build/Products/Release/upcello preview input.png -o preview.png --crop 100,20 --scale 4 --creativity 6
+./build/DerivedData/Build/Products/Release/upcello upscale input.png -o output_4x.png --scale 4 --creativity 4 --strip-gps
+./build/DerivedData/Build/Products/Release/upcello batch ./photos --out-dir ./upscaled --scale 2 --ndjson
+./build/DerivedData/Build/Products/Release/upcello mcp --allow-dir ~/Pictures/Upcello
 ```
 
 Documentation: [Architecture](docs/ARCHITECTURE.md) · [Model & Math Spec](docs/MODEL_SPEC.md) · [Runtime Engine](docs/RUNTIME_ENGINE.md) · [Design System](docs/DESIGN_SYSTEM.md) · [Benchmarks](benchmarks/HISTORY.md) · [Roadmap](docs/ROADMAP.md) · [Agent Playbook](AGENTS.md)

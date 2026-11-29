@@ -490,9 +490,9 @@ def hero() -> str:
         mark_svg,
         text(134, 88, "Upcello", size=54, weight=700, family=DISPLAY),
         # Honest early-development pill right beside wordmark
-        f'<rect x="336" y="54" width="186" height="26" rx="13" fill="{GOLD}" fill-opacity="0.14" stroke="{GOLD}" stroke-opacity="0.45"/>',
+        f'<rect x="336" y="54" width="194" height="26" rx="13" fill="{GOLD}" fill-opacity="0.14" stroke="{GOLD}" stroke-opacity="0.45"/>',
         f'<circle cx="350" cy="67" r="3.6" fill="{GOLD}"/>',
-        text(361, 71, "Early Dev · M2 Engine Live", size=11.5, fill=GOLD, weight=600),
+        text(361, 71, "Early Dev · M3 CLI & MCP Live", size=11.3, fill=GOLD, weight=600),
         text(48, 158, TAGLINE[0], size=29, weight=600, family=DISPLAY),
         text(48, 194, TAGLINE[1], size=29, weight=600, family=DISPLAY, fill=PRISM),
     ]
@@ -528,9 +528,9 @@ def hero_narrow() -> str:
     body = [
         mark_svg,
         text(162, 66, "Upcello", size=40, weight=700, family=DISPLAY),
-        f'<rect x="94" y="92" width="212" height="25" rx="12.5" fill="{GOLD}" fill-opacity="0.14" stroke="{GOLD}" stroke-opacity="0.45"/>',
-        f'<circle cx="108" cy="104.5" r="3.4" fill="{GOLD}"/>',
-        text(119, 108.5, "Early Dev · M2 Engine Live", size=11.5, fill=GOLD, weight=600),
+        f'<rect x="86" y="92" width="228" height="25" rx="12.5" fill="{GOLD}" fill-opacity="0.14" stroke="{GOLD}" stroke-opacity="0.45"/>',
+        f'<circle cx="100" cy="104.5" r="3.4" fill="{GOLD}"/>',
+        text(111, 108.5, "Early Dev · M3 CLI & MCP Live", size=11.5, fill=GOLD, weight=600),
         text(width / 2, 148, "Private AI super-resolution,", size=24, weight=600, family=DISPLAY, anchor="middle"),
         text(width / 2, 178, "built for Apple Silicon.", size=24, weight=600, family=DISPLAY, fill=PRISM, anchor="middle"),
     ]
@@ -665,10 +665,10 @@ def modes_narrow() -> str:
 FEATURES = (
     ("metal4", "Metal 4.1 engine", "DiT + VAE live today", PRISM, "LIVE"),
     ("tiling", "8K Hann tiling", "≤ 128 MiB blend ring", GLACIER, "LIVE"),
-    ("color", "Color & HDR I/O", "ICC, 16-bit, Gain Map", PRISM, "LIVE"),
-    ("terminal", "upcello CLI", "upscale, bench, JSON", GLACIER, "LIVE"),
+    ("color", "Color & HDR I/O", "ProRAW, 16-bit, Gain Map", PRISM, "LIVE"),
+    ("terminal", "upcello CLI", "upscale, preview, models", GLACIER, "LIVE"),
+    ("spark", "Batch & MCP", "Watch folders & agents", PRISM, "LIVE"),
     ("loupe", "120 Hz Darkroom", "Wipe & 400% loupe", GOLD, "M4"),
-    ("spark", "Batch & MCP", "Watch folders & agents", GOLD, "M3"),
     ("phone", "iOS 27 Studio", "512 MiB heap & GPU BG", LAVENDER, "M5"),
     ("lock", "100% local-first", "Zero cloud, zero telemetry", PRISM, "ALWAYS"),
 )
@@ -1021,10 +1021,10 @@ def numbers(*, narrow: bool = False) -> str:
 
 MILESTONES = (
     ("M0", "Foundation", "Repo, XcodeGen, Metal 4.1 smoke", "DONE", PRISM),
-    ("M1", "Model Packer", "3 UPCM v1 tiers + golden oracle", "DONE", PRISM),
-    ("M2", "Metal 4.1 Engine", "DiT + VAE + K7 + CLI upscale", "DONE", PRISM),
-    ("M3", "Core & CLI/MCP", "HF downloads, ProRAW, batch, MCP", "NEXT", GOLD),
-    ("M4", "macOS Studio", "120 Hz Darkroom, DMG + Sparkle", "PLANNED", SILVER),
+    ("M1", "Model Packer", "3 UPCM v1 tiers live on HF Hub", "DONE", PRISM),
+    ("M2", "Metal 4.1 Engine", "DiT + VAE + K7 + PSO cache", "DONE", PRISM),
+    ("M3", "Core & CLI/MCP", "ModelStore, ProRAW, batch, MCP", "DONE", PRISM),
+    ("M4", "macOS Studio", "120 Hz Darkroom, DMG + Sparkle", "NEXT", GOLD),
     ("M5", "iOS / iPadOS", "iPhone 17 Pro, BG GPU, Share Ext", "PLANNED", SILVER),
     ("M6", "v1.0 Launch", "App Store conformance & release", "PLANNED", SILVER),
 )
@@ -1041,7 +1041,7 @@ def roadmap(*, narrow: bool = False) -> str:
         body = [
             bg,
             text(margin, 38, "Development roadmap (M0 → M6)", size=17.5, weight=600, family=DISPLAY),
-            text(margin, 57, "M0–M2 verified on Apple M6 · Apps & UI next", size=11.5, fill=MUTED),
+            text(margin, 57, "M0–M3 verified on Apple M6 · Studio UI next", size=11.5, fill=MUTED),
         ]
         y = 78.0
         for code, name, desc, status, col in MILESTONES:
@@ -1061,8 +1061,8 @@ def roadmap(*, narrow: bool = False) -> str:
     defs, bg = card(width, height, glows=((140, 20, 360, PRISM, 0.10), (480, 200, 300, GOLD, 0.08)))
     body = [
         bg,
-        text(32, 40, "Development status — early build (M2 runtime complete)", size=18.5, weight=600, family=DISPLAY),
-        text(32, 60, "Engine, model containers, and CLI upscale are live on Apple Silicon; desktop & iOS apps are up next", size=12.2, fill=MUTED),
+        text(32, 40, "Development status — early build (M3 Core, CLI & MCP complete)", size=18.5, weight=600, family=DISPLAY),
+        text(32, 60, "Engine, HF Hub models, imaging core, batching, CLI & MCP are live on Apple Silicon; macOS/iOS Studio UI next", size=12.2, fill=MUTED),
     ]
     margin, gap = 32.0, 9.0
     cw = (width - margin * 2 - gap * (len(MILESTONES) - 1)) / len(MILESTONES)

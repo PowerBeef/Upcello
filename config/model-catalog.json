@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "catalogVersion": "2026.11.28-m2",
+  "hostingRepo": "PowerBeef02/Upcello-Models",
+  "containerFormat": "UPCM-v1",
+  "upstreamModel": {
+    "repo": "kandinskylab/Kandinsky-ImageSR-2.0",
+    "revision": "7b97cf49816622f60b1b5282dab0e1d24b553171",
+    "license": "MIT",
+    "vaeRepo": "black-forest-labs/FLUX.1-schnell",
+    "vaeLicense": "Apache-2.0",
+    "bakedTimestepCount": 26,
+    "scales": [1, 2, 4]
+  },
+  "models": [
+    {
+      "id": "kandinsky-sr2-compact",
+      "tier": "compact",
+      "displayName": "Compact",
+      "filename": "kandinsky-sr2-compact.upcello",
+      "bytes": 3049209856,
+      "sha256": "10298e4043a524e013d28ba7b10b3238ccb1e685e7be52e884df0db9a20ad158",
+      "downloadURL": "https://huggingface.co/PowerBeef02/Upcello-Models/resolve/main/kandinsky-sr2-compact.upcello",
+      "activationHeapMiB": 512,
+      "quantization": "Attention (all 50) + boundary FFNs (0..2, 47..49) SmoothQuant W8A8; bulk FFNs (3..46) FWHT-128 Clip-W4A8; FP32 pre-baked tables; BF16 FLUX.1 VAE",
+      "recommendedDevices": ["iPhone 17 Pro / Max / Air (12 GB)", "M5 iPad Pro (12 GB)"],
+      "verifiedAppleM6": {
+        "meanTileMs": 5664.66,
+        "e2ePsnrDb": 36.13,
+        "e2eSsim": 0.97371,
+        "stripSeamMaxDiff": 0.0
+      }
+    },
+    {
+      "id": "kandinsky-sr2-studio",
+      "tier": "studio",
+      "displayName": "Studio",
+      "filename": "kandinsky-sr2-studio.upcello",
+      "bytes": 4204118016,
+      "sha256": "3540ab6a5a4cec18378ab08ed8103f7269172633f9063967d51d670dcec4edee",
+      "downloadURL": "https://huggingface.co/PowerBeef02/Upcello-Models/resolve/main/kandinsky-sr2-studio.upcello",
+      "activationHeapMiB": 768,
+      "quantization": "All 50 DiT blocks SmoothQuant W8A8 (int8 x int8 -> int32); FP32 pre-baked tables; BF16 FLUX.1 VAE",
+      "recommendedDevices": ["M5+ Mac (16 GB+)", "M5+ iPad Pro (16 GB+)"],
+      "verifiedAppleM6": {
+        "meanTileMs": 5603.38,
+        "e2ePsnrDb": 44.08,
+        "e2eSsim": 0.99449
+      }
+    },
+    {
+      "id": "kandinsky-sr2-reference",
+      "tier": "reference",
+      "displayName": "Reference",
+      "filename": "kandinsky-sr2-reference.upcello",
+      "bytes": 8128036864,
+      "sha256": "fd9c87a57433bde5f2b1a76348f3ac6f80732a2b7c9409e98f87be655eb5f67e",
+      "downloadURL": "https://huggingface.co/PowerBeef02/Upcello-Models/resolve/main/kandinsky-sr2-reference.upcello",
+      "activationHeapMiB": 768,
+      "quantization": "Pre-baked lossless BF16 (26 baked timesteps: x1, x2, x4); FP32 pre-baked tables; BF16 FLUX.1 VAE",
+      "recommendedDevices": ["M5+ Pro/Max/Ultra Mac (24 GB+)"],
+      "verifiedAppleM6": {
+        "meanTileMs": 8303.55,
+        "e2ePsnrDb": 48.42,
+        "e2eSsim": 0.99704
+      }
+    }
+  ]
+}
