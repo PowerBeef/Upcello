@@ -12,6 +12,7 @@ public struct ModelCatalogEntry: Codable, Equatable, Identifiable, Sendable {
     public let sha256: String
     public let downloadURL: URL
     public let activationHeapMiB: Int
+    public let mobileStripActivationHeapMiB: Int
 
     public init(
         id: String,
@@ -23,7 +24,8 @@ public struct ModelCatalogEntry: Codable, Equatable, Identifiable, Sendable {
         approximateBytes: UInt64,
         sha256: String,
         downloadURL: URL,
-        activationHeapMiB: Int
+        activationHeapMiB: Int,
+        mobileStripActivationHeapMiB: Int? = nil
     ) {
         self.id = id
         self.tier = tier
@@ -35,6 +37,11 @@ public struct ModelCatalogEntry: Codable, Equatable, Identifiable, Sendable {
         self.sha256 = sha256
         self.downloadURL = downloadURL
         self.activationHeapMiB = activationHeapMiB
+        self.mobileStripActivationHeapMiB = mobileStripActivationHeapMiB ?? activationHeapMiB
+    }
+
+    public func effectiveActivationHeapMiB(prefersStrip512MiB: Bool) -> Int {
+        prefersStrip512MiB ? mobileStripActivationHeapMiB : activationHeapMiB
     }
 
     public var approximateGigabytes: Double {
@@ -57,7 +64,8 @@ public enum ModelCatalog {
             approximateBytes: 4_204_118_016,
             sha256: "3540ab6a5a4cec18378ab08ed8103f7269172633f9063967d51d670dcec4edee",
             downloadURL: URL(string: "https://huggingface.co/PowerBeef02/Upcello-Models/resolve/main/kandinsky-sr2-studio.upcello")!,
-            activationHeapMiB: 768
+            activationHeapMiB: 768,
+            mobileStripActivationHeapMiB: 512
         ),
         ModelCatalogEntry(
             id: ComputeTier.reference.rawValue,

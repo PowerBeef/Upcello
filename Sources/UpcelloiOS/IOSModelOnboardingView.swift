@@ -168,7 +168,7 @@ struct IOSModelOnboardingView: View {
                         }
                     }
 
-                    Text("\(exactSizeStr) download · \(entry.activationHeapMiB) MiB GPU heap")
+                    Text("\(exactSizeStr) download · \(entry.effectiveActivationHeapMiB(prefersStrip512MiB: store.shouldUseStrip512MiB)) MiB GPU heap")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(accent)
                 }

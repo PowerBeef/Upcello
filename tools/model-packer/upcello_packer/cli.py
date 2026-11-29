@@ -10,7 +10,7 @@ import sys
 import torch
 
 from .oracle import calibrate_and_evaluate, dump_golden_reference
-from .spec import TIER_CATALOG_IDS, TIER_FROM_NAME, UPSTREAM_MODEL_REPO, TierID
+from .spec import TIER_CATALOG_IDS, TIER_FROM_NAME, UPSTREAM_DEFAULT_REVISION, UPSTREAM_MODEL_REPO, TierID
 from .upcm import pack_kandinsky_checkpoint, verify_upcm_file
 
 
@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_pack = sub.add_parser("pack", help="Pre-bake and pack Kandinsky-ImageSR-2.0 into .upcello containers")
     p_pack.add_argument("--source", default=UPSTREAM_MODEL_REPO, help="Local directory or HF repo ID")
-    p_pack.add_argument("--revision", default="main", help="Pinned HF commit SHA or branch")
+    p_pack.add_argument("--revision", default=UPSTREAM_DEFAULT_REVISION, help="Pinned HF commit SHA or branch")
     p_pack.add_argument("--tier", choices=["studio", "reference", "all"], default="studio")
     p_pack.add_argument("--calibration", default=None, help="Path to smoothquant_absmax.pt from `eval`")
     p_pack.add_argument("--device", choices=["mps", "cpu"], default="mps")
@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_gold = sub.add_parser("golden", help="Dump PyTorch BF16 golden parity tile intermediates")
     p_gold.add_argument("--source", default=UPSTREAM_MODEL_REPO)
-    p_gold.add_argument("--revision", default="main")
+    p_gold.add_argument("--revision", default=UPSTREAM_DEFAULT_REVISION)
     p_gold.add_argument("--image", required=True)
     p_gold.add_argument("--scale", type=int, choices=[1, 2, 4], default=4)
     p_gold.add_argument("--creativity", type=int, choices=list(range(9)), default=4)
@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_eval = sub.add_parser("eval", help="Calibrate SmoothQuant, dump golden fixture, and evaluate real PSNR/SSIM")
     p_eval.add_argument("--source", default=UPSTREAM_MODEL_REPO)
-    p_eval.add_argument("--revision", default="main")
+    p_eval.add_argument("--revision", default=UPSTREAM_DEFAULT_REVISION)
     p_eval.add_argument("--image", required=True)
     p_eval.add_argument("--device", choices=["mps", "cpu"], default="mps")
     p_eval.add_argument(

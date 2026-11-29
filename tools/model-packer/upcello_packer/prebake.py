@@ -1,13 +1,12 @@
 """Bit-exact offline pre-baking & structural transforms for Kandinsky-ImageSR-2.0.
 
-Eliminates 2.316 GB (578.9M FP32 params) with 0.000000 numerical error by:
-1. Pre-evaluating all 50 `visual_modulation` layers and `out_layer.modulation`
-   across the 19 fixed `baked_timesteps` (dropping the 197M dead cross-attention
-   modulation weights completely), baking `+ 1.0` directly into `sa_scale` and
-   `ff_scale`, and interleaving `xattn_bias_table` into `block_cond_table[i]`
-   of shape `[19, 7, 2560]` FP32.
-2. Precomputing the static 12 KiB 3D RoPE cos/sin tables for `128x128` latents
-   (`T=0 -> dims 0..31` unrotated, `32..79` Y, `80..127` X).
+Eliminates 2.29 GB (596M FP32 modulation params vs. unbaked AdaLN) with 0.000000 error by:
+1. Pre-evaluating all 50 `visual_modulation` layers (or upstream `visual_modulation_table`)
+   and `out_layer.modulation` across the 26 fixed `baked_timesteps` (`x1`, `x2`, `x4`),
+   baking `+ 1.0` directly into `sa_scale` and `ff_scale`, and interleaving
+   `xattn_bias_table` into `block_cond_table[i]` of shape `[26, 7, 2560]` FP32 (`93.72 MB` total).
+2. Precomputing the static 24 KiB 3D RoPE cos/sin tables (`12 KiB` per spatial axis)
+   for `128x128` latents (`T=0 -> dims 0..31` unrotated, `32..79` Y, `80..127` X).
 3. Pruning dead `encoder.conv_out` logvar channels `16..31`.
 4. Fusing DiT Q/K/V into `[7680, 2560]` and VAE mid-block Q/K/V into `[1536, 512]`.
 5. Pre-transposing VAE Conv2d `[C_out, C_in, kH, kW]` -> `HWIO [kH, kW, C_in, C_out]`.
@@ -110,7 +109,7 @@ def build_static_rope_tables(
     axes_dims: tuple[int, int, int] = AXES_DIMS,
     max_period: float = ROPE_MAX_PERIOD,
 ) -> dict[str, np.ndarray]:
-    """Build factored 12 KiB FP32 cos/sin tables for `1 x grid_h x grid_w` patches.
+    """Build factored 24 KiB FP32 cos/sin tables (`12 KiB` per axis) for `1 x grid_h x grid_w` patches.
 
     Since T=1 (`t=0`), dims `0..31` have angle 0 (identity) and are omitted.
     `cos_h` / `sin_h`: `[grid_h, axes_dims[1] // 2]` = `[64, 24]` FP32.

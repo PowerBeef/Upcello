@@ -15,10 +15,11 @@
   "models": [
     {
       "id": "kandinsky-sr2-studio",
-      "tier": "studio",
+      "tier": "kandinsky-sr2-studio",
       "displayName": "Studio",
       "filename": "kandinsky-sr2-studio.upcello",
       "bytes": 4204118016,
+      "approximateBytes": 4204118016,
       "sha256": "3540ab6a5a4cec18378ab08ed8103f7269172633f9063967d51d670dcec4edee",
       "downloadURL": "https://huggingface.co/PowerBeef02/Upcello-Models/resolve/main/kandinsky-sr2-studio.upcello",
       "activationHeapMiB": 768,
@@ -51,15 +52,20 @@
     },
     {
       "id": "kandinsky-sr2-reference",
-      "tier": "reference",
+      "tier": "kandinsky-sr2-reference",
       "displayName": "Reference",
       "filename": "kandinsky-sr2-reference.upcello",
       "bytes": 8128036864,
+      "approximateBytes": 8128036864,
       "sha256": "fd9c87a57433bde5f2b1a76348f3ac6f80732a2b7c9409e98f87be655eb5f67e",
       "downloadURL": "https://huggingface.co/PowerBeef02/Upcello-Models/resolve/main/kandinsky-sr2-reference.upcello",
       "activationHeapMiB": 768,
+      "mobileStripActivationHeapMiB": 768,
       "quantization": "Pre-baked lossless BF16 (26 baked timesteps: x1, x2, x4); FP32 pre-baked tables; BF16 FLUX.1 VAE",
-      "recommendedDevices": ["M5+ Pro/Max/Ultra Mac (24 GB+)"],
+      "recommendedDevices": [
+        "M5+ Pro/Max/Ultra Mac (24 GB+)",
+        "M5+ iPad Pro (16 GB+)"
+      ],
       "verifiedAppleM6": {
         "meanTileMs": 7201.43,
         "bestTileMs": 6814.42,

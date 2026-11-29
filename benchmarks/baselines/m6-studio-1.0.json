@@ -189,7 +189,7 @@
   "meanVaeDecMs" : 1706.4751388849497,
   "meanVaeEncMs" : 715.7764999962334,
   "medianTotalMs" : 4757.355624999036,
-  "modelPath" : "\/Users\/patricedery\/Coding projects\/Upcello\/Models\/packed\/kandinsky-sr2-studio.upcello",
+  "modelPath" : "Models\/packed\/kandinsky-sr2-studio.upcello",
   "p95TotalMs" : 4846.382799987623,
   "perRunTotalMs" : [
     4757.355624999036,

@@ -325,7 +325,7 @@ struct IOSSettingsView: View {
                                         .background(UpcelloTheme.Brand.prism.opacity(0.16), in: Capsule())
                                 }
                             }
-                            Text("\(sizeStr) · \(entry.activationHeapMiB) MiB GPU heap")
+                            Text("\(sizeStr) · \(entry.effectiveActivationHeapMiB(prefersStrip512MiB: store.shouldUseStrip512MiB)) MiB GPU heap")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(UpcelloTheme.Text.secondary)
                         }
@@ -557,7 +557,7 @@ struct IOSSettingsView: View {
     private var attributionsSection: some View {
         Section("Open-Source Licenses") {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Upcello — Apache License 2.0")
+                Text("Upcello · Apache License 2.0")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(UpcelloTheme.Text.primary)
                 Text("Kandinsky-ImageSR-2.0 (MIT License) · FLUX.1-schnell Autoencoder (Apache-2.0)")

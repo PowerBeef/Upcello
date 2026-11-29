@@ -961,9 +961,10 @@ public enum UpcelloCLIRunner {
 
             var customRes: (w: Int, h: Int)?
             if let resStr = bFlag("--resolution") {
-                let parts = resStr.lowercased().split(separator: "x").compactMap { Int($0) }
+                let rawParts = resStr.lowercased().split(separator: "x").compactMap { Int($0) }
+                let parts = (rawParts.count == 1) ? [rawParts[0], rawParts[0]] : rawParts
                 guard parts.count == 2, parts[0] > 0, parts[1] > 0, parts[0] <= 8192, parts[1] <= 8192 else {
-                    return emitEarlyError(command: "bench", code: .usageError, message: "Invalid --resolution '\(resStr)'. Expected WxH (e.g. 512x512).")
+                    return emitEarlyError(command: "bench", code: .usageError, message: "Invalid --resolution '\(resStr)'. Expected WxH (e.g. 512x512 or 1024x1024).")
                 }
                 customRes = (parts[0], parts[1])
             }

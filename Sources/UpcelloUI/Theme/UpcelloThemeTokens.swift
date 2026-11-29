@@ -87,7 +87,7 @@ public enum UpcelloTheme {
     public enum MotionKind: Sendable {
         /// Geometric / layout transitions — disabled when Reduce Motion is active.
         case spatial
-        /// Opacity / crossfade transitions — softens to 0.18 s linear dissolve under Reduce Motion.
+        /// Opacity / crossfade transitions — softens to 0.18 s ease-out dissolve under Reduce Motion.
         case dissolve
     }
 

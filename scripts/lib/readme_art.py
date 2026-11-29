@@ -30,8 +30,8 @@ RAISED = "#232632"
 FIELD = "#2D3140"
 LINE = "#3A3F50"
 TEXT = "#F2F0EB"
-SECONDARY = "#C9C5BC"
-MUTED = "#928E85"
+SECONDARY = "#C7C2B8"
+MUTED = "#9E998C"
 
 PRISM = "#7AC4BA"       # Upcello signature Brand.prism accent
 PRISM_DEEP = "#4A9188"
@@ -568,21 +568,21 @@ MODE_CARDS = (
         "x1",
         LAVENDER,
         "Clean up JPEG blocks, lens softness and sensor noise at native size without changing dimensions.",
-        "9 baked steps · native size",
+        "9 creativity stops · native size",
     ),
     (
         "×2 Upscale",
         "x2",
         GLACIER,
         "Double width and height for portraits, everyday photos and web graphics with seamless overlap blending.",
-        "9 baked steps · 4× the pixels",
+        "9 creativity stops · 4× the pixels",
     ),
     (
         "×4 Upscale",
         "x4",
         PRISM,
         "Quadruple resolution up to 8192 × 8192 for large prints, tight wildlife crops and detailed illustrations.",
-        "9 baked steps · up to 8K",
+        "9 creativity stops · up to 8K",
     ),
 )
 
@@ -723,10 +723,10 @@ def performance(measured: Measured, *, narrow: bool = False) -> str:
     studio = next(t for t in measured.tiers if t.key == "studio")
     stats = (
         (f"{studio.best_ms / 1000:.1f} s", "to upscale a 1024² tile", f"{studio.total_ms / 1000:.2f} s mean · Studio W8A8", PRISM),
-        (measured.speedup_vs_comfy, "faster than Python MPS", "same 4.9B model on 16 GB Mac", GOLD),
+        (measured.speedup_vs_comfy, "faster than Python MPS", "same 4.6B model on 16 GB Mac", GOLD),
         (f"{studio.psnr_db:.1f} dB", "fidelity vs. BF16 oracle", f"{studio.ms_ssim:.3f} MS-SSIM · {studio.de00:.2f} ΔE₀₀", LAVENDER),
     )
-    header = f"Upcello 1.0 on an {measured.hardware}"
+    header = f"Upcello {measured.version} on an {measured.hardware}"
     source = (
         f"Measured in Release ({measured.os_version}, {measured.xcode_version}) · warm PSO load {measured.warm_pso_ms} ms · benchmarks/HISTORY.md"
         if not narrow
@@ -758,7 +758,7 @@ def performance(measured: Measured, *, narrow: bool = False) -> str:
         width,
         height,
         "How Upcello performs on Apple M6",
-        f"Upcello 1.0 on an {measured.hardware}: {studio.best_ms / 1000:.1f} s per 1024x1024 tile, "
+        f"Upcello {measured.version} on an {measured.hardware}: {studio.best_ms / 1000:.1f} s per 1024x1024 tile, "
         f"{measured.speedup_vs_comfy} faster than ComfyUI/Diffusers MPS, and {studio.psnr_db:.1f} dB PSNR vs upstream BF16.",
         body,
         defs,
@@ -780,7 +780,7 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
         defs, background = card(width, height, glows=((60, 0, 320, PRISM, 0.11), (380, height, 280, GOLD, 0.08)))
         body = [
             background,
-            text(margin, 42, "SAME 4.9B MODEL · APPLE M6, 16 GB", size=11, fill=MUTED, weight=600, spacing=1.2),
+            text(margin, 42, "SAME 4.6B MODEL · APPLE M6, 16 GB", size=11, fill=MUTED, weight=600, spacing=1.2),
             text(margin, 72, "12.9× faster than Python MPS", size=22, weight=600, family=DISPLAY),
             text(margin, 95, "Seconds per 1024² tile on Kandinsky-ImageSR-2.0,", size=13, fill=SECONDARY),
             text(margin, 113, "lower is faster", size=13, fill=MUTED),
@@ -828,7 +828,7 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
     defs, background = card(width, height, glows=((88, 0, 500, PRISM, 0.11), (820, height - 24, 360, GOLD, 0.08)))
     body = [
         background,
-        text(36, 48, "SAME 4.9B MODEL ACROSS RUNTIMES · APPLE M6, 16 GB", size=12, fill=MUTED, weight=600, spacing=1.3),
+        text(36, 48, "SAME 4.6B MODEL ACROSS RUNTIMES · APPLE M6, 16 GB", size=12, fill=MUTED, weight=600, spacing=1.3),
         text(36, 84, "12.9× faster than Python MPS, with zero swap", size=26, weight=600, family=DISPLAY),
         text(36, 110, "Mean seconds per 1024 × 1024 tile running Kandinsky-ImageSR-2.0 + FLUX.1 VAE (lower is faster)", size=14.2, fill=SECONDARY),
     ]
@@ -886,9 +886,9 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
     return svg(
         width,
         height,
-        "Same 4.9B Kandinsky-ImageSR-2.0 model across runtimes on Apple M6 16 GB",
-        "Bar chart comparing seconds per 1024x1024 tile and memory footprint on Apple M6 16 GB: Upcello Studio 4.71 s (4.9 GB), "
-        "Upcello Reference 7.20 s (8.9 GB), Block-Streaming PyTorch MPS 34.19 s, "
+        "Same 4.6B Kandinsky-ImageSR-2.0 model across runtimes on Apple M6 16 GB",
+        "Bar chart comparing seconds per 1024x1024 tile and memory footprint on Apple M6 16 GB: Upcello Studio 4.71 s (5.0 GB), "
+        "Upcello Reference 7.20 s (9.0 GB), Block-Streaming PyTorch MPS 34.19 s, "
         "ComfyUI/Diffusers stage-offload 60.67 s, and resident Diffusers stalling in swap past 100 s.",
         body,
         defs,
@@ -1162,12 +1162,12 @@ def architecture() -> str:
         body.append(_arrow(x + host_w / 2, 146, x + host_w / 2, 178))
 
     body.append(_box(36, 184, width - 72, 62, stroke=GOLD, opacity=0.35))
-    body.append(text(56, 211, "EngineStore & EngineHostLease", size=17, weight=600, family=DISPLAY, fill=GOLD))
+    body.append(text(56, 211, "EngineHostLease & EngineStore", size=17, weight=600, family=DISPLAY, fill=GOLD))
     body.append(
         text(
             56,
             233,
-            "One engine per machine: flock GPU arbitration, memory policy, typed cancellation",
+            "Cross-process flock GPU arbitration on Mac, hardware & thermal policy, UI telemetry",
             size=13,
             fill=SECONDARY,
         )
@@ -1196,7 +1196,7 @@ def architecture() -> str:
         text(
             56,
             428,
-            "Zero-copy UPCM v1 mmap weights, 2.2 ms warm MTL4Archive shaders, SmoothQuant W8A8 or lossless BF16",
+            "Zero-copy UPCM v1 mmap weights, 2.4 ms warm MTL4Archive shaders, SmoothQuant W8A8 or lossless BF16",
             size=12.8,
             fill=SECONDARY,
         )
@@ -1210,7 +1210,7 @@ def architecture() -> str:
         ("ICC & Gain Map", SECONDARY),
         ("Parallel PNG", SECONDARY),
         ("Privacy policy", SECONDARY),
-        ("History", GOLD),
+        ("Export & History", GOLD),
     )
     out_w, out_gap = 144.0, 20.0
     for idx, (title, col) in enumerate(outputs):
@@ -1234,7 +1234,7 @@ def architecture() -> str:
         text(
             36,
             570,
-            "An image reaches History only after its color profile, Gain Map, metadata rules and atomic write succeed.",
+            "Exports land atomically after ICC, Gain Map and metadata rules succeed (and record in app History).",
             size=12.5,
             fill=MUTED,
         )
@@ -1244,9 +1244,9 @@ def architecture() -> str:
         height,
         "How Upcello works",
         "The Mac app, the iPhone and iPad app, and the upcello CLI/MCP server host the same engine in-process. "
-        "EngineStore and EngineHostLease arbitrate GPU access; the UpcelloInferenceEngine actor runs FLUX.1 VAE Encode, "
-        "50-Block Kandinsky DiT, and Strip-Tiled VAE Decode on Metal 4.1; tiles blend through a bounded Hann ring, "
-        "ICC and HDR Gain Map preservation, parallel PNG/HEIC encoding, and privacy checks before History.",
+        "EngineHostLease arbitrates cross-process GPU access on Mac while EngineStore drives app telemetry; "
+        "the UpcelloInferenceEngine actor runs FLUX.1 VAE Encode, 50-Block Kandinsky DiT, and Strip-Tiled VAE Decode on Metal 4.1; "
+        "tiles blend through a bounded Hann ring, ICC and HDR Gain Map preservation, parallel PNG/HEIC encoding, and privacy checks before atomic export.",
         body,
         defs,
     )
@@ -1265,8 +1265,8 @@ def architecture_narrow() -> str:
 
     body.append(_arrow(width / 2, 148, width / 2, 176))
     body.append(_box(24, 182, width - 48, 76, stroke=GOLD, opacity=0.35))
-    body.append(text(42, 210, "EngineStore & Lease", size=16, weight=600, family=DISPLAY, fill=GOLD))
-    markup, _ = paragraph(42, 232, "flock GPU arbitration, memory policy, cancellation", size=13, width=width - 84, leading=18)
+    body.append(text(42, 210, "Lease & EngineStore", size=16, weight=600, family=DISPLAY, fill=GOLD))
+    markup, _ = paragraph(42, 232, "flock GPU arbitration, thermal policy, telemetry", size=13, width=width - 84, leading=18)
     body.append(markup)
     body.append(_arrow(width / 2, 258, width / 2, 286))
 
@@ -1286,7 +1286,7 @@ def architecture_narrow() -> str:
         if idx < len(stages) - 1:
             body.append(_arrow(width / 2, y + 62, width / 2, y + 76))
 
-    body.append(text(42, 610, "Zero-copy UPCM v1 · 2.2 ms warm PSOs", size=12.5, fill=SECONDARY))
+    body.append(text(42, 610, "Zero-copy UPCM v1 · 2.4 ms warm PSOs", size=12.5, fill=SECONDARY))
     body.append(_arrow(width / 2, 622, width / 2, 650))
     body.append(text(width / 2 + 12, 642, "≤ 128 MiB Hann ring", size=12, fill=MUTED))
 
@@ -1295,7 +1295,7 @@ def architecture_narrow() -> str:
         ("ICC & Gain Map", TEXT),
         ("Parallel PNG", TEXT),
         ("Privacy policy", TEXT),
-        ("History", GOLD),
+        ("Export & History", GOLD),
     )
     y = 656.0
     for idx, (title, col) in enumerate(outputs):
@@ -1324,10 +1324,10 @@ def architecture_narrow() -> str:
 # --- 10. Numbers (Vocello Hairline-Divided 3x2 Editorial Grid) ---------------
 
 NUMBERS = (
-    ("4.9B", "parameters", "50-block DiT + FLUX.1 VAE", PRISM),
+    ("4.6B", "parameters", "50-block DiT + FLUX.1 VAE", PRISM),
     ("56.3T", "FLOPs per 1024² tile", "in a single deterministic step", GOLD),
     ("512 MiB", "mobile placement heap", "0.000000 strip seam difference", LAVENDER),
-    ("2.2 ms", "warm shader startup", "Metal 4.1 kernels cached", PRISM),
+    ("2.4 ms", "warm shader startup", "36 Metal 4.1 kernels cached", PRISM),
     ("Swift 6", "strict memory safety", "actors own the GPU engine", GOLD),
     ("0", "lines of Python", "at runtime", LAVENDER),
 )
@@ -1364,8 +1364,8 @@ def numbers(columns: int = 3) -> str:
         width,
         height,
         "Upcello by the numbers",
-        "4.9 billion parameters, 56.3 TFLOPs per 1024x1024 tile, 512 MiB mobile placement heap with 0.000000 seam difference, "
-        "2.2 ms warm shader startup, Swift 6 strict memory safety, and zero lines of Python at runtime.",
+        "4.6 billion parameters, 56.3 TFLOPs per 1024x1024 tile, 512 MiB mobile placement heap with 0.000000 seam difference, "
+        "2.4 ms warm shader startup (36 Metal 4.1 kernels cached), Swift 6 strict memory safety, and zero lines of Python at runtime.",
         body,
         defs,
     )

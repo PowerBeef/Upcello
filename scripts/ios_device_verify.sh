@@ -66,7 +66,7 @@ from PIL import Image, ImageCms
 
 out_dir = Path(sys.argv[1])
 candidates = [
-    Path("/Users/patricedery/.gemini/antigravity/brain/3fc7ccc6-3658-40bd-86ee-ac74054f6f6e/src_wildlife_1795932266952.jpg"),
+    Path("docs/images/sample-wildlife-4x.png"),
     Path("golden-dumps/e2e_bicubic_in.png"),
 ]
 src_path = next((p for p in candidates if p.exists()), None)

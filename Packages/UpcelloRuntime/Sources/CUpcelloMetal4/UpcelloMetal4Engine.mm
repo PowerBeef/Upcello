@@ -128,7 +128,6 @@ bool bindLinearWeight(
     outBinding.smoothScaleOffset = 0;
     outBinding.biasOffset = 0;
     outBinding.hasBias = false;
-    outBinding.sliceOwnerBuf = nil;
 
     if (biasName != nil) {
         NSDictionary *bMeta = tensorMap[biasName];
@@ -1174,7 +1173,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                 return report;
             }
         } else {
-            // Production watchdog-safe chunking: 4 CBs (blocks 0..12, 13..25, 26..37, 38..49 + out)
+            // Production watchdog-safe chunking: 4 CBs (blocks 0..12, 13..25, 26..38, 39..49 + out)
             const uint32_t chunkSize = 13u;
             uint32_t sB = 0u;
             while (sB < engine->numBlocks) {

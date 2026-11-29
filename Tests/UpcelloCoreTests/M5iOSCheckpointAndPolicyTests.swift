@@ -232,7 +232,11 @@ struct M5iOSCheckpointAndPolicyTests {
         guard ProcessInfo.processInfo.environment["UPCELLO_RUN_LIVE_CHECKPOINT_TEST"] == "1" else {
             return
         }
-        let studioURL = URL(fileURLWithPath: "/Users/patricedery/Coding projects/Upcello/Models/packed/kandinsky-sr2-studio.upcello")
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let studioURL = repoRoot.appendingPathComponent("Models/packed/kandinsky-sr2-studio.upcello")
         guard FileManager.default.fileExists(atPath: studioURL.path) else {
             return
         }

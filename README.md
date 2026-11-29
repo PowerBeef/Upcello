@@ -22,7 +22,7 @@ Upcello is an image super-resolution studio for your Mac, iPhone and iPad. Drop 
 There is no account, no credits and no cloud. Your photographs, RAW files, color profiles and exports stay on your device unless you share them. Upcello belongs to the local-first `-ello` family alongside [Vocello](https://github.com/PowerBeef/Vocello) for voice and [Agello](https://github.com/PowerBeef/Agello) for language.
 
 <a href="https://github.com/PowerBeef/Upcello/releases/download/v1.0.0/Upcello-1.0.0-realtime-demo.mp4">
-  <img src="docs/images/upcello-realtime-4x.webp" width="100%" alt="Unedited real-time capture of Upcello 1.0 on a 16 GB Apple M6 Mac: a 384x256 kingfisher photograph upscales 4x to 1536x1024 across two seamless tiles in 9.77 seconds GPU time, followed by a live Split-Curtain Wipe across the feathers.">
+  <img src="docs/images/upcello-realtime-4x.webp" width="100%" alt="Unedited real-time capture of Upcello on a 16 GB Apple M6 Mac: a 384x256 kingfisher photograph upscales 4x to 1536x1024 across two seamless tiles in 9.77 seconds GPU time, followed by a live Split-Curtain Wipe across the feathers.">
 </a>
 <p align="center"><sub><b>Unedited 1× real-time capture on a 16 GB Apple M6</b> · <code>384×256</code> to <code>1536×1024</code> (<code>×4</code>, Studio <code>W8A8</code>, 2 tiles) in <code>9.77 s</code> GPU, followed by live Split-Curtain inspection · <a href="https://github.com/PowerBeef/Upcello/releases/download/v1.0.0/Upcello-1.0.0-realtime-demo.mp4">Watch full 60 fps MP4</a></sub></p>
 
@@ -62,7 +62,7 @@ Upcello treats your photographs like a real darkroom should. The inspection canv
 <td width="50%"><img src="docs/screenshots/upcello-batch-watch.png" alt="Upcello Batch Queue and Watch Folder screen supporting PNG, JPEG, HEIC, TIFF and Apple ProRAW files."></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/upcello-settings-overview.png" alt="Upcello Settings overview showing Models & Storage, Export & Color, Privacy & Metadata, CLI & MCP, and Performance & Diagnostics."></td>
+<td><img src="docs/screenshots/upcello-settings-overview.png" alt="Upcello Settings overview showing Models & Storage, Export & Color, Privacy & Metadata, CLI & MCP, Performance & Diagnostics, and Open-Source Licenses."></td>
 <td><img src="docs/screenshots/upcello-settings-diagnostics.png" alt="Upcello Performance & Diagnostics showing Apple M6 Metal 4.1 self-check throughput and live MTL4CounterHeap kernel timings."></td>
 </tr>
 </table>
@@ -71,14 +71,14 @@ Upcello treats your photographs like a real darkroom should. The inspection canv
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/performance-narrow.svg">
-  <img src="docs/readme/performance.svg" width="100%" alt="Upcello 1.0 on an Apple M6, 16 GB: 4.5 seconds to upscale a 1024x1024 tile (4.71 s mean on Studio W8A8), 12.9x faster than Python MPS on the same 4.9B model, and 43.9 dB fidelity vs the upstream BF16 oracle.">
+  <img src="docs/readme/performance.svg" width="100%" alt="Upcello 1.0.1 on an Apple M6, 16 GB: 4.5 seconds to upscale a 1024x1024 tile (4.71 s mean on Studio W8A8), 12.9x faster than Python MPS on the same 4.6B model, and 43.9 dB fidelity vs the upstream BF16 oracle.">
 </picture>
 
-Running a 4.9-billion-parameter diffusion transformer alongside the FLUX.1 autoencoder normally calls for a 24 GB desktop graphics card. On a 16 GB Mac, standard Python pipelines either shuttle weights back and forth from system memory or spill into SSD swap. Because Upcello runs a custom Metal 4.1 engine over zero-copy memory-mapped weights, a full `1024 × 1024` tile finishes in **4.5 to 4.7 seconds** on a **16 GB Apple M6**, using just **4.9 GB** of working memory with zero swap.
+Running a 4.6-billion-parameter diffusion transformer alongside the FLUX.1 autoencoder (`4.0B` active parameters after offline AdaLN pre-baking) normally calls for a 24 GB desktop graphics card. On a 16 GB Mac, standard Python pipelines either shuttle weights back and forth from system memory or spill into SSD swap. Because Upcello runs a custom Metal 4.1 engine over zero-copy memory-mapped weights, a full `1024 × 1024` tile finishes in **4.5 to 4.7 seconds** on a **16 GB Apple M6**, using a **5.0 GB** Metal working set (`0.83 GiB` dirty RSS) with zero swap.
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/same-model-comparison-narrow.svg">
-  <img src="docs/readme/same-model-comparison.svg" width="100%" alt="Same 4.9B Kandinsky-ImageSR-2.0 model across runtimes on Apple M6 16 GB: Upcello Studio 4.71 s (4.9 GB), Upcello Reference 7.20 s (8.9 GB), Block-Streaming PyTorch MPS 34.19 s, ComfyUI/Diffusers stage-offload 60.67 s, and resident Diffusers stalling in swap past 100 s.">
+  <img src="docs/readme/same-model-comparison.svg" width="100%" alt="Same 4.6B Kandinsky-ImageSR-2.0 model across runtimes on Apple M6 16 GB: Upcello Studio 4.71 s (5.0 GB), Upcello Reference 7.20 s (9.0 GB), Block-Streaming PyTorch MPS 34.19 s, ComfyUI/Diffusers stage-offload 60.67 s, and resident Diffusers stalling in swap past 100 s.">
 </picture>
 
 Above is the exact same `Kandinsky-ImageSR-2.0` + `FLUX.1` VAE workload measured sequentially on the same 16 GB Apple M6. Unmodified upstream `kandinsky-image-sr` (`v1.1.1`) refuses to run on macOS (`requires BF16 CUDA autocast`); with the MPS `bfloat16` patch used by Mac ComfyUI and Diffusers wrappers, stage-offload mode averages **60.67 seconds** per tile (**12.9× slower** than Upcello Studio), while keeping the pipeline resident (`pipe.to("mps")`) exceeds 16 GB and stalls in swap past 100 seconds. For context, published ComfyUI benchmarks on a desktop 24 GB RTX 4090 report roughly 9.2 seconds for a `1024²` pass.
@@ -95,7 +95,7 @@ Compared against other local upscalers on the same 16 GB Mac, Upcello hits a swe
   <img src="docs/readme/tiers-by-model.svg" width="100%" alt="Stage breakdown by Upcello model tier on Apple M6 and iPhone 17 Pro: Mac M6 Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB), and physical iPhone 17 Pro A19 Pro Studio 11.52 s mean / 10.89 s best (43.98 dB, 512 MiB strip).">
 </picture>
 
-On a physical **iPhone 17 Pro (`Apple A19 Pro`, 12 GB, iOS 27.2.1)** running the full **Studio (`4.20 GB`, SmoothQuant `W8A8`)** container over Upcello's bit-exact `512 MiB` strip-tiled placement heap, a `1024 × 1024` tile finishes in **10.89 s best (`11.52 s` 3-run mean)** with just **614 MiB** peak dirty memory (`5.40 GiB` free headroom) and **3.76 ms** warm `MTL4Archive` shader startup. Quality matches upstream PyTorch `BF16` to **43.98 dB PSNR / 0.9973 MS-SSIM (`0.569` ΔE₀₀, `86.2%` below human 1.0 JND)** and desktop Mac M6 Studio to **44.83 dB PSNR (`0.467` ΔE₀₀)** with **0.0 max float error** between `512 MiB` strip and `768 MiB` full-res heaps, while a sustained 25-tile **4K (`4096 × 4096`)** soak completes in **338.6 s** (`1.23 GiB` peak footprint, `nominal` to `fair` thermal, zero timeouts).
+On a physical **iPhone 17 Pro (`Apple A19 Pro`, 12 GB, iOS 27.2.1)** running the full **Studio (`4.20 GB`, SmoothQuant `W8A8`)** container over Upcello's bit-exact `512 MiB` strip-tiled placement heap, a `1024 × 1024` tile finishes in **10.89 s best (`11.52 s` 3-run mean)** with just **614 MiB** peak dirty memory (`5.40 GiB` free headroom) and **3.76 ms** warm `MTL4Archive` shader startup. Quality matches upstream PyTorch `BF16` to **43.98 dB PSNR / 0.9973 MS-SSIM (`0.569` ΔE₀₀, `86.2%` below human 1.0 JND)** and desktop Mac M6 Studio to **44.83 dB PSNR (`0.467` ΔE₀₀)** with **0.0 max float error** between `512 MiB` strip and `768 MiB` full-res heaps, while a sustained 25-tile **4K (`4096 × 4096`)** soak completes in **338.6 s** (`nominal` to `fair` thermal, zero timeouts).
 
 Every SVG chart above is generated deterministically from tracked silicon measurements (`python3 scripts/generate_readme_art.py --check`), and Upcello ships an open-source parity harness (`./scripts/quality_eval.sh`) so anyone can check its output pixel-for-pixel against the upstream PyTorch `BF16` oracle. → [Benchmark history](benchmarks/HISTORY.md) · [Quality report](benchmarks/QUALITY_REPORT.md)
 
@@ -122,10 +122,10 @@ upcello models install studio
 upcello upscale photo.png -o photo_4x.png --scale 4 --creativity 4
 ```
 
-`upcello` shares the Mac app's installed models, GPU host lease, settings and History, and supports `--json` and `--ndjson` for scripts. To connect Claude Code, Cursor or Antigravity to Upcello's sandboxed MCP server:
+`upcello` shares the Mac app's installed models, compiled `MTL4Archive` shader cache and exclusive `EngineHostLease`, and supports `--json` and `--ndjson` for scripts. To connect Claude Code, Cursor or Antigravity to Upcello's sandboxed MCP server (use `~/.local/bin/upcello` if installed with `--prefix ~/.local`):
 
 ```sh
-claude mcp add --scope user upcello -- ~/.local/bin/upcello mcp --allow-dir ~/Pictures
+claude mcp add --scope user upcello -- /usr/local/bin/upcello mcp --allow-dir ~/Pictures
 ```
 
 **On iPhone and iPad.** The native iOS and iPadOS 27 Pocket Studio (`UpcelloiOS`, Share Extension, Widgets & Live Activities, GPU background tasks, and bit-exact per-tile thermal checkpoints) is complete and verified on physical iPhone 17 Pro (`A19 Pro`), with TestFlight and App Store submission next. → [Roadmap](docs/ROADMAP.md) · [All releases](https://github.com/PowerBeef/Upcello/releases)
@@ -138,51 +138,51 @@ claude mcp add --scope user upcello -- ~/.local/bin/upcello mcp --allow-dir ~/Pi
 
 Models are never bundled inside the app download. Each `.upcello` container downloads once from [`PowerBeef02/Upcello-Models`](https://huggingface.co/PowerBeef02/Upcello-Models) over 4 parallel HTTP Range streams with pause/resume, SHA-256 verification, and automatic exclusion from iCloud and Time Machine backups.
 
-<img src="docs/screenshots/upcello-settings-models.png" width="100%" alt="Upcello Settings, Models & Storage showing installed Studio and Reference model containers, SHA-256 verification and iCloud/Time Machine backup exclusion.">
+<img src="docs/screenshots/upcello-settings-models.png" width="100%" alt="Upcello Settings, Models & Storage showing 2 of 2 models installed (Studio Recommended 4.20 GB and Reference 8.13 GB), SHA-256 verification and iCloud/Time Machine backup exclusion.">
 
 > [!NOTE]
 > Generative super-resolution reconstructs fine texture from the visual cues left in a low-resolution source. On tiny faces, dense small typography or scanned documents where strict literal fidelity matters most, slide **Creativity** down toward `0` (Faithful) and inspect a 1-Tile Preview (`P`) before exporting.
 
 ## Under the hood
 
-Upcello runs a 50-block, 4.3-billion-parameter Rectified Flow transformer and the FLUX.1 autoencoder natively on Apple Silicon: Swift 6 with strict memory safety, custom Metal 4.1 (`MTLLanguageVersion4_1`) compute kernels, and tile blending with bounded memory. There is no Python, no local web server and no separate worker daemon.
+Upcello runs a 50-block, 4.6-billion-parameter Rectified Flow transformer and the FLUX.1 autoencoder (`4.0B` active parameters post-bake) natively on Apple Silicon: Swift 6 with strict memory safety, custom Metal 4.1 (`MTLLanguageVersion4_1`) compute kernels, and tile blending with bounded memory. There is no Python, no local web server and no separate worker daemon.
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/architecture-narrow.svg">
-  <img src="docs/readme/architecture.svg" width="100%" alt="How Upcello works: the Mac app, the iPhone and iPad app, and the upcello CLI/MCP server host the same engine in-process. EngineStore and EngineHostLease arbitrate GPU access; UpcelloInferenceEngine runs FLUX.1 VAE Encode, 50-Block Kandinsky DiT, and Strip-Tiled VAE Decode on Metal 4.1; tiles blend through a bounded Hann ring, ICC and HDR Gain Map preservation, parallel PNG encoding, and privacy checks before History.">
+  <img src="docs/readme/architecture.svg" width="100%" alt="How Upcello works: the Mac app, the iPhone and iPad app, and the upcello CLI/MCP server host the same engine in-process. EngineHostLease arbitrates cross-process GPU access on Mac while EngineStore drives UI telemetry; UpcelloInferenceEngine runs FLUX.1 VAE Encode, 50-Block Kandinsky DiT, and Strip-Tiled VAE Decode on Metal 4.1; tiles blend through a bounded Hann ring, ICC and HDR Gain Map preservation, parallel PNG encoding, and privacy checks before atomic export and History.">
 </picture>
 
-One engine serves every host. `EngineHostLease` coordinates exclusive GPU access across the app, CLI and MCP server so two processes never fight over unified memory. Inside `UpcelloInferenceEngine`, each `1024 × 1024` tile encodes into a `128 × 128 × 16` latent, steps once through all 50 visual transformer blocks, decodes back to RGB, and streams row by row into a bounded Hann blend ring before color profiles, HDR Gain Maps and privacy rules are applied. → [Architecture](docs/ARCHITECTURE.md) · [Model & Math Spec](docs/MODEL_SPEC.md) · [Runtime Engine](docs/RUNTIME_ENGINE.md)
+One engine serves every host. `EngineHostLease` coordinates exclusive GPU access across the Mac app, CLI and MCP server so two processes never fight over unified memory. Inside `UpcelloInferenceEngine`, each `1024 × 1024` tile encodes into a `128 × 128 × 16` latent, steps once through all 50 visual transformer blocks, decodes back to RGB, and streams row by row into a bounded Hann blend ring before color profiles, HDR Gain Maps and privacy rules are applied. → [Architecture](docs/ARCHITECTURE.md) · [Model & Math Spec](docs/MODEL_SPEC.md) · [Runtime Engine](docs/RUNTIME_ENGINE.md)
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/numbers-narrow.svg">
-  <img src="docs/readme/numbers.svg" width="100%" alt="Upcello by the numbers: 4.9B parameters, 56.3T FLOPs per 1024x1024 tile, 512 MiB mobile placement heap with 0.000000 seam difference, 2.2 ms warm shader startup, Swift 6 strict memory safety, and zero lines of Python at runtime.">
+  <img src="docs/readme/numbers.svg" width="100%" alt="Upcello by the numbers: 4.6B parameters, 56.3T FLOPs per 1024x1024 tile, 512 MiB mobile placement heap with 0.000000 seam difference, 2.4 ms warm shader startup (36 Metal 4.1 kernels cached), Swift 6 strict memory safety, and zero lines of Python at runtime.">
 </picture>
 
 <table>
 <tr>
 <td width="56" valign="top"><img src="docs/readme/icons/metal4.svg" width="40" height="40" alt=""></td>
-<td><b>Written directly for Apple10+ GPU Neural Accelerators.</b> Custom Metal 4.1 kernels drive unscaled SmoothQuant <code>int8 × int8</code> matmuls at <code>27.40 TOPS</code>, lossless <code>BF16</code> matmuls, native <code>MPPTensorOpsConvolution2d</code> 3×3 convolutions at <code>19.34 TFLOPS BF16</code>, and direct-tensor FlashAttention that cut DiT attention time in half for 1.0.</td>
+<td><b>Written directly for Apple10+ GPU Neural Accelerators.</b> Custom Metal 4.1 kernels drive unscaled SmoothQuant <code>int8 × int8</code> matmuls at <code>27.40 TOPS</code>, lossless <code>BF16</code> matmuls, native <code>MPPTensorOpsConvolution2d</code> 3×3 convolutions at <code>19.34 TFLOPS BF16</code>, and direct-tensor <code>Bk=64</code> FlashAttention that cut DiT attention time in half.</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/prebake.svg" width="40" height="40" alt=""></td>
-<td><b><code>2.29 GB</code> trimmed offline with zero math loss.</b> Upstream <code>Kandinsky-ImageSR-2.0</code> carries 596M FP32 modulation parameters (including 788 MB of unused zero-text cross-attention weights) across 26 fixed timesteps. Evaluating all 50 blocks offline collapses <code>2.38 GB</code> into a <code>93.7 MB</code> lookup table with <code>0.000000</code> error, and prunes unused VAE encoder <code>logvar</code> channels.</td>
+<td><b><code>2.29 GB</code> trimmed offline with zero math loss.</b> Unbaked <code>Kandinsky-ImageSR-2.0</code> carries 596M FP32 modulation parameters (including 788 MB of unused zero-text cross-attention weights) across 26 fixed timesteps. Evaluating all 50 blocks offline collapses <code>2.38 GB</code> into a <code>93.7 MB</code> lookup table with <code>0.000000</code> error, and prunes unused VAE encoder <code>logvar</code> channels.</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/heap.svg" width="40" height="40" alt=""></td>
-<td><b>Bit-exact <code>512 MiB</code> placement heap for mobile silicon.</b> Decoding a <code>1024²</code> FLUX.1 VAE tile normally peaks at <code>1,280 MiB</code>. Upcello aliases both DiT and VAE buffers inside one <code>512 MiB</code> placement <code>MTLHeap</code> using parallel Chan's GroupNorm and a 3-pass strip-tiled decoder that matches the <code>768 MiB</code> desktop heap to <code>0.00000000</code> max float difference.</td>
+<td><b>Bit-exact <code>512 MiB</code> placement heap for mobile silicon.</b> Decoding a <code>1024²</code> FLUX.1 VAE tile normally peaks at <code>1,280 MiB</code>. Upcello aliases both DiT and VAE buffers inside one <code>512 MiB</code> placement <code>MTLHeap</code> (peaking at <code>496 MiB</code>) using parallel Chan's GroupNorm and <code>16 × 64</code>-row strip-tiled kernels that match the <code>768 MiB</code> desktop heap to <code>0.00000000</code> max float difference.</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/tiling.svg" width="40" height="40" alt=""></td>
-<td><b>Seamless 8K tiling in a bounded <code>≤ 128 MiB</code> ring.</b> GPU Keys Bicubic (<code>a = −0.75</code>) prepares tiles directly in device memory, and boundary-aware periodic Hann weights accumulate into a row-streaming FP32 ring buffer that stays under <code>128 MiB</code> even at <code>8192 × 8192</code>, paired with an 8-slab parallel deflate PNG encoder.</td>
+<td><b>Seamless 8K tiling in a bounded <code>≤ 128 MiB</code> ring.</b> GPU Keys Bicubic (<code>a = −0.75</code>) prepares tiles directly in device memory, and boundary-aware periodic Hann weights accumulate into a row-streaming FP32 ring buffer that stays under <code>128 MiB</code> even at <code>8192 × 8192</code>, paired with an multi-slab parallel deflate PNG encoder.</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/color.svg" width="40" height="40" alt=""></td>
-<td><b>Zero-copy <code>UPCM</code> v1 containers and <code>2.2 ms</code> warm startup.</b> Every tensor in a <code>.upcello</code> file is <code>16 KiB</code> page-aligned for zero-copy <code>mmap</code> binding into Metal residency sets, and all Metal 4.1 pipeline states cache into a backup-excluded <code>MTL4Archive</code> that loads in <code>2.2 ms</code> (`81×` faster than cold compile).</td>
+<td><b>Zero-copy <code>UPCM</code> v1 containers and <code>2.4 ms</code> warm startup.</b> Every region and DiT block slab in a <code>.upcello</code> file is <code>16 KiB</code> page-aligned (<code>128 B</code> per tensor) for zero-copy <code>mmap</code> binding into Metal residency sets, and all 36 engine Metal 4.1 pipeline states cache into a backup-excluded <code>MTL4Archive</code> that loads in <code>2.4 ms</code> (`>100×` faster than cold compile).</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/proof.svg" width="40" height="40" alt=""></td>
-<td><b>Hardware-profiled, UI-tested and Apple notarized.</b> Built from a single Swift 6 <code>Release</code> configuration with <code>-Werror</code> and strict memory safety, verified with <code>MTL4CounterHeap</code> kernel regression baselines, <code>MTL_DEBUG_LAYER=1</code> (`0` errors), automated macOS XCUITests, and full Developer ID signing + Apple Notarization.</td>
+<td><b>Hardware-profiled, UI-tested and Apple notarized.</b> Built from a single Swift 6 <code>Release</code> configuration with <code>-Werror</code> and strict memory safety, verified with <code>MTL4CounterHeap</code> kernel regression baselines, <code>MTL_DEBUG_LAYER=1</code> (`0` errors), automated macOS and physical iPhone 17 Pro XCUITests, and full Developer ID signing + Apple Notarization.</td>
 </tr>
 </table>
 

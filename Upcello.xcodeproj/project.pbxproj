@@ -34,6 +34,7 @@
 		4C91B697132612B052F11BC9 /* UpcelloPolicies.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A11B260E920D6586E6F20EDE /* UpcelloPolicies.framework */; };
 		4DD83B41B117DC32675D85BB /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = CF178D1A51922BF336367F79 /* UpcelloEngine */; };
 		4E8E0793A40910E2E16288B4 /* UpcelloCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1CA4A57B36E62C9DC408EA42 /* UpcelloCore.framework */; };
+		502DAAF8130973C4A7057D04 /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = 22E1CB71C55CD784F00E8931 /* LICENSE */; };
 		50F8E309261740D6D9EA16B6 /* BatchQueueCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5C4BF7AA137A7BE69F52198 /* BatchQueueCoordinator.swift */; };
 		5624D32DA97D2D78E14E5BA6 /* PreFlightRibbon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2414042A3B3EE6161597AE9B /* PreFlightRibbon.swift */; };
 		5ADB3446C37F10C9B308FD46 /* UpcelloCLIRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2225871FB617C9690BE64657 /* UpcelloCLIRunner.swift */; };
@@ -74,11 +75,13 @@
 		AE71DC1E7DCE2ED8225B8337 /* UpcelloMCPServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CDA0B26B72E1D067DE5C932 /* UpcelloMCPServer.swift */; };
 		AF3C3F9A5CA07EAEABA0499E /* IOSStudioCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5781B82B4EAE57E0110B63D3 /* IOSStudioCanvasView.swift */; };
 		B2C55F38F50074A05773C064 /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = FF9B10028A8A09506A6F25E6 /* UpcelloEngine */; };
+		B79804EF6D6E494F7B3E2316 /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = 22E1CB71C55CD784F00E8931 /* LICENSE */; };
 		B7D2E55240B9FB6A66952595 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 69242D283DEF95B76796511C /* PrivacyInfo.xcprivacy */; };
 		B81B9FA9BF3BC45F9DDA8CEE /* UpcelloPolicies.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A11B260E920D6586E6F20EDE /* UpcelloPolicies.framework */; };
 		B9FD057B225FDA088BB11B69 /* GatedGlass.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF50C50C179BACA98B46E566 /* GatedGlass.swift */; };
 		BAD2BA21748FA51DF67DEF48 /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = CCA9F39D5BCD5D12AA63D06C /* UpcelloEngine */; };
 		BCDED33CAA86D0452BF2CEE7 /* ScaleCapsuleSelector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1887636AA1C63E16C9325052 /* ScaleCapsuleSelector.swift */; };
+		BD5E3749CAE4E6E93C30D0FB /* NOTICE in Resources */ = {isa = PBXBuildFile; fileRef = A9330CC3F4FAD1C35BB9B834 /* NOTICE */; };
 		BF32C8B4C049F43428D61A18 /* UpcelloCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1CA4A57B36E62C9DC408EA42 /* UpcelloCore.framework */; };
 		C2702E6858694B086E655E4E /* UpcelloSchemaV1.swift in Sources */ = {isa = PBXBuildFile; fileRef = B23DD7F6B632289E593C073B /* UpcelloSchemaV1.swift */; };
 		C3645BC5E23B9130A86EB127 /* ViewportInspectionState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C88F8FB7B4B16BD8CD27F4B /* ViewportInspectionState.swift */; };
@@ -92,6 +95,7 @@
 		CDB065A73BF5942DA2500B31 /* ThermalPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BB8ED838417B24A580B9879 /* ThermalPolicy.swift */; };
 		CFA1133454E1DAABA433188F /* UpcelloDesktopCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 229C028A534E9B2183DC3D36 /* UpcelloDesktopCore.framework */; };
 		D03FFDB66F7AC82CC61DD30B /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = A02F974E6BED48E3089D2D5C /* UpcelloEngine */; };
+		D55AA946F3FF2F1C3EAEBF98 /* NOTICE in Resources */ = {isa = PBXBuildFile; fileRef = A9330CC3F4FAD1C35BB9B834 /* NOTICE */; };
 		D7A9A8F5A61F6F929EAE2804 /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 5FC9EFD271E4D69D6597E4C9 /* UpcelloEngine */; };
 		D81F37815E4F6DB1137964D3 /* TileGridPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 457F5B37C64D4240A95E6AD5 /* TileGridPlanner.swift */; };
 		DC0906522353B073ADC30517 /* StudioStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52EF5BA24FEDA50DDD60391D /* StudioStore.swift */; };
@@ -388,6 +392,7 @@
 		20FAD178C189BD22FC957404 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		2225871FB617C9690BE64657 /* UpcelloCLIRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloCLIRunner.swift; sourceTree = "<group>"; };
 		229C028A534E9B2183DC3D36 /* UpcelloDesktopCore.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = UpcelloDesktopCore.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		22E1CB71C55CD784F00E8931 /* LICENSE */ = {isa = PBXFileReference; path = LICENSE; sourceTree = "<group>"; };
 		2414042A3B3EE6161597AE9B /* PreFlightRibbon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreFlightRibbon.swift; sourceTree = "<group>"; };
 		263A5816916145D123B1D6F6 /* UpcelloiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloiOSApp.swift; sourceTree = "<group>"; };
 		2B86F7CB455D90C095679663 /* TileCheckpointStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TileCheckpointStore.swift; sourceTree = "<group>"; };
@@ -440,6 +445,7 @@
 		A42BAB1EC3B019C5627BD529 /* UpcelloSettingsChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloSettingsChrome.swift; sourceTree = "<group>"; };
 		A763D44D0A70633A8AD84554 /* CreativityDetentDial.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreativityDetentDial.swift; sourceTree = "<group>"; };
 		A895CD1AE97FB50A81CC940E /* MetadataPrivacyPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetadataPrivacyPolicy.swift; sourceTree = "<group>"; };
+		A9330CC3F4FAD1C35BB9B834 /* NOTICE */ = {isa = PBXFileReference; path = NOTICE; sourceTree = "<group>"; };
 		B0B46F35DB71C1148D25CBCC /* StudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioView.swift; sourceTree = "<group>"; };
 		B23DD7F6B632289E593C073B /* UpcelloSchemaV1.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloSchemaV1.swift; sourceTree = "<group>"; };
 		B5E7D530865760E5AF35263B /* UpcelloiOSUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloiOSUITests.swift; sourceTree = "<group>"; };
@@ -607,6 +613,8 @@
 		2147B9ECFDB9C90EDF86E41B = {
 			isa = PBXGroup;
 			children = (
+				22E1CB71C55CD784F00E8931 /* LICENSE */,
+				A9330CC3F4FAD1C35BB9B834 /* NOTICE */,
 				73AE36CC2026FE7795CE1802 /* Packages */,
 				0A185FB6BA987C19C874A99B /* Sources */,
 				B125E74DBEF51A198EAD015D /* Tests */,
@@ -1236,6 +1244,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				8B622A8E13DFC9ECAB0CA6A0 /* Assets.xcassets in Resources */,
+				502DAAF8130973C4A7057D04 /* LICENSE in Resources */,
+				BD5E3749CAE4E6E93C30D0FB /* NOTICE in Resources */,
 				662866A6311398E9786F24CD /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1245,6 +1255,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				FF5DA58F5BA63CFFD9CD6C6D /* Assets.xcassets in Resources */,
+				B79804EF6D6E494F7B3E2316 /* LICENSE in Resources */,
+				D55AA946F3FF2F1C3EAEBF98 /* NOTICE in Resources */,
 				B7D2E55240B9FB6A66952595 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

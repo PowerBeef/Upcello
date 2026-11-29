@@ -259,6 +259,10 @@ targets:
         buildPhase: resources
       - path: Sources/Resources/Assets.xcassets
         buildPhase: resources
+      - path: LICENSE
+        buildPhase: resources
+      - path: NOTICE
+        buildPhase: resources
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -297,6 +301,10 @@ targets:
       - path: Sources/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Sources/Resources/Assets.xcassets
+        buildPhase: resources
+      - path: LICENSE
+        buildPhase: resources
+      - path: NOTICE
         buildPhase: resources
     settings:
       base:

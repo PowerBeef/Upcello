@@ -21,7 +21,7 @@ static inline float upcello_exact_gelu(float x) {
     return 0.5f * x * (1.0f + upcello_exact_erf(x * 0.7071067811865475244f));
 }
 
-// Desktop Studio (all 50 blocks) & Mobile boundary blocks (0..2, 47..49):
+// Universal Studio (all 50 DiT blocks across Mac, iPhone & iPad):
 // Unscaled int8 x int8 -> int32 on Apple10 GPU Neural Accelerators + FP32 per-token/per-channel epilogue.
 // NEVER attach tensor_blockwise UE8M0 to int32-accumulating matmuls or int8 weights!
 kernel void upcello_smoke_matmul_w8a8(

@@ -242,7 +242,6 @@ struct LinearWeightBinding {
     uint32_t K;
     uint32_t N;
     id<MTLTensor> weightTensor;
-    id<MTLBuffer> sliceOwnerBuf;
     uint64_t chScaleOffset;
     uint64_t smoothScaleOffset;
     uint64_t biasOffset;

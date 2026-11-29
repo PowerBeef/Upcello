@@ -23,6 +23,7 @@ TENSOR_ALIGN = 128           # MTLTensorBufferAttachments mandatory alignment
 CHUNK_HASH_SIZE = 16 * 1024 * 1024  # 16 MiB resumable SHA-256 verification chunks
 
 UPSTREAM_MODEL_REPO = "kandinskylab/Kandinsky-ImageSR-2.0"
+UPSTREAM_DEFAULT_REVISION = "7b97cf49816622f60b1b5282dab0e1d24b553171"
 HOSTED_MODELS_REPO = "PowerBeef02/Upcello-Models"
 
 

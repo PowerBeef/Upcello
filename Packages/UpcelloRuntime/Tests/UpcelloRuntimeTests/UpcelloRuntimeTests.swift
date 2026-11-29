@@ -114,7 +114,7 @@ struct UpcelloRuntimeTests {
                 }
             }
             put32(8, 1) // formatVersion
-            put32(12, 1) // tierId
+            put32(12, 2) // tierId (Studio)
             put64(16, totalBytes)
             put64(24, manifestOffset)
             put64(32, manifestLength)

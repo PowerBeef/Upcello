@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds, Developer ID signs (inside-out), Apple notarizes, staples, and verifies
-# macOS 1.0 release artifacts for Upcello (App + bundled CLI/MCP DMG + standalone CLI/MCP DMG).
+# macOS release artifacts for Upcello (App + bundled CLI/MCP DMG + standalone CLI/MCP DMG).
 #
 # Usage:
 #   ./scripts/release_macos.sh [--skip-notarize]

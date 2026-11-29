@@ -93,6 +93,26 @@ struct SettingsView: View {
                 UpcelloSettingsDivider()
                 categoryRow(.diagnostics)
             }
+
+            UpcelloSettingsSection(title: "Open-Source Licenses") {
+                HStack(alignment: .center, spacing: 12) {
+                    UpcelloSettingsIcon(symbol: "doc.text", tint: UpcelloTheme.Brand.silver)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Upcello · Apache License 2.0")
+                            .upcelloType(.rowTitle)
+                            .foregroundStyle(UpcelloTheme.Text.primary)
+                        Text("Kandinsky-ImageSR-2.0 (MIT License) · FLUX.1-schnell Autoencoder (Apache License 2.0)")
+                            .upcelloType(.rowMeta)
+                            .foregroundStyle(UpcelloTheme.Text.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings_open_source_licenses")
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings_overview")

@@ -160,16 +160,17 @@ public enum UpcelloCommandTree {
     public static let commands: [CLICommandSpec] = [
         CLICommandSpec(
             name: "upscale",
-            usage: "upcello upscale <input> -o <output> [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format png|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--srgb-reference] [--strip-512] [--json|--ndjson]",
+            usage: "upcello upscale <input> -o <output> [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format png|png16|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--no-iptc-ai-tag] [--srgb-reference] [--strip-512] [--json|--ndjson]",
             summary: "Super-resolve a single image locally on Apple Silicon (Metal 4.1)",
             options: [
                 CLIOptionSpec(flags: ["-o", "--out", "--output"], valueHint: "<path>", summary: "Output image file path"),
                 CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|studio|reference>", summary: "UPCM v1 file or installed tier ID"),
                 CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
                 CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (0 Faithful .. 4 Balanced .. 8 Reimagined)"),
-                CLIOptionSpec(flags: ["--format"], valueHint: "png|jpeg|heic|tiff|tiff16", summary: "Explicit output format"),
+                CLIOptionSpec(flags: ["--format"], valueHint: "png|png16|jpeg|heic|tiff|tiff16", summary: "Explicit output format"),
                 CLIOptionSpec(flags: ["--bit-depth"], valueHint: "8|16", summary: "Output bit depth for PNG/TIFF"),
                 CLIOptionSpec(flags: ["--strip-gps"], valueHint: nil, summary: "Strip GPS location metadata on export"),
+                CLIOptionSpec(flags: ["--no-iptc-ai-tag"], valueHint: nil, summary: "Omit IPTC DigitalSourceType compositeWithTrainedAlgorithmicMedia tag"),
                 CLIOptionSpec(flags: ["--srgb-reference"], valueHint: nil, summary: "Force strict sRGB color space instead of preserving wide-gamut ICC"),
                 CLIOptionSpec(flags: ["--strip-512"], valueHint: nil, summary: "Force 512 MiB iOS strip-tiled VAE mode"),
                 CLIOptionSpec(flags: ["--json", "--ndjson"], valueHint: nil, summary: "Emit v1 JSON envelope or NDJSON streaming events"),
@@ -177,7 +178,7 @@ public enum UpcelloCommandTree {
         ),
         CLICommandSpec(
             name: "preview",
-            usage: "upcello preview <input> -o <output> [--crop <x,y>] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--strip-gps] [--srgb-reference] [--json]",
+            usage: "upcello preview <input> -o <output> [--crop <x,y>] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format png|png16|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--no-iptc-ai-tag] [--srgb-reference] [--strip-512] [--json]",
             summary: "Render a single 1024x1024 preview crop tile before committing to a full render",
             options: [
                 CLIOptionSpec(flags: ["-o", "--out", "--output"], valueHint: "<path>", summary: "Output preview image path"),
@@ -185,32 +186,41 @@ public enum UpcelloCommandTree {
                 CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|tier>", summary: "UPCM v1 file or installed tier ID"),
                 CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
                 CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (default: 4)"),
+                CLIOptionSpec(flags: ["--format"], valueHint: "png|png16|jpeg|heic|tiff|tiff16", summary: "Explicit output format"),
+                CLIOptionSpec(flags: ["--bit-depth"], valueHint: "8|16", summary: "Output bit depth for PNG/TIFF"),
                 CLIOptionSpec(flags: ["--strip-gps"], valueHint: nil, summary: "Strip GPS location metadata on export"),
+                CLIOptionSpec(flags: ["--no-iptc-ai-tag"], valueHint: nil, summary: "Omit IPTC DigitalSourceType tag"),
                 CLIOptionSpec(flags: ["--srgb-reference"], valueHint: nil, summary: "Force strict sRGB color space"),
+                CLIOptionSpec(flags: ["--strip-512"], valueHint: nil, summary: "Force 512 MiB iOS strip-tiled VAE mode"),
                 CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
             ]
         ),
         CLICommandSpec(
             name: "batch",
-            usage: "upcello batch <input-dir-or-files...> --out-dir <dir> [--recursive] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format ...] [--json|--ndjson]",
+            usage: "upcello batch <input-dir-or-files...> --out-dir <dir> [--recursive] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format ...] [--bit-depth 8|16] [--strip-gps] [--no-iptc-ai-tag] [--srgb-reference] [--strip-512] [--json|--ndjson]",
             summary: "Batch-upscale a folder or list of images under one loaded model and exclusive GPU lease",
             options: [
-                CLIOptionSpec(flags: ["--out-dir"], valueHint: "<dir>", summary: "Destination directory for upscaled outputs"),
+                CLIOptionSpec(flags: ["-o", "--out-dir"], valueHint: "<dir>", summary: "Destination directory for upscaled outputs"),
                 CLIOptionSpec(flags: ["--recursive", "-r"], valueHint: nil, summary: "Recurse into subdirectories"),
                 CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|tier>", summary: "UPCM v1 file or installed tier ID"),
                 CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
                 CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (default: 4)"),
-                CLIOptionSpec(flags: ["--format"], valueHint: "png|jpeg|heic|tiff|tiff16", summary: "Override output format for all items"),
+                CLIOptionSpec(flags: ["--format"], valueHint: "png|png16|jpeg|heic|tiff|tiff16", summary: "Override output format for all items"),
+                CLIOptionSpec(flags: ["--bit-depth"], valueHint: "8|16", summary: "Output bit depth for PNG/TIFF"),
                 CLIOptionSpec(flags: ["--strip-gps"], valueHint: nil, summary: "Strip GPS location metadata"),
+                CLIOptionSpec(flags: ["--no-iptc-ai-tag"], valueHint: nil, summary: "Omit IPTC DigitalSourceType tag"),
+                CLIOptionSpec(flags: ["--srgb-reference"], valueHint: nil, summary: "Force strict sRGB color space"),
+                CLIOptionSpec(flags: ["--strip-512"], valueHint: nil, summary: "Force 512 MiB iOS strip-tiled VAE mode"),
                 CLIOptionSpec(flags: ["--json", "--ndjson"], valueHint: nil, summary: "Emit v1 JSON summary or NDJSON streaming events"),
             ]
         ),
         CLICommandSpec(
             name: "models",
-            usage: "upcello models <list|install|verify|remove> [studio|reference] [--verify-sha] [--json]",
+            usage: "upcello models <list|install|verify|remove|default> [studio|reference] [--verify-sha] [--allow-cellular] [--json]",
             summary: "List, download (resumable with SHA-256 verification), verify, or remove UPCM v1 model tiers",
             options: [
                 CLIOptionSpec(flags: ["--verify-sha"], valueHint: nil, summary: "Compute full streaming SHA-256 while listing"),
+                CLIOptionSpec(flags: ["--allow-cellular"], valueHint: nil, summary: "Permit multi-GB model downloads over cellular / Low Data networks"),
                 CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
             ]
         ),
@@ -224,16 +234,17 @@ public enum UpcelloCommandTree {
         ),
         CLICommandSpec(
             name: "bench",
-            usage: "upcello bench [<model-or-tier>] [--runs N] [--resolution WxH] [--scale 1|2|4] [--strip-512] [--no-pso-cache] [--json]",
+            usage: "upcello bench [<model-or-tier>] [--model <path|tier>] [--runs N] [--warmup N] [--profile] [--resolution WxH] [--scale 1|2|4] [--strip-512] [--no-pso-cache] [--json]",
             summary: "Measure MTL4Archive PSO startup and Metal 4.1 GPU inference latency",
             options: [
+                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|studio|reference>", summary: "UPCM v1 file or installed tier ID"),
                 CLIOptionSpec(flags: ["--runs", "--iterations"], valueHint: "<N>", summary: "Number of timed runs (default: 3)"),
                 CLIOptionSpec(flags: ["--warmup"], valueHint: "<N>", summary: "Number of unmeasured warmup runs before timing (default: 1)"),
                 CLIOptionSpec(flags: ["--profile"], valueHint: nil, summary: "Capture per-kernel Metal 4 MTL4CounterHeap GPU timestamps and hotspot table"),
                 CLIOptionSpec(flags: ["--save-baseline"], valueHint: "<path.json>", summary: "Save benchmark + kernel profile JSON baseline for regression comparison"),
                 CLIOptionSpec(flags: ["--compare"], valueHint: "<baseline.json>", summary: "Compare against a saved JSON baseline and print stage/kernel deltas"),
                 CLIOptionSpec(flags: ["--max-regression-pct"], valueHint: "<pct>", summary: "Fail with non-zero exit if mean total GPU time regresses past percentage"),
-                CLIOptionSpec(flags: ["--resolution"], valueHint: "<WxH>", summary: "Optional input resolution (e.g. 512x512) for tiled upscale benchmark"),
+                CLIOptionSpec(flags: ["--resolution"], valueHint: "<WxH>", summary: "Optional input resolution (e.g. 512x512 or 1024) for tiled upscale benchmark"),
                 CLIOptionSpec(flags: ["--scale", "-s"], valueHint: "1|2|4", summary: "Upscale factor when --resolution is set (default: 4)"),
                 CLIOptionSpec(flags: ["--strip-512"], valueHint: nil, summary: "Force 512 MiB strip-tiled VAE mode"),
                 CLIOptionSpec(flags: ["--no-pso-cache"], valueHint: nil, summary: "Bypass MTL4Archive disk cache for cold compile measurement"),
@@ -266,19 +277,62 @@ public enum UpcelloCommandTree {
             name: "smoke",
             usage: "upcello smoke [--bench] [--json]",
             summary: "Run live Metal 4.1 W8A8, W4A16(UE8M0), and exact erf GELU GPU self-check",
-            options: []
+            options: [
+                CLIOptionSpec(flags: ["--bench"], valueHint: nil, summary: "Include matmul throughput benchmark"),
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
         ),
         CLICommandSpec(
             name: "verify-upcm",
             usage: "upcello verify-upcm <file> [--w8 T] [--w4 T] [--json]",
             summary: "Verify UPCM v1 header, alignment, and optional zero-copy GPU matmul parity",
-            options: []
+            options: [
+                CLIOptionSpec(flags: ["--w8"], valueHint: "<tensor>", summary: "Verify zero-copy W8A8 matmul parity on named tensor"),
+                CLIOptionSpec(flags: ["--w4"], valueHint: "<tensor>", summary: "Verify zero-copy W4 matmul parity on named tensor"),
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "bench-dit",
+            usage: "upcello bench-dit <model.upcello> [--runs N] [--t T] [--tidx IDX] [--json]",
+            summary: "Benchmark standalone 50-block DiT forward pass on a 128x128x16 latent",
+            options: [
+                CLIOptionSpec(flags: ["--runs"], valueHint: "<N>", summary: "Number of timed runs"),
+                CLIOptionSpec(flags: ["--t"], valueHint: "<float>", summary: "Flow timestep"),
+                CLIOptionSpec(flags: ["--tidx"], valueHint: "<0..25>", summary: "Baked timestep index"),
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "bench-vae",
+            usage: "upcello bench-vae <model.upcello> [--runs N] [--strip-512] [--json]",
+            summary: "Benchmark standalone FLUX.1 VAE Encoder and Decoder on a 1024x1024 tile",
+            options: [
+                CLIOptionSpec(flags: ["--runs"], valueHint: "<N>", summary: "Number of timed runs"),
+                CLIOptionSpec(flags: ["--strip-512"], valueHint: nil, summary: "Force 512 MiB strip-tiled VAE heap"),
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
+        ),
+        CLICommandSpec(
+            name: "bench-tile",
+            usage: "upcello bench-tile <model.upcello> [--rgb-in <f32>] [--out-rgb <f32>] [--t T] [--tidx IDX] [--strip-512] [--json]",
+            summary: "Run a single 1024x1024 NCHW FP32 tile for oracle parity and latency evaluation",
+            options: [
+                CLIOptionSpec(flags: ["--rgb-in"], valueHint: "<file.f32>", summary: "Raw 3x1024x1024 FP32 input tensor"),
+                CLIOptionSpec(flags: ["--out-rgb"], valueHint: "<file.f32>", summary: "Raw 3x1024x1024 FP32 output tensor path"),
+                CLIOptionSpec(flags: ["--t"], valueHint: "<float>", summary: "Flow timestep"),
+                CLIOptionSpec(flags: ["--tidx"], valueHint: "<0..25>", summary: "Baked timestep index"),
+                CLIOptionSpec(flags: ["--strip-512"], valueHint: nil, summary: "Force 512 MiB strip-tiled VAE heap"),
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
         ),
         CLICommandSpec(
             name: "version",
             usage: "upcello version [--json]",
             summary: "Print CLI version",
-            options: []
+            options: [
+                CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
+            ]
         ),
     ]
 
@@ -287,7 +341,7 @@ public enum UpcelloCommandTree {
             product: "Upcello",
             version: version,
             schemaVersion: 1,
-            formats: ["png", "jpeg", "heic", "tiff", "tiff16"],
+            formats: ["png", "png16", "jpeg", "heic", "tiff", "tiff16"],
             scales: [1, 2, 4],
             creativityRange: [0, 8],
             maxOutputSidePx: 8192,

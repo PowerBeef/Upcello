@@ -18,7 +18,7 @@ using namespace mpp::tensor_ops;
 //   3. All GroupNorm(32, eps=1e-6) stats use deterministic two-stage parallel Chan's
 //      algorithm (count, mean, M2) in FP32 — bit-exact between full-res and strip-tiled!
 //   4. Mid-block Attention (H=1, D=512, S=16384) uses single-SIMD-group FlashAttention
-//      with rank-1 reduce_rows (`midx[0]`) and 4 KiB tgP staging — zero 512 MiB score matrix!
+//      with rank-1 reduce_rows (`midx[0]`), Bk=64 direct MTLTensor slices, and 8 KiB tgP staging — zero 512 MiB score matrix!
 //   5. STRICTLY IGNORE vae.config.shift_factor (0.1159); ONLY scaling_factor = 0.3611!
 
 // ----------------------------------------------------------------------------

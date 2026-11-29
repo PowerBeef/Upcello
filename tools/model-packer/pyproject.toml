@@ -16,9 +16,6 @@ dependencies = [
 dev = [
     "pytest>=8.3.0",
 ]
-oracle = [
-    "diffusers>=0.41.0",
-]
 
 [project.scripts]
 upcello-pack = "upcello_packer.cli:main"

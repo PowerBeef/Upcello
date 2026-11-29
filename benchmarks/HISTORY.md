@@ -8,7 +8,7 @@ All measurements below were captured directly on live Apple Silicon hardware usi
 
 - **Date:** 2026-11-29
 - **Device & Build:** Physical `iPhone 17 Pro` (`iPhone18,1`, `Apple A19 Pro GPU`, `11.45 GiB` physical memory, `8.00 GiB` Metal recommended working set, `5.97 GiB` `os_proc_available_memory`, `iOS 27.2.1` build `24B156`), signed Release `UpcelloiOS` (`1.0.1`, build `101`).
-- **Default Tier Architecture:** **`Studio` (`kandinsky-sr2-studio`, `4.20 GB` SmoothQuant `W8A8`)** is now the universal default across macOS, iOS, and iPadOS. On 12 GB iPhones and iPads, `Studio` runs over the bit-exact **`512 MiB` strip-tiled placement heap** (`stripVsFullMaxAbsDiff = 0.0`), keeping dirty memory (`phys_footprint`) at **`613.7 MiB`** (`5.40 GiB` free headroom) while delivering **`43.98 dB` PSNR** and **`0.569` Mean ΔE₀₀** against PyTorch BF16.
+- **Default Tier Architecture:** **`Studio` (`kandinsky-sr2-studio`, `4.20 GB` SmoothQuant `W8A8`)** is the universal default across macOS, iOS, and iPadOS. On 12 GB iPhones and iPads, `Studio` runs over the bit-exact **`512 MiB` strip-tiled placement heap** (`stripVsFullMaxAbsDiff = 0.0`), keeping dirty memory (`phys_footprint`) at **`613.7 MiB`** (`5.40 GiB` free headroom) while delivering **`43.98 dB` PSNR** and **`0.569` Mean ΔE₀₀** against PyTorch BF16.
 - **Saved Regression Baseline:** [`benchmarks/baselines/iphone17pro-studio-1.0.1.json`](baselines/iphone17pro-studio-1.0.1.json)
 - **Upstream & Cross-Silicon Quality Proof:** [`benchmarks/QUALITY_REPORT.md`](QUALITY_REPORT.md)
 
@@ -20,10 +20,10 @@ All measurements below were captured directly on live Apple Silicon hardware usi
 | **iPhone 17 Pro (`A19 Pro`) · `Studio` (Full Heap)** | `4.20 GB` | `768 MiB` (Full) | **`3.65 ms`** (`8.91 ms` init) | `1,866.66` | `6,033.17` | `4,316.82` | `12,216.65` | `11,923.42` | `4.61` (`4.72` best) | `888.5 MiB` (`5.14 GiB` free) | **`43.98 dB`** | **`0.99728`** | **`0.569`** |
 
 - **Bit-Exact `512 MiB` Strip vs. `768 MiB` Full-Res Equivalence:** `max_abs_diff = 0.0` (`100.00%` identical FP32 output across all `3,145,728` RGB values), while saving `274.8 MiB` of dirty RAM on 12 GB iOS devices.
-- **Hardware Metal 4.1 Smoke (`UpcelloiOSTests`):** `W8A8` (`int8 × int8 -> int32`) = **`12.16 TOPS`** (`4.41 ms`, `maxErr = 0.0`); `W4A16-BF16(UE8M0)` = **`4.05 TFLOPS`** (`13.27 ms`, `maxErr = 0.0`); exact `erf` GELU verified.
+- **Hardware Metal 4.1 Smoke (`UpcelloiOSTests`):** `W8A8` (`int8 × int8 -> int32`) = **`12.16 TOPS`** (`4.41 ms`, `maxErr = 0.0`); `W4A16-BF16(UE8M0)` = **`4.05 TFLOPS`** (`13.27 ms`, `maxErr = 0.0`); exact `erf` GELU verified (`1,853.9 ms` cold PSO compile vs. `3.65 - 3.76 ms` warm `MTL4Archive`).
 - **Cross-Silicon Parity (iPhone 17 Pro `Apple10` vs. Apple M6 Mac `Apple11` on `Studio`):** `1024²` oracle tile = **`44.83 dB` PSNR**, **`0.99794` MS-SSIM**, **`0.467` Mean ΔE₀₀** (`89.7% < 1.0` JND, `98.0% < 2.0`, `99.7%` sharpness parity).
 
-### 2. Ranked `MTL4CounterHeap` Kernel Hotspot Profile on `Apple A19 Pro` (`Studio` `512 MiB` Strip, `12,056.3 ms` GPU / `12,073.8 ms` Wall, `613.7 MiB` Dirty Footprint)
+### 2. Ranked `MTL4CounterHeap` Kernel Hotspot Profile on `Apple A19 Pro` (`Studio` `512 MiB` Strip, `12,056.3 ms` GPU / `12,073.8 ms` Wall, `613.7 MiB` Dirty Footprint, `15` CBs)
 
 | Kernel Bucket | Stage | Dispatches | GPU Time (ms) | Share | Effective Throughput |
 |---|---|---:|---:|---:|---:|
@@ -38,33 +38,34 @@ All measurements below were captured directly on live Apple Silicon hardware usi
 | `vae_dec.groupnorm_silu` | VAE Dec | `257` | `396.9` | `3.3%` | Two-stage parallel Chan's GroupNorm |
 | `dit.attn_out_linear` | DiT | `50` | `289.2` | `2.4%` | **`9.28 TOPS`** (SmoothQuant `int8 × int8 -> int32`) |
 | `vae_enc.groupnorm_silu` | VAE Enc | `188` | `234.1` | `1.9%` | Two-stage parallel Chan's GroupNorm |
-| Remaining 11 buckets | Mixed | `460` | `556.1` | `4.6%` | Quant, RoPE, Upsample, Strip Gather, Patchify, RGB I/O |
+| Remaining 11 buckets | Mixed | `472` | `556.1` | `4.6%` | Quant, RoPE, Upsample, Strip Gather, Patchify, RGB I/O |
 
 ### 3. Real Photo Pipeline & Sustained 4K (`25`-Tile) Soak (`Studio` on Physical iPhone 17 Pro)
 
 | Physical iPhone 17 Pro Test (`UpcelloiOSTests`) | Measured Receipt |
 |---|---|
 | **Real Display P3 Photo (`wildlife_384x256.png -> 1536×1024`, `×4`, 2 tiles)** | **`24.61 s`** GPU · GPS stripped (`true`) · Display P3 ICC & IPTC `DigitalSourceType` preserved · **`39.16 dB` PSNR / `0.99561` MS-SSIM / `0.660` Mean ΔE₀₀** (`83.6% < 1.0` JND, `99.9%` sharpness parity, `1.006×` seam ratio) vs. Apple M6 Mac `Studio` |
-| **Sustained 4K Soak (`1024² -> 4096×4096`, `×4`, `5×5 = 25` tiles)** | **`338.56 s`** GPU (`340.53 s` wall, **`13.54 s/tile`** mean) · **`1,258.3 MiB`** (`1.23 GiB`) peak `phys_footprint` (`4.83 GiB` `os_proc_available_memory` flat headroom across all 25 tiles) · thermal `nominal` tiles 1..19, `fair` tiles 20..25 (never `.serious`/`.critical`, zero timeouts/Jetsam) · `1.037×` mean seam continuity across 28 boundaries |
+| **Forced `.critical` Thermal Pause & Per-Tile Checkpoint Resume** | Paused cleanly after Tile 1, persisted Hann ring + tile state to backup-excluded checkpoint, reloaded and resumed only Tile 2: **`max_abs_diff = 0.0` (`PSNR = inf`, `SSIM = 1.00000`, 100% bit-exact)** |
+| **Sustained 4K Soak (`1024² -> 4096×4096`, `×4`, `5×5 = 25` tiles)** | **`338.56 s`** GPU (`340.53 s` wall, **`13.54 s/tile`** mean) · `1,258.3 MiB` (`1.23 GiB`) peak `phys_footprint` on `768 MiB` heap (`971.4 MiB` on `512 MiB` strip heap) · `4.83 - 5.15 GiB` `os_proc_available_memory` flat headroom across all 25 tiles · thermal `nominal` tiles 1..19, `fair` tiles 20..25 (never `.serious`/`.critical`, zero timeouts/Jetsam) · `1.037×` mean seam continuity across 28 boundaries |
 
 ---
 
-## v1.0.0 macOS Release - Apple M6 (`macOS 27.2.1`, `16 GiB`, `Xcode 27.2`, `MetalToolchain 27B47`)
+## v1.0.0 / v1.0.1 macOS Release - Apple M6 (`macOS 27.2.1`, `16 GiB`, `Xcode 27.2`, `MetalToolchain 27B47`)
 
 - **Date:** 2026-11-29
-- **Release Binary:** Signed & notarized `Upcello.app/Contents/Helpers/upcello` (`1.0.0`)
+- **Release Binary:** Signed & notarized `Upcello.app/Contents/Helpers/upcello` (`1.0.0` / `1.0.1`)
 - **Key Engine Optimization:** Replaced manual threadgroup scalar `K`/`V` copy loops and cross-SIMD barriers in `dit_flash_attention_d128` (`UpcelloDiTKernels.metal`) and `vae_mid_flash_attention_d512` (`UpcelloVAEKernels.metal`) with direct hardware `MTLTensor` slices (`Bk = 64`), cutting DiT FlashAttention latency in half (`1,450 ms -> 768 ms`) and reducing total Studio `1024²` tile latency by **`-18.9%`** (single-tile) / **`-15.9%`** (multi-run mean).
 - **Saved Regression Baselines:** [`benchmarks/baselines/m6-studio-1.0.json`](baselines/m6-studio-1.0.json), [`benchmarks/baselines/m6-reference-1.0.json`](baselines/m6-reference-1.0.json)
 - **Upstream Quality Proof:** [`benchmarks/QUALITY_REPORT.md`](QUALITY_REPORT.md)
 
-### 1. v1.0.0 End-to-End `1024 × 1024` Tile Latency & Upstream BF16 Parity (`56.279 TFLOPs/tile`)
+### 1. End-to-End `1024 × 1024` Tile Latency & Upstream BF16 Parity (`56.279 TFLOPs/tile`)
 
-| Tier (`UPCM` v1) | Disk Size | Activation Heap | VAE Enc (ms) | 50-Blk DiT (ms) | VAE Dec (ms) | Mean Total (ms) | Best Total (ms) | Eff. TFLOPS | PSNR vs. BF16 | MS-SSIM | Mean ΔE₀₀ |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`kandinsky-sr2-studio`** *(Default)* | `4.20 GB` | `768 MiB` (Full) | `715.78` | `2,291.54` | `1,706.48` | **`4,713.79`** | **`4,527.73`** | **`11.94`** | **`43.90 dB`** | **`0.99732`** | **`0.566`** |
-| **`kandinsky-sr2-reference`** *(Optional)* | `8.13 GB` | `768 MiB` (Full) | `772.63` | `4,831.86` | `1,596.95` | **`7,201.43`** | **`6,814.42`** | `7.81` | **`48.15 dB`** | **`0.99857`** | **`0.424`** |
+| Tier (`UPCM` v1) | Disk Size | Activation Heap | Warm `MTL4Archive` PSO | VAE Enc (ms) | 50-Blk DiT (ms) | VAE Dec (ms) | Mean Total (ms) | Best Total (ms) | Eff. TFLOPS | PSNR vs. BF16 | MS-SSIM | Mean ΔE₀₀ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`kandinsky-sr2-studio`** *(Default)* | `4.20 GB` | `768 MiB` (Full) | `3.76 ms` (`8.93 ms` init) | `715.78` | `2,291.54` | `1,706.48` | **`4,713.79`** | **`4,527.73`** | **`11.94`** | **`43.90 dB`** | **`0.99732`** | **`0.566`** |
+| **`kandinsky-sr2-reference`** *(Optional)* | `8.13 GB` | `768 MiB` (Full) | `2.44 ms` (`5.01 ms` init) | `772.63` | `4,831.86` | `1,596.95` | **`7,201.43`** | **`6,814.42`** | `7.81` | **`48.15 dB`** | **`0.99857`** | **`0.424`** |
 
-### 2. Ranked `MTL4CounterHeap` Kernel Hotspot Profile (`Studio` W8A8, `4,537.4 ms` GPU / `4,544.0 ms` Wall, `848.7 MiB` Peak RSS)
+### 2. Ranked `MTL4CounterHeap` Kernel Hotspot Profile (`Studio` W8A8, `4,537.4 ms` GPU / `4,544.0 ms` Wall, `848.7 MiB` / `0.83 GiB` Dirty RSS, `13` CBs)
 
 Captured via `upcello bench --model Models/packed/kandinsky-sr2-studio.upcello --profile --warmup 1 --runs 3`:
 
@@ -81,18 +82,18 @@ Captured via `upcello bench --model Models/packed/kandinsky-sr2-studio.upcello -
 | `vae_dec.groupnorm_silu` | VAE Dec | `135` | `200.3` | `4.4%` | Two-stage parallel Chan's GroupNorm |
 | `vae_enc.groupnorm_silu` | VAE Enc | `66` | `139.7` | `3.1%` | Two-stage parallel Chan's GroupNorm |
 | `dit.attn_out_linear` | DiT | `50` | `99.9` | `2.2%` | **`26.88 TOPS`** (`2.68 TFLOPs`) |
-| Remaining 11 buckets | Mixed | `280` | `205.5` | `4.5%` | Quant/RoPE/Upsample/Patchify/RGB I/O |
+| Remaining 11 buckets | Mixed | `344` | `205.5` | `4.5%` | Quant/RoPE/Upsample/Patchify/RGB I/O |
 
 ### 3. Same-Model & Popular Alternatives Comparison on Apple M6 (`16 GiB`, `macOS 27.2.1`)
 
 All entries below were measured sequentially on the same **Apple M6 (`16 GiB`, `macOS 27.2.1`)** host with no concurrent GPU workloads:
 
-#### A. Same Model (`kandinskylab/Kandinsky-ImageSR-2.0` 4.9B + `FLUX.1` VAE) Across Runtimes (`256² -> 1024²` `×4` Tile)
+#### A. Same Model (`kandinskylab/Kandinsky-ImageSR-2.0` 4.6B + `FLUX.1` VAE) Across Runtimes (`256² -> 1024²` `×4` Tile)
 
 | Runtime / Project on Apple M6 (`16 GiB`) | Precision & Memory Strategy | Mean Tile Time | Best Tile Time | Speedup vs. Stage-Offload | Memory Footprint on `16 GiB` Mac |
 |---|---|---:|---:|---:|---|
-| **Upcello `1.0` (`Studio`)** | Native Metal 4.1 SmoothQuant `W8A8` + zero-copy `UPCM` v1 | **`4.71 s`** | **`4.53 s`** | **`12.9×`** | **`4.95 GB`** (`4.20 GB` mmap + `768 MiB` heap; `0.85 GiB` RSS) |
-| **Upcello `1.0` (`Reference`)** | Native Metal 4.1 lossless pre-baked `BF16` | **`7.20 s`** | **`6.81 s`** | **`8.4×`** | **`8.88 GB`** (`8.13 GB` mmap + `768 MiB` heap) |
+| **Upcello `1.0.1` (`Studio`)** | Native Metal 4.1 SmoothQuant `W8A8` + zero-copy `UPCM` v1 | **`4.71 s`** | **`4.53 s`** | **`12.9×`** | **`5.03 GB` (`4.68 GiB` Metal working set; `0.83 GiB` dirty RSS)** |
+| **Upcello `1.0.1` (`Reference`)** | Native Metal 4.1 lossless pre-baked `BF16` | **`7.20 s`** | **`6.81 s`** | **`8.4×`** | **`8.95 GB` (`8.34 GiB` Metal working set; `0.82 GiB` dirty RSS)** |
 | **Block-Streaming PyTorch `2.15` MPS** | Per-block `BF16` streaming (`oracle.py`) | `34.19 s` | `29.99 s` | `1.8×` | `8.96 GiB` (`7.70 GiB` MPS driver + `1.27 GiB` RSS) |
 | **ComfyUI / Diffusers Stage-Offload (`kandinsky-image-sr 1.1.1`\*)** | MPS-patched `BF16` + `enable_model_cpu_offload("mps")` | `60.67 s` | `47.06 s` | `1.0×` | `9.55 GiB` MPS driver + `8.10 GB` host weights |
 | **Official `kandinsky-image-sr 1.1.1` Resident (`pipe.to("mps")`\*)** | Full resident `BF16` DiT + `FLUX.1` VAE | **`> 100 s` (stalls)** | N/A | Swap-bound | **`> 16 GB`** (exceeds physical RAM; crashes unpatched) |
@@ -105,8 +106,8 @@ Evaluated across three diverse ground-truth `1536 × 1024` masters (editorial po
 
 | Engine / Model on Apple M6 (`16 GiB`) | Architecture & Params | `1024²` Tile Time | Peak Memory | 3-Sample Mean PSNR | 3-Sample Mean MS-SSIM | 3-Sample Mean ΔE₀₀ | Notes on `16 GiB` Mac |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Upcello `1.0` (`Studio`, `c=0` Faithful)** | 1-step Flow DiT + `FLUX.1` VAE (`4.9B`) | **`4.71 s`** | `4.95 GB` | **`25.93 dB`** | **`0.8864`** | **`3.44`** | Highest generative fidelity & color accuracy |
-| **Upcello `1.0` (`Reference`, `c=0` Faithful)** | 1-step Flow DiT `BF16` (`4.9B`) | `7.20 s` | `8.88 GB` | **`25.98 dB`** | **`0.8870`** | **`3.43`** | Lossless `BF16` reference ceiling |
+| **Upcello `1.0.1` (`Studio`, `c=0` Faithful)** | 1-step Flow DiT + `FLUX.1` VAE (`4.6B` / `4.0B` active) | **`4.71 s`** | `5.03 GB` | **`25.93 dB`** | **`0.8864`** | **`3.44`** | Highest generative fidelity & color accuracy |
+| **Upcello `1.0.1` (`Reference`, `c=0` Faithful)** | 1-step Flow DiT `BF16` (`4.6B` / `4.0B` active) | `7.20 s` | `8.95 GB` | **`25.98 dB`** | **`0.8870`** | **`3.43`** | Lossless `BF16` reference ceiling |
 | **`Stable Diffusion ×4 Upscaler`** (`Diffusers 0.43`\*\*) | 20-step Diffusion UNet + VAE (`1.3B`) | `11.12 s` | `7.75 GiB` | `24.53 dB` | `0.8496` | `4.14` | `2.4×` slower; color drift; OOMs without slicing |
 | **`Swin2SR RealWorld ×4`** (`Transformers 5.24`) | Regression Swin Transformer (`12.0M`) | `1.39 s` | `3.37 GiB` | `27.57 dB` | `0.9092` | `2.84` | Non-generative regression (`+0.23 dB` vs. Lanczos) |
 | **`Real-ESRGAN ×4plus`** (Upscayl default GAN) | `RRDBNet-23B` GAN (`16.7M`) | `0.34 s` | `1.07 GiB` | `25.47 dB` | `0.8736` | `3.64` | Fast 2021 GAN; waxy skin & `-1.77 dB` on feathers |
@@ -133,10 +134,10 @@ Evaluated across three diverse ground-truth `1536 × 1024` masters (editorial po
 
 | Check | Measured Result |
 |---|---|
-| **Cold vs. Warm `MTL4Archive` PSO Load** | Cold `258.9 ms` (`315.8 ms` total init) -> Warm **`2.2-2.4 ms`** (`5.0 ms` total init, **81× faster**) |
+| **Cold vs. Warm `MTL4Archive` PSO Load (`36` Engine PSOs)** | Cold `258.9 ms` (`315.8 ms` total init on M6; `1,853.9 ms` on A19 Pro) -> Warm **`2.2 - 3.8 ms`** (`5.0 - 8.9 ms` total init) |
 | **Standalone FLUX.1 VAE Decoder vs. PyTorch BF16** | `vae_dec_mid_attn cos = 0.999999` · `tile_rgb` **`63.89 dB` PSNR · `0.99981` SSIM** |
 | **Standalone FLUX.1 VAE Encoder vs. PyTorch BF16** | `vae_enc_mid_attn cos = 0.999855` · `z_lq cos = 0.999845` |
 | **`768 MiB` Full-Res vs. `512 MiB` Strip-Tiled VAE** | **`max_diff = 0.00000000`** (`100.00%` bit-exact across `z_lq` and `tile_rgb`, zero seams) |
 | **Standalone `MPPTensorOpsConvolution2d` (`512²×256` 3×3 BF16)** | **`15.99 ms` · `19.34 TFLOPS`** |
-| **Multi-Tile `upcello upscale` (`400×300 -> 1600×1200`, `×4`, `2×2` tiles, `Studio`)** | `22,339.3 ms` GPU (M2; `~18.8 s` on v1.0) · `2.7 ms` total K7 tiling · `25.0 MiB` ring · `0` seams |
+| **Multi-Tile `upcello upscale` (`400×300 -> 1600×1200`, `×4`, `2×2` tiles, `Studio`)** | `22,339.3 ms` GPU (M2; `~18.8 s` on v1.0.1) · `2.7 ms` total K7 tiling · `25.0 MiB` ring · `0` seams |
 | **Multi-Tile `upcello upscale` (`600×400 -> 1200×800`, `×2`, `2×1` tiles, 16-bit PNG, `Studio`)** | `11,052.9 ms` GPU (M2) · `1.1 ms` K7 tiling · `18.8 MiB` ring · `0` seams |

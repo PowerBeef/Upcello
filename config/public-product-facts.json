@@ -8,7 +8,7 @@
   ],
   "license": "Apache-2.0",
   "version": "1.0.1",
-  "status": "macos-1.0-released",
+  "status": "macos-1.0.1-released",
   "platforms": {
     "macOS": {
       "minimumVersion": "27.0",
@@ -26,6 +26,8 @@
       "minimumMemoryGiB": 12,
       "targetedDeviceFamily": "1,2",
       "bundleIdentifier": "com.patricedery.upcello",
+      "shareBundleIdentifier": "com.patricedery.upcello.share",
+      "widgetsBundleIdentifier": "com.patricedery.upcello.widgets",
       "appGroup": "group.com.patricedery.upcello",
       "distribution": "app-store-testflight"
     }
@@ -62,17 +64,19 @@
         "downloadSizeGB": 4.20,
         "activationHeapMiB": 768,
         "mobileStripActivationHeapMiB": 512,
-        "peakAppRAMGiB": 5.12,
+        "metalWorkingSetGiB": 4.68,
+        "macDirtyRSSGiB": 0.83,
         "mobileDirtyRAMGiB": 0.60
       },
       {
         "id": "kandinsky-sr2-reference",
         "displayName": "Reference",
-        "defaultFor": ["macOS-optional-pro"],
+        "defaultFor": ["macOS-optional-pro", "iPadOS-16GB+-optional"],
         "quantization": "Pre-baked BF16 lossless (26 baked timesteps: x1, x2, x4); FP32 tables; BF16 VAE",
         "downloadSizeGB": 8.13,
         "activationHeapMiB": 768,
-        "peakAppRAMGiB": 8.81
+        "metalWorkingSetGiB": 8.34,
+        "macDirtyRSSGiB": 0.82
       }
     ]
   }

@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Upcello's disciplined 5-step macOS typography ladder (aligned with Vocello & Agello `-ello` family):
-///   17 pt: hero / sheetTitle
+/// Upcello's disciplined 6-step macOS typography ladder (aligned with Vocello & Agello `-ello` family):
+///   20 pt: hero
+///   17 pt: sheetTitle
 ///   15 pt: screenTitle
 ///   13 pt: rowTitle / body / buttonLabel / chipLabel
 ///   12 pt: rowMeta

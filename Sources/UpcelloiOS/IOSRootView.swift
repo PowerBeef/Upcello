@@ -28,7 +28,7 @@ struct IOSRootView: View {
                 regularIPadShell
             }
         }
-        .environment(\.upcelloGenerationPerformanceGate, store.isProcessing)
+        .environment(\.upcelloGenerationPerformanceGate, store.isProcessing || store.engineStore.isRunningSmokeCheck)
         .sheet(isPresented: $store.showOnboardingSheet) {
             IOSModelOnboardingView(store: store)
         }
