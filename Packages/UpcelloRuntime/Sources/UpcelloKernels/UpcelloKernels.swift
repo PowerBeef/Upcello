@@ -37,6 +37,34 @@ public enum UpcelloKernelLibrary {
         return Bundle.module
     }
 
+    public static func precompiledMetallibURL() -> URL? {
+        let bundle = resolvedResourceBundle()
+        if let url = bundle.url(forResource: "UpcelloKernels", withExtension: "metallib", subdirectory: "Shaders") {
+            return url
+        }
+        if let url = bundle.url(forResource: "UpcelloKernels", withExtension: "metallib") {
+            return url
+        }
+        if let exeURL = Bundle.main.executableURL?.resolvingSymlinksInPath() {
+            let exeDir = exeURL.deletingLastPathComponent()
+            let siblingDefault = exeDir.appendingPathComponent("default.metallib")
+            if FileManager.default.fileExists(atPath: siblingDefault.path) {
+                return siblingDefault
+            }
+            let siblingNamed = exeDir.appendingPathComponent("UpcelloKernels.metallib")
+            if FileManager.default.fileExists(atPath: siblingNamed.path) {
+                return siblingNamed
+            }
+        }
+        if let url = Bundle.main.url(forResource: "UpcelloKernels", withExtension: "metallib") {
+            return url
+        }
+        if let url = Bundle.main.url(forResource: "default", withExtension: "metallib") {
+            return url
+        }
+        return nil
+    }
+
     public static func loadShaderSource(named name: String) throws -> String {
         let bundle = resolvedResourceBundle()
         if let url = bundle.url(forResource: name, withExtension: "metal", subdirectory: "Shaders") {

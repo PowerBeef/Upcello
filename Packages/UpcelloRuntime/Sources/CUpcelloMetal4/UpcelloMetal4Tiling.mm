@@ -39,28 +39,20 @@ uint64_t pushTilingParam(UpcelloMetal4EngineOpaque *eng, const T &val) {
 
 namespace upcello {
 
-bool initTiling(
+void collectTilingPSOs(
     UpcelloMetal4EngineOpaque *eng,
-    const char *tilingMslSourceUTF8,
-    NSError **outError
+    id<MTLLibrary> tilingLib,
+    std::vector<PSOBatchItem> &outBatch
 ) {
-    __strong id<MTLLibrary> tilingLib = nil;
-    auto makePSO = [&](NSString *fnName, NSError **errOut) -> id<MTLComputePipelineState> {
-        return compileCachedPSO(eng, tilingLib, tilingMslSourceUTF8, fnName, 0, errOut);
+    auto add = [&](NSString *fnName, __strong id<MTLComputePipelineState> *slot) {
+        outBatch.push_back(PSOBatchItem{tilingLib, fnName, 0, true, slot});
     };
 
-    eng->psoTilingBicubicTile   = makePSO(@"tiling_bicubic_tile_hwc_to_nchw", outError);
-    eng->psoTilingBicubicResize = makePSO(@"tiling_bicubic_resize_hwc", outError);
-    eng->psoTilingAccumHann     = makePSO(@"tiling_accumulate_hann_tile", outError);
-    eng->psoTilingFinalizeRows  = makePSO(@"tiling_finalize_and_clear_rows", outError);
-    eng->psoTilingClearRing     = makePSO(@"tiling_clear_ring", outError);
-
-    if (!eng->psoTilingBicubicTile || !eng->psoTilingBicubicResize ||
-        !eng->psoTilingAccumHann || !eng->psoTilingFinalizeRows || !eng->psoTilingClearRing) {
-        return false;
-    }
-    eng->hasTiling = true;
-    return true;
+    add(@"tiling_bicubic_tile_hwc_to_nchw", &eng->psoTilingBicubicTile);
+    add(@"tiling_bicubic_resize_hwc",       &eng->psoTilingBicubicResize);
+    add(@"tiling_accumulate_hann_tile",     &eng->psoTilingAccumHann);
+    add(@"tiling_finalize_and_clear_rows",  &eng->psoTilingFinalizeRows);
+    add(@"tiling_clear_ring",               &eng->psoTilingClearRing);
 }
 
 } // namespace upcello
@@ -120,14 +112,13 @@ bool upcello_engine_bicubic_resize_hwc(
 
         [engine->allocator reset];
         [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
-        [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
         [engine->cmdBuf useResidencySet:tmpRS];
         id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+        [enc setArgumentTable:engine->argTable];
         [engine->argTable setAddress:srcBuf.gpuAddress atIndex:0];
         [engine->argTable setAddress:dstBuf.gpuAddress atIndex:1];
         [engine->argTable setAddress:pGPU atIndex:2];
         [enc setComputePipelineState:engine->psoTilingBicubicResize];
-        [enc setArgumentTable:engine->argTable];
         [enc dispatchThreadgroups:MTLSizeMake((dstWidth + 15u) / 16u, (dstHeight + 15u) / 16u, 1u)
             threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
         [enc endEncoding];
@@ -289,6 +280,29 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
         if (bufEmitStrip) [jobRS addAllocation:bufEmitStrip];
         [jobRS commit];
 
+        // Scope-guard draining any in-flight async zero-copy checkpoint reads BEFORE bufRing or outRGBHWC can be released!
+        bool pendingRingDrain = false;
+        struct RingDrainGuard {
+            bool &pending;
+            UpcelloBeforeRingAccumulateCallback fn;
+            uint32_t totalTiles;
+            void *ctx;
+            void drainIfNeeded(uint32_t nextTileIdx) {
+                if (pending && fn) {
+                    fn(nextTileIdx, totalTiles, ctx);
+                    pending = false;
+                }
+            }
+            ~RingDrainGuard() {
+                drainIfNeeded(UINT32_MAX);
+            }
+        } ringDrainGuard{
+            pendingRingDrain,
+            resumeConfig ? resumeConfig->beforeRingAccumulateCallback : nullptr,
+            totalTiles,
+            resumeConfig ? resumeConfig->rawCallbackUserData : nullptr
+        };
+
         // Scope-guard active CB-level cancellation hooks on engine
         struct CancelScopeGuard {
             UpcelloMetal4EngineOpaque *eng;
@@ -314,9 +328,9 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
             engine->vaeParamCursor = 0u;
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
-            [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
             [engine->cmdBuf useResidencySet:jobRS];
             id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            [enc setArgumentTable:engine->argTable];
             beginCBProfile(engine, enc);
             work(enc);
             endCBProfile(engine, enc);
@@ -344,7 +358,6 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
                     [engine->argTable setAddress:bufRing.gpuAddress atIndex:0];
                     [engine->argTable setAddress:pGPU atIndex:1];
                     [enc setComputePipelineState:engine->psoTilingClearRing];
-                    [enc setArgumentTable:engine->argTable];
                     [enc dispatchThreadgroups:MTLSizeMake((ringElems + 255u) / 256u, 1u, 1u)
                         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
                 })) {
@@ -399,14 +412,13 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
                 // 2. GPU Keys Bicubic (a = -0.75, align_corners = false) -> engine->bufRgbShared [3, 1024, 1024]
                 const double tBefore = rep.tilingGpuMilliseconds;
                 if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
-                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_BICUBIC);
+                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_BICUBIC, BarrierKind::None);
                     TilingBicubicParams p{lqTileSize, lqTileSize, 1024u, 1024u, 3u, 1u, 0u, 0u};
                     uint64_t pGPU = pushTilingParam(engine, p);
                     [engine->argTable setAddress:bufLQTile.gpuAddress atIndex:0];
                     [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:1];
                     [engine->argTable setAddress:pGPU atIndex:2];
                     [enc setComputePipelineState:engine->psoTilingBicubicTile];
-                    [enc setArgumentTable:engine->argTable];
                     [enc dispatchThreadgroups:MTLSizeMake(1024u / 16u, 1024u / 16u, 1u)
                         threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
                 })) {
@@ -448,19 +460,21 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
 
                 // 4. Accumulate into row-streaming Hann ring (multi-tile) OR direct crop-out (single-tile)
                 if (multiTile) {
+                    // Drain any async zero-copy checkpoint reader from tile N right before tile N+1 mutates bufRing!
+                    ringDrainGuard.drainIfNeeded(tileLinearIdx);
+
                     const uint32_t clampTop    = (r == 0u) ? 1u : 0u;
                     const uint32_t clampBottom = (r + 1u == rows) ? 1u : 0u;
                     const uint32_t clampLeft   = (c == 0u) ? 1u : 0u;
                     const uint32_t clampRight  = (c + 1u == cols) ? 1u : 0u;
                     if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
-                        ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_HANN_BLEND);
+                        ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_HANN_BLEND, BarrierKind::None);
                         TilingHannParams p{outW, outH, hrX0, hrY0, clampTop, clampBottom, clampLeft, clampRight};
                         uint64_t pGPU = pushTilingParam(engine, p);
                         [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:0];
                         [engine->argTable setAddress:bufRing.gpuAddress atIndex:1];
                         [engine->argTable setAddress:pGPU atIndex:2];
                         [enc setComputePipelineState:engine->psoTilingAccumHann];
-                        [enc setArgumentTable:engine->argTable];
                         [enc dispatchThreadgroups:MTLSizeMake(1024u / 16u, 1024u / 16u, 1u)
                             threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
                     })) {
@@ -483,14 +497,13 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
                             const uint32_t chunkRows = std::min<uint32_t>(emitChunkRows, emitEndY - emittedY);
                             const uint32_t startY = emittedY;
                             if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
-                                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_ROW_FINALIZE);
+                                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_ROW_FINALIZE, BarrierKind::None);
                                 TilingFinalizeParams p{outW, startY, chunkRows, 0u};
                                 uint64_t pGPU = pushTilingParam(engine, p);
                                 [engine->argTable setAddress:bufRing.gpuAddress atIndex:0];
                                 [engine->argTable setAddress:bufEmitStrip.gpuAddress atIndex:1];
                                 [engine->argTable setAddress:pGPU atIndex:2];
                                 [enc setComputePipelineState:engine->psoTilingFinalizeRows];
-                                [enc setArgumentTable:engine->argTable];
                                 [enc dispatchThreadgroups:MTLSizeMake((outW + 15u) / 16u, (chunkRows + 15u) / 16u, 1u)
                                     threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
                             })) {
@@ -536,19 +549,49 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
                     progressCallback(completedTiles, totalTiles, tileTotalMs, callbackUserData);
                 }
 
-                // 6. Per-tile checkpoint & thermal pacing/pause boundary hook
-                if (resumeConfig && resumeConfig->boundaryCallback) {
-                    const UpcelloTileBoundaryAction action = resumeConfig->boundaryCallback(
-                        completedTiles,
-                        totalTiles,
-                        emittedY,
-                        newlyEmittedStartRow,
-                        newlyEmittedRowCount,
-                        bufRing ? bufRing.contents : nullptr,
-                        static_cast<uint64_t>(ringBytes),
-                        tileTotalMs,
-                        resumeConfig->boundaryUserData
-                    );
+                // 6. Per-tile checkpoint & thermal pacing/pause boundary hooks (zero-copy raw + legacy)
+                if (resumeConfig && (resumeConfig->boundaryRawCallback || resumeConfig->boundaryCallback)) {
+                    UpcelloTileBoundaryAction action = UPCELLO_TILE_ACTION_CONTINUE;
+                    if (resumeConfig->boundaryRawCallback) {
+                        uint32_t activeRingRowStart = 0u;
+                        uint32_t activeRingRowCount = 0u;
+                        const uint32_t ringRowStrideBytes = multiTile ? (outW * 4u * static_cast<uint32_t>(sizeof(float))) : 0u;
+                        if (multiTile) {
+                            const uint32_t maxTouchedGlobalY = std::min<uint32_t>(hrY0 + 1024u, outH);
+                            if (emittedY < maxTouchedGlobalY) {
+                                activeRingRowStart = emittedY & 1023u;
+                                activeRingRowCount = std::min<uint32_t>(1024u, maxTouchedGlobalY - emittedY);
+                            }
+                        }
+                        action = resumeConfig->boundaryRawCallback(
+                            completedTiles,
+                            totalTiles,
+                            emittedY,
+                            newlyEmittedStartRow,
+                            newlyEmittedRowCount,
+                            bufRing ? bufRing.contents : nullptr,
+                            static_cast<uint64_t>(ringBytes),
+                            activeRingRowStart,
+                            activeRingRowCount,
+                            ringRowStrideBytes,
+                            tileTotalMs,
+                            resumeConfig->rawCallbackUserData
+                        );
+                        pendingRingDrain = true;
+                    }
+                    if (action == UPCELLO_TILE_ACTION_CONTINUE && resumeConfig->boundaryCallback) {
+                        action = resumeConfig->boundaryCallback(
+                            completedTiles,
+                            totalTiles,
+                            emittedY,
+                            newlyEmittedStartRow,
+                            newlyEmittedRowCount,
+                            bufRing ? bufRing.contents : nullptr,
+                            static_cast<uint64_t>(ringBytes),
+                            tileTotalMs,
+                            resumeConfig->boundaryUserData
+                        );
+                    }
                     if (action == UPCELLO_TILE_ACTION_PAUSE_THERMAL) {
                         rep.pausedForThermal = true;
                         rep.completedTiles = completedTiles;

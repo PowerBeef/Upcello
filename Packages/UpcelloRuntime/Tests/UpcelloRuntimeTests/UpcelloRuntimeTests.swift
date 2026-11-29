@@ -189,4 +189,64 @@ struct UpcelloRuntimeTests {
         }
         #expect(rejected)
     }
+
+    @Test("R2 activation heap normalization maps 0 to 768 MiB default")
+    func normalizedActivationHeapMiBMatchesEngineDefault() {
+        #expect(UpcelloInferenceEngine.normalizedActivationHeapMiB(0) == 768)
+        #expect(UpcelloInferenceEngine.normalizedActivationHeapMiB(768) == 768)
+        #expect(UpcelloInferenceEngine.normalizedActivationHeapMiB(512) == 512)
+        #expect(UpcelloInferenceEngine.normalizedActivationHeapMiB(1024) == 1024)
+    }
+
+    @Test("R1 zero-copy TileBoundaryRawSnapshot & @unsafe upscaleRGBImage overload compile and pre-validate")
+    func zeroCopyTileBoundaryHookPreValidation() async {
+        let ringStorage = [UInt8](repeating: 0, count: 64)
+        let rowStorage = [UInt8](repeating: 0, count: 48)
+        ringStorage.withUnsafeBytes { ringRaw in
+            rowStorage.withUnsafeBytes { rowRaw in
+                let snap = unsafe TileBoundaryRawSnapshot(
+                    completedTiles: 1,
+                    totalTiles: 4,
+                    emittedRows: 512,
+                    newlyEmittedStartRow: 0,
+                    newlyEmittedRowCount: 512,
+                    newlyEmittedRGBBytes: rowRaw,
+                    ringBufferBytes: ringRaw,
+                    activeRingRowStart: 512,
+                    activeRingRowCount: 512,
+                    ringRowStrideBytes: 16_384,
+                    tileGpuMilliseconds: 4200.0
+                )
+                #expect(unsafe snap.completedTiles == 1)
+                #expect(unsafe snap.totalTiles == 4)
+                #expect(unsafe snap.emittedRows == 512)
+                #expect(unsafe snap.newlyEmittedStartRow == 0)
+                #expect(unsafe snap.newlyEmittedRowCount == 512)
+                #expect(unsafe snap.activeRingRowStart == 512)
+                #expect(unsafe snap.activeRingRowCount == 512)
+                #expect(unsafe snap.ringRowStrideBytes == 16_384)
+                #expect(unsafe snap.ringBufferBytes?.count == 64)
+                #expect(unsafe snap.newlyEmittedRGBBytes?.count == 48)
+                #expect(unsafe snap.tileGpuMilliseconds == 4200.0)
+            }
+        }
+
+        let engine = UpcelloInferenceEngine()
+        let dummy = [Float](repeating: 0, count: 12)
+        var rejected = false
+        do {
+            _ = try await unsafe engine.upscaleRGBImage(
+                srcRGBHWC: dummy,
+                srcWidth: 4096,
+                srcHeight: 4096,
+                scale: .x4,
+                creativity: .balanced,
+                onTileBoundaryRaw: { _ in .continueRunning },
+                beforeRingAccumulate: {}
+            )
+        } catch {
+            rejected = true
+        }
+        #expect(rejected)
+    }
 }

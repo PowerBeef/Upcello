@@ -8,6 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		015B1B91DBC02DA9AC000E63 /* UpcelloMacSmokeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6DD918D505955E8B780D984 /* UpcelloMacSmokeUITests.swift */; };
+		0522C26F812171DB4A2C7F6E /* UpcelloDiTKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = E41F9E880F2360D8C64A31DF /* UpcelloDiTKernels.metal */; };
+		084B56FF78538F2D9FE2B743 /* UpcelloSmokeKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = D857828AE587EC55C21406B5 /* UpcelloSmokeKernels.metal */; };
 		0C397247C43A65F0AC35EF72 /* UpcelloDesktopCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 229C028A534E9B2183DC3D36 /* UpcelloDesktopCore.framework */; };
 		0EE23BFE64705E5523F1724A /* UpcelloCLICore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6DBE90B382689FC35783A99B /* UpcelloCLICore.framework */; };
 		13346D9318BE82862AE5E355 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20FAD178C189BD22FC957404 /* ShareViewController.swift */; };
@@ -23,10 +25,12 @@
 		33C139220BEB010176178E13 /* UpcelloCLIMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 496F2DF2334D2A84B715C6FC /* UpcelloCLIMain.swift */; };
 		3669A6EE90C022E70C92D70C /* UpcelloPolicies.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A11B260E920D6586E6F20EDE /* UpcelloPolicies.framework */; };
 		378B6F1246A287413B3C3A9E /* UpcelloCLIContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = D000E90A20283B52F4686B8B /* UpcelloCLIContract.swift */; };
+		38DDD2F9ADC979933EF391AB /* UpcelloDiTKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = E41F9E880F2360D8C64A31DF /* UpcelloDiTKernels.metal */; };
 		3B2FAFC943978D532331225E /* IOSHaptics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96CA8207FCDF278353B7E937 /* IOSHaptics.swift */; };
 		3FA33D6B0241B48CCA30AA18 /* UpcelloDesktopCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 229C028A534E9B2183DC3D36 /* UpcelloDesktopCore.framework */; };
 		41CD15535F0D32A79500715E /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 69242D283DEF95B76796511C /* PrivacyInfo.xcprivacy */; };
 		41D7407E0A71D927781C8FEF /* EngineStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D55D1375C38042A79899F122 /* EngineStore.swift */; };
+		441FCE9CE32D7A5770E992FB /* UpcelloVAEKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = 2683892FC1E1D9B33E99AFEF /* UpcelloVAEKernels.metal */; };
 		44CAA9156FFDB3D583316A35 /* UnsupportedDeviceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98173D4175255A5165BDE179 /* UnsupportedDeviceView.swift */; };
 		4911E67FFFA1D90E0D03ADCE /* UpcelloWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = CDFCA989FA126E62E2BD0987 /* UpcelloWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		4C29F633256084C299F57ADC /* DeviceProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6418885BF077097C9E887B7B /* DeviceProfile.swift */; };
@@ -45,9 +49,11 @@
 		638097FECF44A2C3BBBCAF67 /* AmbientBackdrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46DD9EBCD1C15B6201718695 /* AmbientBackdrop.swift */; };
 		662866A6311398E9786F24CD /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 69242D283DEF95B76796511C /* PrivacyInfo.xcprivacy */; };
 		66EDD43CD59E7FC338948051 /* IOSRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 840FE7C2CA74D3782C39D9B9 /* IOSRootView.swift */; };
+		67B43EEB17F3D04B5BF7D34D /* UpcelloVAEKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = 2683892FC1E1D9B33E99AFEF /* UpcelloVAEKernels.metal */; };
 		68E6C93D25B18F2BF283A559 /* UpcelloiOSUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5E7D530865760E5AF35263B /* UpcelloiOSUITests.swift */; };
 		6BC5DFB19C9B9DD872922BB8 /* StudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0B46F35DB71C1148D25CBCC /* StudioView.swift */; };
 		6C14039A3A43658BD6FAEC14 /* UpcelloCLICore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6DBE90B382689FC35783A99B /* UpcelloCLICore.framework */; };
+		6C622ACD9E182BC1574DF692 /* UpcelloTilingKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = CA63924DA7720132667A6DAD /* UpcelloTilingKernels.metal */; };
 		6DB043C47F0DB2598E31F95A /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = D51DD77A3AF1B1D20E97F9E9 /* UpcelloEngine */; };
 		6F6CD452D44B595D04E7608B /* UpcelloImageIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F3AB42788722F32D255431B /* UpcelloImageIO.swift */; };
 		6F9513F70E1463C2E5D49BDF /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 94DDD5CF4FA70211C09CC099 /* UpcelloEngine */; };
@@ -75,6 +81,7 @@
 		AE71DC1E7DCE2ED8225B8337 /* UpcelloMCPServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CDA0B26B72E1D067DE5C932 /* UpcelloMCPServer.swift */; };
 		AF3C3F9A5CA07EAEABA0499E /* IOSStudioCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5781B82B4EAE57E0110B63D3 /* IOSStudioCanvasView.swift */; };
 		B2C55F38F50074A05773C064 /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = FF9B10028A8A09506A6F25E6 /* UpcelloEngine */; };
+		B70DAA805642677F45B6AAB8 /* UpcelloTilingKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = CA63924DA7720132667A6DAD /* UpcelloTilingKernels.metal */; };
 		B79804EF6D6E494F7B3E2316 /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = 22E1CB71C55CD784F00E8931 /* LICENSE */; };
 		B7D2E55240B9FB6A66952595 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 69242D283DEF95B76796511C /* PrivacyInfo.xcprivacy */; };
 		B81B9FA9BF3BC45F9DDA8CEE /* UpcelloPolicies.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A11B260E920D6586E6F20EDE /* UpcelloPolicies.framework */; };
@@ -84,6 +91,7 @@
 		BD5E3749CAE4E6E93C30D0FB /* NOTICE in Resources */ = {isa = PBXBuildFile; fileRef = A9330CC3F4FAD1C35BB9B834 /* NOTICE */; };
 		BF32C8B4C049F43428D61A18 /* UpcelloCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1CA4A57B36E62C9DC408EA42 /* UpcelloCore.framework */; };
 		C2702E6858694B086E655E4E /* UpcelloSchemaV1.swift in Sources */ = {isa = PBXBuildFile; fileRef = B23DD7F6B632289E593C073B /* UpcelloSchemaV1.swift */; };
+		C2D2FD91E4054364594B0F84 /* UpcelloDiTKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = E41F9E880F2360D8C64A31DF /* UpcelloDiTKernels.metal */; };
 		C3645BC5E23B9130A86EB127 /* ViewportInspectionState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C88F8FB7B4B16BD8CD27F4B /* ViewportInspectionState.swift */; };
 		C481C60123D6F0FBA35B3C1B /* IOSStudioStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43DF26E6513EDBA9A8A7B26F /* IOSStudioStore.swift */; };
 		C4C48C9FDB0EBD9AE48B94E4 /* UpcelloCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1CA4A57B36E62C9DC408EA42 /* UpcelloCore.framework */; };
@@ -97,12 +105,15 @@
 		D03FFDB66F7AC82CC61DD30B /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = A02F974E6BED48E3089D2D5C /* UpcelloEngine */; };
 		D55AA946F3FF2F1C3EAEBF98 /* NOTICE in Resources */ = {isa = PBXBuildFile; fileRef = A9330CC3F4FAD1C35BB9B834 /* NOTICE */; };
 		D7A9A8F5A61F6F929EAE2804 /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 5FC9EFD271E4D69D6597E4C9 /* UpcelloEngine */; };
+		D7DECF8A2085C5DAD4F72FAB /* UpcelloVAEKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = 2683892FC1E1D9B33E99AFEF /* UpcelloVAEKernels.metal */; };
 		D81F37815E4F6DB1137964D3 /* TileGridPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 457F5B37C64D4240A95E6AD5 /* TileGridPlanner.swift */; };
+		DB5D767C7B681F4D6639079C /* UpcelloSmokeKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = D857828AE587EC55C21406B5 /* UpcelloSmokeKernels.metal */; };
 		DC0906522353B073ADC30517 /* StudioStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52EF5BA24FEDA50DDD60391D /* StudioStore.swift */; };
 		DE3C1C45DF9280BBD62CA768 /* M4ViewportAndUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B75A6C0A190C196948F1390 /* M4ViewportAndUITests.swift */; };
 		DF7BC8ABFE04D72EC05D6389 /* IOSModelOnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F332CFEAB4DE70EA575B69B /* IOSModelOnboardingView.swift */; };
 		E020D039286F5D150CF623CC /* UpcelloTypeScale.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92222593A661506919614F51 /* UpcelloTypeScale.swift */; };
 		E12310787522CA041F727C26 /* TileCheckpointStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B86F7CB455D90C095679663 /* TileCheckpointStore.swift */; };
+		E168FB2E3D3DA3130D23A85F /* UpcelloTilingKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = CA63924DA7720132667A6DAD /* UpcelloTilingKernels.metal */; };
 		E5C80308F4229977E7B028ED /* ModelCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38500BBF3FCB14BF8AD098BF /* ModelCatalog.swift */; };
 		EC4F7EE88E15F4D456F90329 /* UpcelloHeaderMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71BAB4A99807D0638AF1F4B2 /* UpcelloHeaderMark.swift */; };
 		EC6AAFA65CAAB5097CACD18D /* IOSBackgroundWork.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5A67D2C18D21BE4AE3DAD2F /* IOSBackgroundWork.swift */; };
@@ -112,6 +123,7 @@
 		EF5F6ED5D5B88ED21128A9C0 /* UpcelloWidgetsBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = B988AAC8A88261A3A8CAAAB4 /* UpcelloWidgetsBundle.swift */; };
 		F1BD8BB017725ABCA82C68A2 /* AppGroupSharedState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F74A1DBD36CCCA63A3D405 /* AppGroupSharedState.swift */; };
 		F2970A0A638874F141399785 /* MetalViewportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89EF0AE04EBAB4F41E0DD718 /* MetalViewportView.swift */; };
+		F464695CED9D2F09361B38C0 /* UpcelloSmokeKernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = D857828AE587EC55C21406B5 /* UpcelloSmokeKernels.metal */; };
 		F5340A073D037EFCB9632362 /* StorageProtectionPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E26031B55317F33DDF0DAD9B /* StorageProtectionPolicy.swift */; };
 		FB94A740D5CA3D38939A87A6 /* ModelStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3D0C2028E07E2496E2DA4FC /* ModelStore.swift */; };
 		FD199C765F1F4FDF413BD034 /* UpcelloUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 68041B3C5120FB11307E752F /* UpcelloUI.framework */; };
@@ -395,6 +407,7 @@
 		22E1CB71C55CD784F00E8931 /* LICENSE */ = {isa = PBXFileReference; path = LICENSE; sourceTree = "<group>"; };
 		2414042A3B3EE6161597AE9B /* PreFlightRibbon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreFlightRibbon.swift; sourceTree = "<group>"; };
 		263A5816916145D123B1D6F6 /* UpcelloiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloiOSApp.swift; sourceTree = "<group>"; };
+		2683892FC1E1D9B33E99AFEF /* UpcelloVAEKernels.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = UpcelloVAEKernels.metal; sourceTree = "<group>"; };
 		2B86F7CB455D90C095679663 /* TileCheckpointStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TileCheckpointStore.swift; sourceTree = "<group>"; };
 		2D284170FCB1C64FC108BF80 /* UpcelloMacUITestCase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloMacUITestCase.swift; sourceTree = "<group>"; };
 		2F332CFEAB4DE70EA575B69B /* IOSModelOnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSModelOnboardingView.swift; sourceTree = "<group>"; };
@@ -454,14 +467,17 @@
 		B988AAC8A88261A3A8CAAAB4 /* UpcelloWidgetsBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloWidgetsBundle.swift; sourceTree = "<group>"; };
 		C5C4BF7AA137A7BE69F52198 /* BatchQueueCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchQueueCoordinator.swift; sourceTree = "<group>"; };
 		C6BB23320FAE9629143EC586 /* UpcelloRuntime */ = {isa = PBXFileReference; lastKnownFileType = folder; name = UpcelloRuntime; path = Packages/UpcelloRuntime; sourceTree = SOURCE_ROOT; };
+		CA63924DA7720132667A6DAD /* UpcelloTilingKernels.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = UpcelloTilingKernels.metal; sourceTree = "<group>"; };
 		CDFCA989FA126E62E2BD0987 /* UpcelloWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = UpcelloWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		D000E90A20283B52F4686B8B /* UpcelloCLIContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloCLIContract.swift; sourceTree = "<group>"; };
 		D0976F0D7F2646E917F6D535 /* ParallelPNGEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParallelPNGEncoder.swift; sourceTree = "<group>"; };
 		D55D1375C38042A79899F122 /* EngineStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EngineStore.swift; sourceTree = "<group>"; };
+		D857828AE587EC55C21406B5 /* UpcelloSmokeKernels.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = UpcelloSmokeKernels.metal; sourceTree = "<group>"; };
 		DF50C50C179BACA98B46E566 /* GatedGlass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GatedGlass.swift; sourceTree = "<group>"; };
 		E1B90D3E5957F02189863DC4 /* EngineHostLease.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EngineHostLease.swift; sourceTree = "<group>"; };
 		E26031B55317F33DDF0DAD9B /* StorageProtectionPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageProtectionPolicy.swift; sourceTree = "<group>"; };
 		E3D0C2028E07E2496E2DA4FC /* ModelStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelStore.swift; sourceTree = "<group>"; };
+		E41F9E880F2360D8C64A31DF /* UpcelloDiTKernels.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = UpcelloDiTKernels.metal; sourceTree = "<group>"; };
 		E45135A31DB25DF634AFE79A /* M45HardeningTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = M45HardeningTests.swift; sourceTree = "<group>"; };
 		E5A67D2C18D21BE4AE3DAD2F /* IOSBackgroundWork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSBackgroundWork.swift; sourceTree = "<group>"; };
 		E70FB63F31CAD73D96478AB3 /* UpcelloShare.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = UpcelloShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -583,6 +599,17 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		07B2AF6E1C3ECCBFB8B3F046 /* Shaders */ = {
+			isa = PBXGroup;
+			children = (
+				E41F9E880F2360D8C64A31DF /* UpcelloDiTKernels.metal */,
+				D857828AE587EC55C21406B5 /* UpcelloSmokeKernels.metal */,
+				CA63924DA7720132667A6DAD /* UpcelloTilingKernels.metal */,
+				2683892FC1E1D9B33E99AFEF /* UpcelloVAEKernels.metal */,
+			);
+			path = Shaders;
+			sourceTree = "<group>";
+		};
 		0A185FB6BA987C19C874A99B /* Sources */ = {
 			isa = PBXGroup;
 			children = (
@@ -665,6 +692,14 @@
 			path = UpcelloMac;
 			sourceTree = "<group>";
 		};
+		5E362166D94B21A07B058991 /* UpcelloKernels */ = {
+			isa = PBXGroup;
+			children = (
+				07B2AF6E1C3ECCBFB8B3F046 /* Shaders */,
+			);
+			path = UpcelloKernels;
+			sourceTree = "<group>";
+		};
 		5F986F35628C4C878C16B844 /* Theme */ = {
 			isa = PBXGroup;
 			children = (
@@ -718,8 +753,17 @@
 			isa = PBXGroup;
 			children = (
 				C6BB23320FAE9629143EC586 /* UpcelloRuntime */,
+				B8A734F38AA74314508C6672 /* UpcelloRuntime */,
 			);
 			path = Packages;
+			sourceTree = "<group>";
+		};
+		78CFE9F6653742902A050688 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				5E362166D94B21A07B058991 /* UpcelloKernels */,
+			);
+			path = Sources;
 			sourceTree = "<group>";
 		};
 		7D0D86CD1BE46F17B309EDD7 /* UpcelloWidgets */ = {
@@ -767,6 +811,14 @@
 				B99B1ADD620ABA30E0A86AD8 /* UpcelloMacUITests */,
 			);
 			path = Tests;
+			sourceTree = "<group>";
+		};
+		B8A734F38AA74314508C6672 /* UpcelloRuntime */ = {
+			isa = PBXGroup;
+			children = (
+				78CFE9F6653742902A050688 /* Sources */,
+			);
+			path = UpcelloRuntime;
 			sourceTree = "<group>";
 		};
 		B99B1ADD620ABA30E0A86AD8 /* UpcelloMacUITests */ = {
@@ -924,6 +976,7 @@
 			buildPhases = (
 				7F3238FD43B83D2F31A17F27 /* Sources */,
 				E3F3BE0C1CD34305AF6EBEB5 /* Frameworks */,
+				332AB4E35AF5FC61774D5B04 /* Bundle Precompiled UpcelloKernels.metallib */,
 			);
 			buildRules = (
 			);
@@ -1263,6 +1316,28 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		332AB4E35AF5FC61774D5B04 /* Bundle Precompiled UpcelloKernels.metallib */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle Precompiled UpcelloKernels.metallib";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "METALLIB_SRC=\"${BUILT_PRODUCTS_DIR}/default.metallib\"\nBUNDLE_DIR=\"${BUILT_PRODUCTS_DIR}/UpcelloRuntime_UpcelloKernels.bundle\"\nif [[ -f \"$METALLIB_SRC\" && -d \"$BUNDLE_DIR\" ]]; then\n  if [[ -d \"$BUNDLE_DIR/Contents/Resources\" ]]; then\n    cp -f \"$METALLIB_SRC\" \"$BUNDLE_DIR/Contents/Resources/UpcelloKernels.metallib\"\n  else\n    cp -f \"$METALLIB_SRC\" \"$BUNDLE_DIR/UpcelloKernels.metallib\"\n  fi\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		3EEEA95A0F87F77EA8DCEFD6 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -1329,6 +1404,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				33C139220BEB010176178E13 /* UpcelloCLIMain.swift in Sources */,
+				0522C26F812171DB4A2C7F6E /* UpcelloDiTKernels.metal in Sources */,
+				F464695CED9D2F09361B38C0 /* UpcelloSmokeKernels.metal in Sources */,
+				6C622ACD9E182BC1574DF692 /* UpcelloTilingKernels.metal in Sources */,
+				D7DECF8A2085C5DAD4F72FAB /* UpcelloVAEKernels.metal in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1345,6 +1424,10 @@
 				AF3C3F9A5CA07EAEABA0499E /* IOSStudioCanvasView.swift in Sources */,
 				C481C60123D6F0FBA35B3C1B /* IOSStudioStore.swift in Sources */,
 				44CAA9156FFDB3D583316A35 /* UnsupportedDeviceView.swift in Sources */,
+				C2D2FD91E4054364594B0F84 /* UpcelloDiTKernels.metal in Sources */,
+				DB5D767C7B681F4D6639079C /* UpcelloSmokeKernels.metal in Sources */,
+				B70DAA805642677F45B6AAB8 /* UpcelloTilingKernels.metal in Sources */,
+				67B43EEB17F3D04B5BF7D34D /* UpcelloVAEKernels.metal in Sources */,
 				7D1D8686B7510F2494E49DF0 /* UpcelloiOSApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1370,7 +1453,11 @@
 				74CB6C61525F8E3A053523E6 /* SettingsView.swift in Sources */,
 				DC0906522353B073ADC30517 /* StudioStore.swift in Sources */,
 				6BC5DFB19C9B9DD872922BB8 /* StudioView.swift in Sources */,
+				38DDD2F9ADC979933EF391AB /* UpcelloDiTKernels.metal in Sources */,
 				8F28E799C9DE3C1F94B37057 /* UpcelloMacApp.swift in Sources */,
+				084B56FF78538F2D9FE2B743 /* UpcelloSmokeKernels.metal in Sources */,
+				E168FB2E3D3DA3130D23A85F /* UpcelloTilingKernels.metal in Sources */,
+				441FCE9CE32D7A5770E992FB /* UpcelloVAEKernels.metal in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1972,6 +2059,8 @@
 				MARKETING_VERSION = 1.0.1;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
+				MTL_LANGUAGE_REVISION = Metal41;
+				MTL_TREAT_WARNINGS_AS_ERRORS = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = "$(UPCELLO_OWNED_SWIFT_COMPILATION_MODE)";

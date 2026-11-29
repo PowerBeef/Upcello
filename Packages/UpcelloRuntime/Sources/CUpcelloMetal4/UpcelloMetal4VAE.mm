@@ -347,20 +347,17 @@ void encodeGNStatsPartial(
     uint32_t H,
     uint32_t C,
     uint32_t srcRowOffset,
-    uint32_t blockOffset
+    uint32_t blockOffset,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
-    {
-        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_GROUPNORM, UPCELLO_PROF_VAE_DEC_GROUPNORM));
-        GNParams p{W, H, C, blockOffset, 0u, 0u, srcRowOffset, 0u, 0, 0};
-        uint64_t pGPU = pushVaeParam(eng, p);
-        [eng->argTable setAddress:inBuf.gpuAddress atIndex:0];
-        [eng->argTable setAddress:eng->vaeBufGNPartials.gpuAddress atIndex:1];
-        [eng->argTable setAddress:pGPU atIndex:2];
-        [enc setComputePipelineState:eng->psoVaeGNPartial];
-        [enc setArgumentTable:eng->argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(32u, H / 16u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-    }
-    encodeBarrier(enc);
+    ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_GROUPNORM, UPCELLO_PROF_VAE_DEC_GROUPNORM), trailingBarrier);
+    GNParams p{W, H, C, blockOffset, 0u, 0u, srcRowOffset, 0u, 0, 0};
+    uint64_t pGPU = pushVaeParam(eng, p);
+    [eng->argTable setAddress:inBuf.gpuAddress atIndex:0];
+    [eng->argTable setAddress:eng->vaeBufGNPartials.gpuAddress atIndex:1];
+    [eng->argTable setAddress:pGPU atIndex:2];
+    [enc setComputePipelineState:eng->psoVaeGNPartial];
+    [enc dispatchThreadgroups:MTLSizeMake(32u, H / 16u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 }
 
 void encodeGNStatsFinalize(
@@ -368,21 +365,18 @@ void encodeGNStatsFinalize(
     id<MTL4ComputeCommandEncoder> enc,
     id<MTLBuffer> meanBuf,
     id<MTLBuffer> invStdBuf,
-    uint32_t totalBlocks
+    uint32_t totalBlocks,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
-    {
-        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_GROUPNORM, UPCELLO_PROF_VAE_DEC_GROUPNORM));
-        GNParams p{0u, 0u, 0u, 0u, totalBlocks, 0u, 0u, 0u, 0, 0};
-        uint64_t pGPU = pushVaeParam(eng, p);
-        [eng->argTable setAddress:eng->vaeBufGNPartials.gpuAddress atIndex:0];
-        [eng->argTable setAddress:meanBuf.gpuAddress atIndex:1];
-        [eng->argTable setAddress:invStdBuf.gpuAddress atIndex:2];
-        [eng->argTable setAddress:pGPU atIndex:3];
-        [enc setComputePipelineState:eng->psoVaeGNFinalize];
-        [enc setArgumentTable:eng->argTable];
-        [enc dispatchThreadgroups:MTLSizeMake(32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
-    }
-    encodeBarrier(enc);
+    ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_GROUPNORM, UPCELLO_PROF_VAE_DEC_GROUPNORM), trailingBarrier);
+    GNParams p{0u, 0u, 0u, 0u, totalBlocks, 0u, 0u, 0u, 0, 0};
+    uint64_t pGPU = pushVaeParam(eng, p);
+    [eng->argTable setAddress:eng->vaeBufGNPartials.gpuAddress atIndex:0];
+    [eng->argTable setAddress:meanBuf.gpuAddress atIndex:1];
+    [eng->argTable setAddress:invStdBuf.gpuAddress atIndex:2];
+    [eng->argTable setAddress:pGPU atIndex:3];
+    [enc setComputePipelineState:eng->psoVaeGNFinalize];
+    [enc dispatchThreadgroups:MTLSizeMake(32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
 }
 
 void encodeGNApply(
@@ -399,26 +393,23 @@ void encodeGNApply(
     uint32_t srcRowOffset = 0u,
     uint32_t dstRowOffset = 0u,
     int32_t globalYStart = 0,
-    int32_t globalH = 0
+    int32_t globalH = 0,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
-    {
-        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_GROUPNORM, UPCELLO_PROF_VAE_DEC_GROUPNORM));
-        const uint64_t mmapGPU = eng->mmapBuf.gpuAddress;
-        GNParams p{W, H, norm.channels, 0u, 0u, applySiLU, srcRowOffset, dstRowOffset, globalYStart, globalH};
-        uint64_t pGPU = pushVaeParam(eng, p);
-        [eng->argTable setAddress:inBuf.gpuAddress atIndex:0];
-        [eng->argTable setAddress:outBuf.gpuAddress atIndex:1];
-        [eng->argTable setAddress:meanBuf.gpuAddress atIndex:2];
-        [eng->argTable setAddress:invStdBuf.gpuAddress atIndex:3];
-        [eng->argTable setAddress:(mmapGPU + norm.weightOffset) atIndex:4];
-        [eng->argTable setAddress:(mmapGPU + norm.biasOffset) atIndex:5];
-        [eng->argTable setAddress:pGPU atIndex:6];
-        [enc setComputePipelineState:eng->psoVaeGNApply];
-        [enc setArgumentTable:eng->argTable];
-        [enc dispatchThreadgroups:MTLSizeMake((norm.channels + 31u) / 32u, (W + 7u) / 8u, H)
-            threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-    }
-    encodeBarrier(enc);
+    ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_GROUPNORM, UPCELLO_PROF_VAE_DEC_GROUPNORM), trailingBarrier);
+    const uint64_t mmapGPU = eng->mmapBuf.gpuAddress;
+    GNParams p{W, H, norm.channels, 0u, 0u, applySiLU, srcRowOffset, dstRowOffset, globalYStart, globalH};
+    uint64_t pGPU = pushVaeParam(eng, p);
+    [eng->argTable setAddress:inBuf.gpuAddress atIndex:0];
+    [eng->argTable setAddress:outBuf.gpuAddress atIndex:1];
+    [eng->argTable setAddress:meanBuf.gpuAddress atIndex:2];
+    [eng->argTable setAddress:invStdBuf.gpuAddress atIndex:3];
+    [eng->argTable setAddress:(mmapGPU + norm.weightOffset) atIndex:4];
+    [eng->argTable setAddress:(mmapGPU + norm.biasOffset) atIndex:5];
+    [eng->argTable setAddress:pGPU atIndex:6];
+    [enc setComputePipelineState:eng->psoVaeGNApply];
+    [enc dispatchThreadgroups:MTLSizeMake((norm.channels + 31u) / 32u, (W + 7u) / 8u, H)
+        threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
 }
 
 void encodeGNFull(
@@ -429,11 +420,12 @@ void encodeGNFull(
     const VaeNormBinding &norm,
     uint32_t W,
     uint32_t H,
-    uint32_t applySiLU
+    uint32_t applySiLU,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
-    encodeGNStatsPartial(eng, enc, inBuf, W, H, norm.channels, 0u, 0u);
-    encodeGNStatsFinalize(eng, enc, eng->vaeBufGNMean, eng->vaeBufGNInvStd, H / 16u);
-    encodeGNApply(eng, enc, inBuf, outBuf, eng->vaeBufGNMean, eng->vaeBufGNInvStd, norm, W, H, applySiLU);
+    encodeGNStatsPartial(eng, enc, inBuf, W, H, norm.channels, 0u, 0u, BarrierKind::Compute);
+    encodeGNStatsFinalize(eng, enc, eng->vaeBufGNMean, eng->vaeBufGNInvStd, H / 16u, BarrierKind::Compute);
+    encodeGNApply(eng, enc, inBuf, outBuf, eng->vaeBufGNMean, eng->vaeBufGNInvStd, norm, W, H, applySiLU, 0u, 0u, 0, 0, trailingBarrier);
 }
 
 void encodeConv3x3(
@@ -452,7 +444,8 @@ void encodeConv3x3(
     int32_t offY,
     int32_t dstYOffset,
     int32_t resYOffset,
-    uint32_t epilogueMode
+    uint32_t epilogueMode,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
     NSError *err = nil;
     id<MTLTensor> tIn = getOrRegisterTensor4D(eng, inBuf, conv.inCh, srcW, srcH, &err);
@@ -475,14 +468,10 @@ void encodeConv3x3(
     if (!convPSO) {
         __builtin_trap();
     }
-    {
-        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_CONV3X3, UPCELLO_PROF_VAE_DEC_CONV3X3));
-        [enc setComputePipelineState:convPSO];
-        [enc setArgumentTable:eng->argTable];
-        [enc dispatchThreadgroups:MTLSizeMake((conv.outCh + 31u) / 32u, (dstW + 7u) / 8u, (dstH + 7u) / 8u)
-            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-    }
-    encodeBarrier(enc);
+    ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_CONV3X3, UPCELLO_PROF_VAE_DEC_CONV3X3), trailingBarrier);
+    [enc setComputePipelineState:convPSO];
+    [enc dispatchThreadgroups:MTLSizeMake((conv.outCh + 31u) / 32u, (dstW + 7u) / 8u, (dstH + 7u) / 8u)
+        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 }
 
 void encodeConv1x1(
@@ -492,7 +481,8 @@ void encodeConv1x1(
     id<MTLBuffer> outBuf,
     const VaeConv1x1Binding &sc,
     uint32_t numPixels,
-    uint32_t addResidual
+    uint32_t addResidual,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
     NSError *err = nil;
     id<MTLTensor> tIn = getOrRegisterTensor2D(eng, inBuf, sc.inCh, numPixels, &err);
@@ -503,14 +493,10 @@ void encodeConv1x1(
     [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
     [eng->argTable setAddress:(eng->mmapBuf.gpuAddress + sc.biasOffset) atIndex:3];
     [eng->argTable setAddress:pGPU atIndex:4];
-    {
-        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_CONV1X1, UPCELLO_PROF_VAE_DEC_CONV1X1));
-        [enc setComputePipelineState:eng->psoVaeConv1x1];
-        [enc setArgumentTable:eng->argTable];
-        [enc dispatchThreadgroups:MTLSizeMake((sc.outCh + 63u) / 64u, (numPixels + 63u) / 64u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-    }
-    encodeBarrier(enc);
+    ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_CONV1X1, UPCELLO_PROF_VAE_DEC_CONV1X1), trailingBarrier);
+    [enc setComputePipelineState:eng->psoVaeConv1x1];
+    [enc dispatchThreadgroups:MTLSizeMake((sc.outCh + 63u) / 64u, (numPixels + 63u) / 64u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 }
 
 void encodeUpsample2x(
@@ -522,21 +508,18 @@ void encodeUpsample2x(
     uint32_t srcH,
     uint32_t C,
     int32_t dstYStart,
-    uint32_t dstRows
+    uint32_t dstRows,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
     VaeUpsampleParams p{srcW, srcH, C, dstYStart, dstRows, 0u};
     uint64_t pGPU = pushVaeParam(eng, p);
     [eng->argTable setAddress:srcBuf.gpuAddress atIndex:0];
     [eng->argTable setAddress:dstBuf.gpuAddress atIndex:1];
     [eng->argTable setAddress:pGPU atIndex:2];
-    {
-        ScopedGpuProfile _prof(eng, enc, UPCELLO_PROF_VAE_DEC_UPSAMPLE_STRIP);
-        [enc setComputePipelineState:eng->psoVaeUpsample2x];
-        [enc setArgumentTable:eng->argTable];
-        [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (srcW * 2u + 7u) / 8u, dstRows)
-            threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-    }
-    encodeBarrier(enc);
+    ScopedGpuProfile _prof(eng, enc, UPCELLO_PROF_VAE_DEC_UPSAMPLE_STRIP, trailingBarrier);
+    [enc setComputePipelineState:eng->psoVaeUpsample2x];
+    [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (srcW * 2u + 7u) / 8u, dstRows)
+        threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
 }
 
 void encodeGatherStrip(
@@ -551,7 +534,8 @@ void encodeGatherStrip(
     uint32_t outYStart,
     int32_t gatherYStart,
     uint32_t gatherRows,
-    uint32_t savedCount
+    uint32_t savedCount,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
     VaeStripGatherParams p{W, totalH, C, outYStart, gatherYStart, gatherRows, savedCount, 0u};
     uint64_t pGPU = pushVaeParam(eng, p);
@@ -559,14 +543,10 @@ void encodeGatherStrip(
     [eng->argTable setAddress:savedPrev.gpuAddress atIndex:1];
     [eng->argTable setAddress:dstStrip.gpuAddress atIndex:2];
     [eng->argTable setAddress:pGPU atIndex:3];
-    {
-        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_IO_RGB, UPCELLO_PROF_VAE_DEC_UPSAMPLE_STRIP));
-        [enc setComputePipelineState:eng->psoVaeGatherStrip];
-        [enc setArgumentTable:eng->argTable];
-        [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (W + 7u) / 8u, gatherRows)
-            threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-    }
-    encodeBarrier(enc);
+    ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_IO_RGB, UPCELLO_PROF_VAE_DEC_UPSAMPLE_STRIP), trailingBarrier);
+    [enc setComputePipelineState:eng->psoVaeGatherStrip];
+    [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (W + 7u) / 8u, gatherRows)
+        threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
 }
 
 // Standard full-res ResNet block where inCh == outCh (`xBuf` updated in-place; `hAct` & `hConv` non-overlapping)
@@ -578,12 +558,13 @@ void encodeResnetSameChFull(
     id<MTLBuffer> hConvBuf,
     const VaeResnetBinding &res,
     uint32_t W,
-    uint32_t H
+    uint32_t H,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
-    encodeGNFull(eng, enc, xBuf, hActBuf, res.norm1, W, H, 1u);
-    encodeConv3x3(eng, enc, hActBuf, hConvBuf, nil, res.conv1, W, H, W, H, 1u, 0, 0, 0, 0, 0u);
-    encodeGNFull(eng, enc, hConvBuf, hConvBuf, res.norm2, W, H, 1u);
-    encodeConv3x3(eng, enc, hConvBuf, xBuf, nil, res.conv2, W, H, W, H, 1u, 0, 0, 0, 0, 1u);
+    encodeGNFull(eng, enc, xBuf, hActBuf, res.norm1, W, H, 1u, BarrierKind::Compute);
+    encodeConv3x3(eng, enc, hActBuf, hConvBuf, nil, res.conv1, W, H, W, H, 1u, 0, 0, 0, 0, 0u, BarrierKind::Compute);
+    encodeGNFull(eng, enc, hConvBuf, hConvBuf, res.norm2, W, H, 1u, BarrierKind::Compute);
+    encodeConv3x3(eng, enc, hConvBuf, xBuf, nil, res.conv2, W, H, W, H, 1u, 0, 0, 0, 0, 1u, trailingBarrier);
 }
 
 // Channel-changing ResNet block with 1x1 shortcut (`xBuf` may be overwritten after shortcut!)
@@ -595,13 +576,18 @@ void encodeResnetShortcutFull(
     id<MTLBuffer> hConvBuf,
     const VaeResnetBinding &res,
     uint32_t W,
-    uint32_t H
+    uint32_t H,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
-    encodeConv1x1(eng, enc, xBuf, outResBuf, res.shortcut, W * H, 0u);
-    encodeGNFull(eng, enc, xBuf, xBuf, res.norm1, W, H, 1u); // safe in-place: shortcut already consumed xBuf!
-    encodeConv3x3(eng, enc, xBuf, hConvBuf, nil, res.conv1, W, H, W, H, 1u, 0, 0, 0, 0, 0u);
-    encodeGNFull(eng, enc, hConvBuf, hConvBuf, res.norm2, W, H, 1u);
-    encodeConv3x3(eng, enc, hConvBuf, outResBuf, nil, res.conv2, W, H, W, H, 1u, 0, 0, 0, 0, 1u);
+    // conv1x1 (reads xBuf -> writes outResBuf) and GNStatsPartial (reads xBuf -> writes vaeBufGNPartials)
+    // are write-disjoint and read-only on xBuf; overlap them and drain both with one Compute barrier!
+    encodeConv1x1(eng, enc, xBuf, outResBuf, res.shortcut, W * H, 0u, BarrierKind::None);
+    encodeGNStatsPartial(eng, enc, xBuf, W, H, res.norm1.channels, 0u, 0u, BarrierKind::Compute);
+    encodeGNStatsFinalize(eng, enc, eng->vaeBufGNMean, eng->vaeBufGNInvStd, H / 16u, BarrierKind::Compute);
+    encodeGNApply(eng, enc, xBuf, xBuf, eng->vaeBufGNMean, eng->vaeBufGNInvStd, res.norm1, W, H, 1u, 0u, 0u, 0, 0, BarrierKind::Compute); // safe in-place: shortcut already consumed xBuf!
+    encodeConv3x3(eng, enc, xBuf, hConvBuf, nil, res.conv1, W, H, W, H, 1u, 0, 0, 0, 0, 0u, BarrierKind::Compute);
+    encodeGNFull(eng, enc, hConvBuf, hConvBuf, res.norm2, W, H, 1u, BarrierKind::Compute);
+    encodeConv3x3(eng, enc, hConvBuf, outResBuf, nil, res.conv2, W, H, W, H, 1u, 0, 0, 0, 0, 1u, trailingBarrier);
 }
 
 // 512 MiB exact 2-pass strip-tiled 1024x1024x128 same-channel ResNet (peak 316 MiB, 0.000000 seam error!)
@@ -609,33 +595,35 @@ void encodeResnet1024StripPass1(
     UpcelloMetal4EngineOpaque *eng,
     id<MTL4ComputeCommandEncoder> enc,
     id<MTLBuffer> xBuf,
-    const VaeResnetBinding &res
+    const VaeResnetBinding &res,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
     // 1. Exact global GN1 stats on xBuf -> vaeBufGNMean / vaeBufGNInvStd
-    encodeGNStatsPartial(eng, enc, xBuf, 1024u, 1024u, 128u, 0u, 0u);
-    encodeGNStatsFinalize(eng, enc, eng->vaeBufGNMean, eng->vaeBufGNInvStd, 64u);
+    encodeGNStatsPartial(eng, enc, xBuf, 1024u, 1024u, 128u, 0u, 0u, BarrierKind::Compute);
+    encodeGNStatsFinalize(eng, enc, eng->vaeBufGNMean, eng->vaeBufGNInvStd, 64u, BarrierKind::Compute);
 
     // 2. 16 x 64-row fixed-height (66-row zero-padded halo) strips -> exact global GN2 stats
     for (uint32_t s = 0; s < 16u; ++s) {
         const uint32_t y0 = s * 64u;
         const int32_t gY0 = static_cast<int32_t>(y0) - 1;
         encodeGatherStrip(eng, enc, xBuf, eng->vaeBufSave2Rows, eng->vaeResStripA,
-                          1024u, 1024u, 128u, y0, gY0, 66u, 0u);
+                          1024u, 1024u, 128u, y0, gY0, 66u, 0u, BarrierKind::Compute);
         encodeGNApply(eng, enc, eng->vaeResStripA, eng->vaeResStripA,
                       eng->vaeBufGNMean, eng->vaeBufGNInvStd, res.norm1,
-                      1024u, 66u, 1u, 0u, 0u, gY0, 1024);
+                      1024u, 66u, 1u, 0u, 0u, gY0, 1024, BarrierKind::Compute);
         encodeConv3x3(eng, enc, eng->vaeResStripA, eng->vaeResStripB, nil, res.conv1,
-                      1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 0u);
-        encodeGNStatsPartial(eng, enc, eng->vaeResStripB, 1024u, 64u, 128u, 0u, s * 4u);
+                      1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 0u, BarrierKind::Compute);
+        encodeGNStatsPartial(eng, enc, eng->vaeResStripB, 1024u, 64u, 128u, 0u, s * 4u, BarrierKind::Compute);
     }
-    encodeGNStatsFinalize(eng, enc, eng->vaeBufGNMean2, eng->vaeBufGNInvStd2, 64u);
+    encodeGNStatsFinalize(eng, enc, eng->vaeBufGNMean2, eng->vaeBufGNInvStd2, 64u, trailingBarrier);
 }
 
 void encodeResnet1024StripPass2(
     UpcelloMetal4EngineOpaque *eng,
     id<MTL4ComputeCommandEncoder> enc,
     id<MTLBuffer> xBuf,
-    const VaeResnetBinding &res
+    const VaeResnetBinding &res,
+    BarrierKind trailingBarrier = BarrierKind::Blit
 ) {
     const NSUInteger rowBytes = 1024u * 128u * sizeof(uint16_t);
     for (uint32_t s = 0; s < 16u; ++s) {
@@ -646,29 +634,38 @@ void encodeResnet1024StripPass2(
 
         // Gather fixed 68-row zero-padded halo x[y0-2..y1+2) preserving 2 pre-overwrite rows from vaeBufSave2Rows
         encodeGatherStrip(eng, enc, xBuf, eng->vaeBufSave2Rows, eng->vaeResStripA,
-                          1024u, 1024u, 128u, y0, xY0, 68u, (s > 0u) ? 2u : 0u);
-        encodeGNApply(eng, enc, eng->vaeResStripA, eng->vaeResStripA,
-                      eng->vaeBufGNMean, eng->vaeBufGNInvStd, res.norm1,
-                      1024u, 68u, 1u, 0u, 0u, xY0, 1024);
-        encodeConv3x3(eng, enc, eng->vaeResStripA, eng->vaeResStripB, nil, res.conv1,
-                      1024u, 68u, 1024u, 66u, 1u, 0, 1, 0, 0, 0u);
-        encodeGNApply(eng, enc, eng->vaeResStripB, eng->vaeResStripB,
-                      eng->vaeBufGNMean2, eng->vaeBufGNInvStd2, res.norm2,
-                      1024u, 66u, 1u, 0u, 0u, h1Y0, 1024);
-        // conv2 + residual xBuf[y0..y1] -> vaeResStripC[0..64)
-        encodeConv3x3(eng, enc, eng->vaeResStripB, eng->vaeResStripC, xBuf, res.conv2,
-                      1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, static_cast<int32_t>(y0), 2u);
+                          1024u, 1024u, 128u, y0, xY0, 68u, (s > 0u) ? 2u : 0u,
+                          (s < 15u) ? BarrierKind::Blit : BarrierKind::Compute);
 
-        // Save original x[y1 - 2 .. y1 - 1] before overwriting x[y0..y1]!
+        // Overlap saving original x[y1 - 2 .. y1 - 1] with GN1 -> conv1 -> GN2 -> conv2!
+        // Safe because gatherStrip already consumed vaeBufSave2Rows, and xBuf[y1-2..y1-1]
+        // stays read-only until copyStrip overwrites xBuf[y0..y1) after conv2's Blit barrier.
         if (s < 15u) {
             [enc copyFromBuffer:xBuf sourceOffset:(static_cast<NSUInteger>(y1 - 2u) * rowBytes)
                        toBuffer:eng->vaeBufSave2Rows destinationOffset:0 size:(2u * rowBytes)];
-            encodeBarrier(enc);
         }
+
+        encodeGNApply(eng, enc, eng->vaeResStripA, eng->vaeResStripA,
+                      eng->vaeBufGNMean, eng->vaeBufGNInvStd, res.norm1,
+                      1024u, 68u, 1u, 0u, 0u, xY0, 1024, BarrierKind::Compute);
+        encodeConv3x3(eng, enc, eng->vaeResStripA, eng->vaeResStripB, nil, res.conv1,
+                      1024u, 68u, 1024u, 66u, 1u, 0, 1, 0, 0, 0u, BarrierKind::Compute);
+        encodeGNApply(eng, enc, eng->vaeResStripB, eng->vaeResStripB,
+                      eng->vaeBufGNMean2, eng->vaeBufGNInvStd2, res.norm2,
+                      1024u, 66u, 1u, 0u, 0u, h1Y0, 1024, BarrierKind::Compute);
+        // conv2 + residual xBuf[y0..y1] -> vaeResStripC[0..64); Blit barrier drains BOTH conv2 & save2Rows!
+        encodeConv3x3(eng, enc, eng->vaeResStripB, eng->vaeResStripC, xBuf, res.conv2,
+                      1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, static_cast<int32_t>(y0), 2u, BarrierKind::Blit);
+
         [enc copyFromBuffer:eng->vaeResStripC sourceOffset:0
                    toBuffer:xBuf destinationOffset:(static_cast<NSUInteger>(y0) * rowBytes)
                        size:(64u * rowBytes)];
-        encodeBarrier(enc);
+        eng->cbNeedsEndTimestamp = true;
+        if (s < 15u) {
+            encodeBlitBarrier(enc);
+        } else {
+            encodeBarrierKind(enc, trailingBarrier);
+        }
     }
 }
 
@@ -676,17 +673,19 @@ void encodeMidAttention(
     UpcelloMetal4EngineOpaque *eng,
     id<MTL4ComputeCommandEncoder> enc,
     id<MTLBuffer> xBuf,
-    const VaeMidAttnBinding &attn
+    const VaeMidAttnBinding &attn,
+    BarrierKind trailingBarrier = BarrierKind::Compute
 ) {
     NSError *err = nil;
     // 1. GroupNorm (no SiLU!) xBuf [0..16] -> vaeMidNorm [16..32]
-    encodeGNFull(eng, enc, xBuf, eng->vaeMidNorm, attn.groupNorm, 128u, 128u, 0u);
+    encodeGNFull(eng, enc, xBuf, eng->vaeMidNorm, attn.groupNorm, 128u, 128u, 0u, BarrierKind::Compute);
 
     // 2. Fused QKV Linear [16384, 512] x [1536, 512]^T -> vaeMidQKV [32..80]
-    const uint32_t midBucket = vaeBucket(eng, UPCELLO_PROF_VAE_ENC_MID_ATTN, UPCELLO_PROF_VAE_DEC_MID_ATTN);
+    const uint32_t midLinearBucket = vaeBucket(eng, UPCELLO_PROF_VAE_ENC_MID_LINEAR, UPCELLO_PROF_VAE_DEC_MID_LINEAR);
+    const uint32_t midFlashBucket  = vaeBucket(eng, UPCELLO_PROF_VAE_ENC_MID_FLASH_ATTN, UPCELLO_PROF_VAE_DEC_MID_FLASH_ATTN);
     id<MTLTensor> tNorm = getOrRegisterTensor2D(eng, eng->vaeMidNorm, 512u, 16384u, &err);
     {
-        ScopedGpuProfile _prof(eng, enc, midBucket);
+        ScopedGpuProfile _prof(eng, enc, midLinearBucket, BarrierKind::Compute);
         VaeMatmulParams p{16384u, 1536u, 0u, 0u};
         uint64_t pGPU = pushVaeParam(eng, p);
         [eng->argTable setResource:tNorm.gpuResourceID atBufferIndex:0];
@@ -695,27 +694,23 @@ void encodeMidAttention(
         [eng->argTable setAddress:(eng->mmapBuf.gpuAddress + attn.qkvBiasOffset) atIndex:3];
         [eng->argTable setAddress:pGPU atIndex:4];
         [enc setComputePipelineState:eng->psoVaeLinear];
-        [enc setArgumentTable:eng->argTable];
         [enc dispatchThreadgroups:MTLSizeMake(1536u / 64u, 16384u / 64u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
     }
-    encodeBarrier(enc);
 
     // 3. Split QKV -> Q [80..96], K [96..112], V [112..128]
     {
-        ScopedGpuProfile _prof(eng, enc, midBucket);
+        ScopedGpuProfile _prof(eng, enc, midLinearBucket, BarrierKind::Compute);
         [eng->argTable setAddress:eng->vaeMidQKV.gpuAddress atIndex:0];
         [eng->argTable setAddress:eng->vaeMidQ.gpuAddress atIndex:1];
         [eng->argTable setAddress:eng->vaeMidK.gpuAddress atIndex:2];
         [eng->argTable setAddress:eng->vaeMidV.gpuAddress atIndex:3];
         [enc setComputePipelineState:eng->psoVaeSplitQKV512];
-        [enc setArgumentTable:eng->argTable];
         [enc dispatchThreadgroups:MTLSizeMake(512u / 32u, 16384u / 8u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
     }
-    encodeBarrier(enc);
 
     // 4. FlashAttention (H=1, D=512, S=16384) -> vaeMidOut [128..144]
     {
-        ScopedGpuProfile _prof(eng, enc, midBucket);
+        ScopedGpuProfile _prof(eng, enc, midFlashBucket, BarrierKind::Compute);
         id<MTLTensor> tQ = getOrRegisterTensor2D(eng, eng->vaeMidQ, 512u, 16384u, &err);
         id<MTLTensor> tK = getOrRegisterTensor2D(eng, eng->vaeMidK, 512u, 16384u, &err);
         id<MTLTensor> tV = getOrRegisterTensor2D(eng, eng->vaeMidV, 512u, 16384u, &err);
@@ -724,14 +719,12 @@ void encodeMidAttention(
         [eng->argTable setResource:tV.gpuResourceID atBufferIndex:2];
         [eng->argTable setAddress:eng->vaeMidOut.gpuAddress atIndex:3];
         [enc setComputePipelineState:eng->psoVaeMidFlashAttn];
-        [enc setArgumentTable:eng->argTable];
         [enc dispatchThreadgroups:MTLSizeMake(16384u / 64u, 4u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
     }
-    encodeBarrier(enc);
 
     // 5. to_out.0 Linear + In-Place Residual Add into xBuf [0..16]
     {
-        ScopedGpuProfile _prof(eng, enc, midBucket);
+        ScopedGpuProfile _prof(eng, enc, midLinearBucket, trailingBarrier);
         id<MTLTensor> tOut = getOrRegisterTensor2D(eng, eng->vaeMidOut, 512u, 16384u, &err);
         VaeMatmulParams p{16384u, 512u, 1u, 0u};
         uint64_t pGPU = pushVaeParam(eng, p);
@@ -741,10 +734,8 @@ void encodeMidAttention(
         [eng->argTable setAddress:(eng->mmapBuf.gpuAddress + attn.outBiasOffset) atIndex:3];
         [eng->argTable setAddress:pGPU atIndex:4];
         [enc setComputePipelineState:eng->psoVaeLinear];
-        [enc setArgumentTable:eng->argTable];
         [enc dispatchThreadgroups:MTLSizeMake(512u / 64u, 16384u / 64u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
     }
-    encodeBarrier(enc);
 }
 
 bool snapshotMid128x512NCHW(UpcelloMetal4EngineOpaque *eng, id<MTLBuffer> nhwcBuf, float *dstNCHW, NSString **outErr) {
@@ -766,7 +757,6 @@ bool snapshotMid128x512NCHW(UpcelloMetal4EngineOpaque *eng, id<MTLBuffer> nhwcBu
     }
     [eng->allocator reset];
     [eng->cmdBuf beginCommandBufferWithAllocator:eng->allocator];
-    [eng->cmdBuf useResidencySet:eng->arenaResidencySet];
     id<MTL4ComputeCommandEncoder> enc = [eng->cmdBuf computeCommandEncoder];
     [enc copyFromBuffer:nhwcBuf sourceOffset:0 toBuffer:eng->bufDiagShared destinationOffset:0 size:bytes];
     [enc endEncoding];
@@ -791,53 +781,46 @@ bool snapshotMid128x512NCHW(UpcelloMetal4EngineOpaque *eng, id<MTLBuffer> nhwcBu
 
 namespace upcello {
 
-bool initVAE(
+void collectVAEPSOs(
     UpcelloMetal4EngineOpaque *eng,
-    const char *vaeMslSourceUTF8,
+    id<MTLLibrary> vaeLib,
+    std::vector<PSOBatchItem> &outBatch
+) {
+    auto add = [&](NSString *fnName, NSUInteger reqThreads, __strong id<MTLComputePipelineState> *slot) {
+        outBatch.push_back(PSOBatchItem{vaeLib, fnName, reqThreads, true, slot});
+    };
+
+    add(@"vae_rgb_nchw_to_nhwc_bf16",    0,   &eng->psoVaeRgbToNhwc);
+    add(@"vae_conv3x3_in3",              0,   &eng->psoVaeConv3x3In3);
+    add(@"vae_encoder_conv_out_16",      0,   &eng->psoVaeEncConvOut16);
+    add(@"vae_decoder_conv_out_rgb",     0,   &eng->psoVaeDecConvOutRgb);
+    add(@"vae_gn_stats_partial",         0,   &eng->psoVaeGNPartial);
+    add(@"vae_gn_stats_finalize",        0,   &eng->psoVaeGNFinalize);
+    add(@"vae_gn_apply",                 0,   &eng->psoVaeGNApply);
+    add(@"vae_conv3x3_s1_128x128",       128, &eng->psoVaeConvS1_128);
+    add(@"vae_conv3x3_s1_256x256",       128, &eng->psoVaeConvS1_256);
+    add(@"vae_conv3x3_s1_512x512",       128, &eng->psoVaeConvS1_512);
+    add(@"vae_conv3x3_s1_1024x1024",     128, &eng->psoVaeConvS1_1024);
+    add(@"vae_conv3x3_s1_512x130",       128, &eng->psoVaeConvS1_512x130);
+    add(@"vae_conv3x3_s1_1024x68",       128, &eng->psoVaeConvS1_1024x68);
+    add(@"vae_conv3x3_s1_1024x66",       128, &eng->psoVaeConvS1_1024x66);
+    add(@"vae_conv3x3_s2_256x256",       128, &eng->psoVaeConvS2_256);
+    add(@"vae_conv3x3_s2_512x512",       128, &eng->psoVaeConvS2_512);
+    add(@"vae_conv3x3_s2_1024x1024",     128, &eng->psoVaeConvS2_1024);
+    add(@"vae_conv1x1_hwio_bf16",        128, &eng->psoVaeConv1x1);
+    add(@"vae_linear_bf16",              128, &eng->psoVaeLinear);
+    add(@"vae_upsample_nearest_2x",      0,   &eng->psoVaeUpsample2x);
+    add(@"vae_gather_strip_with_saved",  0,   &eng->psoVaeGatherStrip);
+    add(@"vae_split_qkv_512",            0,   &eng->psoVaeSplitQKV512);
+    add(@"vae_mid_flash_attention_d512", 128, &eng->psoVaeMidFlashAttn);
+}
+
+bool initVAEWeightsAndHeap(
+    UpcelloMetal4EngineOpaque *eng,
     NSDictionary<NSString *, NSDictionary *> *tensorMap,
     NSError **outError
 ) {
-    // 1. Compile VAE MSL 4.1 PSOs via shared MTL4Archive-backed cache
-    __strong id<MTLLibrary> vaeLib = nil;
-    auto makePSO = [&](NSString *fnName, NSUInteger reqThreads, NSError **errOut) -> id<MTLComputePipelineState> {
-        return compileCachedPSO(eng, vaeLib, vaeMslSourceUTF8, fnName, reqThreads, errOut);
-    };
-
-    eng->psoVaeRgbToNhwc    = makePSO(@"vae_rgb_nchw_to_nhwc_bf16", 0, outError);
-    eng->psoVaeConv3x3In3   = makePSO(@"vae_conv3x3_in3", 0, outError);
-    eng->psoVaeEncConvOut16 = makePSO(@"vae_encoder_conv_out_16", 0, outError);
-    eng->psoVaeDecConvOutRgb = makePSO(@"vae_decoder_conv_out_rgb", 0, outError);
-    eng->psoVaeGNPartial    = makePSO(@"vae_gn_stats_partial", 0, outError);
-    eng->psoVaeGNFinalize   = makePSO(@"vae_gn_stats_finalize", 0, outError);
-    eng->psoVaeGNApply      = makePSO(@"vae_gn_apply", 0, outError);
-    eng->psoVaeConvS1_128     = makePSO(@"vae_conv3x3_s1_128x128", 128, outError);
-    eng->psoVaeConvS1_256     = makePSO(@"vae_conv3x3_s1_256x256", 128, outError);
-    eng->psoVaeConvS1_512     = makePSO(@"vae_conv3x3_s1_512x512", 128, outError);
-    eng->psoVaeConvS1_1024    = makePSO(@"vae_conv3x3_s1_1024x1024", 128, outError);
-    eng->psoVaeConvS1_512x130 = makePSO(@"vae_conv3x3_s1_512x130", 128, outError);
-    eng->psoVaeConvS1_1024x68 = makePSO(@"vae_conv3x3_s1_1024x68", 128, outError);
-    eng->psoVaeConvS1_1024x66 = makePSO(@"vae_conv3x3_s1_1024x66", 128, outError);
-    eng->psoVaeConvS2_256     = makePSO(@"vae_conv3x3_s2_256x256", 128, outError);
-    eng->psoVaeConvS2_512     = makePSO(@"vae_conv3x3_s2_512x512", 128, outError);
-    eng->psoVaeConvS2_1024    = makePSO(@"vae_conv3x3_s2_1024x1024", 128, outError);
-    eng->psoVaeConv1x1        = makePSO(@"vae_conv1x1_hwio_bf16", 128, outError);
-    eng->psoVaeLinear         = makePSO(@"vae_linear_bf16", 128, outError);
-    eng->psoVaeUpsample2x     = makePSO(@"vae_upsample_nearest_2x", 0, outError);
-    eng->psoVaeGatherStrip    = makePSO(@"vae_gather_strip_with_saved", 0, outError);
-    eng->psoVaeSplitQKV512    = makePSO(@"vae_split_qkv_512", 0, outError);
-    eng->psoVaeMidFlashAttn   = makePSO(@"vae_mid_flash_attention_d512", 128, outError);
-
-    if (!eng->psoVaeRgbToNhwc || !eng->psoVaeConv3x3In3 || !eng->psoVaeEncConvOut16 || !eng->psoVaeDecConvOutRgb ||
-        !eng->psoVaeGNPartial || !eng->psoVaeGNFinalize || !eng->psoVaeGNApply ||
-        !eng->psoVaeConvS1_128 || !eng->psoVaeConvS1_256 || !eng->psoVaeConvS1_512 || !eng->psoVaeConvS1_1024 ||
-        !eng->psoVaeConvS1_512x130 || !eng->psoVaeConvS1_1024x68 || !eng->psoVaeConvS1_1024x66 ||
-        !eng->psoVaeConvS2_256 || !eng->psoVaeConvS2_512 || !eng->psoVaeConvS2_1024 ||
-        !eng->psoVaeConv1x1 || !eng->psoVaeLinear || !eng->psoVaeUpsample2x ||
-        !eng->psoVaeGatherStrip || !eng->psoVaeSplitQKV512 || !eng->psoVaeMidFlashAttn) {
-        return false;
-    }
-
-    // 2. Bind all Encoder & Decoder weights zero-copy from UPCM mmapBuf
+    // 1. Bind all Encoder & Decoder weights zero-copy from UPCM mmapBuf
     if (!bindConv3x3(eng, tensorMap, @"vae.encoder.conv_in", false, eng->vaeEnc.convIn, outError)) return false;
     for (int d = 0; d < 4; ++d) {
         for (int r = 0; r < 2; ++r) {
@@ -1055,9 +1038,8 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
             engine->vaeParamCursor = 0u;
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
-            [engine->cmdBuf useResidencySet:engine->weightResidencySet];
-            [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
             id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            [enc setArgumentTable:engine->argTable];
             beginCBProfile(engine, enc);
             work(enc);
             endCBProfile(engine, enc);
@@ -1074,20 +1056,18 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
         if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
             // rgb -> vaeBuf2_128M [256..262 MiB]
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB, BarrierKind::Compute);
                 VaeRgbParams p{1024u, 1024u};
                 uint64_t pGPU = pushVaeParam(engine, p);
                 [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:0];
                 [engine->argTable setAddress:engine->vaeBuf2_128M.gpuAddress atIndex:1];
                 [engine->argTable setAddress:pGPU atIndex:2];
                 [enc setComputePipelineState:engine->psoVaeRgbToNhwc];
-                [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(1024u / 16u, 1024u / 16u, 1u) threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
             }
-            encodeBarrier(enc);
-            // conv_in: vaeBuf2_128M -> vaeBuf0_256M [0..256 MiB]
+            // conv_in: vaeBuf2_128M -> vaeBuf0_256M [0..256 MiB]; alias transition for vaeBuf2_128M -> vaeBuf1_256M/vaeResStripA
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB, BarrierKind::AliasCompute);
                 VaeSmallConvParams p{1024u, 1024u, 3u, 128u, 1.0f, 0u};
                 uint64_t pGPU = pushVaeParam(engine, p);
                 [engine->argTable setAddress:engine->vaeBuf2_128M.gpuAddress atIndex:0];
@@ -1096,16 +1076,14 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
                 [engine->argTable setAddress:engine->vaeBuf0_256M.gpuAddress atIndex:3];
                 [engine->argTable setAddress:pGPU atIndex:4];
                 [enc setComputePipelineState:engine->psoVaeConv3x3In3];
-                [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(1024u / 8u, 1024u / 8u, 128u / 16u) threadsPerThreadgroup:MTLSizeMake(8u, 8u, 4u)];
             }
-            encodeBarrier(enc, true);
             if (!useStrip) {
-                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeEnc.downRes[0][0], 1024u, 1024u);
-                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeEnc.downRes[0][1], 1024u, 1024u);
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeEnc.downRes[0][0], 1024u, 1024u, BarrierKind::Compute);
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeEnc.downRes[0][1], 1024u, 1024u, BarrierKind::None);
             } else {
-                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][0]);
-                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][0]);
+                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][0], BarrierKind::Compute);
+                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][0], BarrierKind::None);
             }
         })) {
             copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Enc CB0 failed: %@", errText]);
@@ -1114,8 +1092,8 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
 
         if (useStrip) {
             if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
-                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][1]);
-                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][1]);
+                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][1], BarrierKind::Compute);
+                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][1], BarrierKind::None);
             })) {
                 copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Enc CB0b failed: %@", errText]);
                 return report;
@@ -1125,38 +1103,37 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
         // CB1: down0.ds -> down1 -> down2 -> down3 -> mid_block.res0 + mid_block.attn
         if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
             // down_blocks.0.downsamplers.0: 1024x1024x128 [0..256] -> 512x512x128 [256..320] (asym pad 0,1,0,1 -> off=+1,+1!)
+            // Alias transition: vaeBuf0_256M [0..256) -> vaeBuf0_128M [0..128) & vaeBuf1_128M [128..256)
             encodeConv3x3(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf2_128M, nil, engine->vaeEnc.downSamplers[0],
-                          1024u, 1024u, 512u, 512u, 2u, 1, 1, 0, 0, 0u);
-            encodeBarrier(enc, true);
+                          1024u, 1024u, 512u, 512u, 2u, 1, 1, 0, 0, 0u, BarrierKind::AliasCompute);
 
             // down_blocks.1: 512x512x128 [256..320] -> 512x512x256 [0..128]
-            encodeResnetShortcutFull(engine, enc, engine->vaeBuf2_128M, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeEnc.downRes[1][0], 512u, 512u);
-            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeEnc.downRes[1][1], 512u, 512u);
-            encodeBarrier(enc, true); // Aliasing transition: vaeBuf1_128M [128..256) -> vaeBuf3_64M [128..192)
+            // Alias transition at end: vaeBuf1_128M [128..256) -> vaeBuf3_64M [128..192)
+            encodeResnetShortcutFull(engine, enc, engine->vaeBuf2_128M, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeEnc.downRes[1][0], 512u, 512u, BarrierKind::Compute);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeEnc.downRes[1][1], 512u, 512u, BarrierKind::AliasCompute);
 
             // down_blocks.1.downsamplers.0: 512x512x256 [0..128] -> 256x256x256 [128..160]
+            // Alias transition: vaeBuf0_128M [0..128) -> vaeBuf0_64M [0..64) & vaeBuf2_64M [64..128)
             encodeConv3x3(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf3_64M, nil, engine->vaeEnc.downSamplers[1],
-                          512u, 512u, 256u, 256u, 2u, 1, 1, 0, 0, 0u);
-            encodeBarrier(enc, true);
+                          512u, 512u, 256u, 256u, 2u, 1, 1, 0, 0, 0u, BarrierKind::AliasCompute);
 
             // down_blocks.2: 256x256x256 [128..160] -> 256x256x512 [0..64]
-            encodeResnetShortcutFull(engine, enc, engine->vaeBuf3_64M, engine->vaeBuf0_64M, engine->vaeBuf2_64M, engine->vaeEnc.downRes[2][0], 256u, 256u);
-            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_64M, engine->vaeBuf2_64M, engine->vaeBuf3_64M, engine->vaeEnc.downRes[2][1], 256u, 256u);
+            encodeResnetShortcutFull(engine, enc, engine->vaeBuf3_64M, engine->vaeBuf0_64M, engine->vaeBuf2_64M, engine->vaeEnc.downRes[2][0], 256u, 256u, BarrierKind::Compute);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_64M, engine->vaeBuf2_64M, engine->vaeBuf3_64M, engine->vaeEnc.downRes[2][1], 256u, 256u, BarrierKind::Compute);
 
-            // down_blocks.2.downsamplers.0: 256x256x512 [0..64] -> 128x128x512 [64..80], then blit to vaeBuf0_16M [0..16]
+            // down_blocks.2.downsamplers.0: 256x256x512 [0..64] -> 128x128x512 [64..80], then blit to aliased vaeBuf0_16M [0..16]
             encodeConv3x3(engine, enc, engine->vaeBuf0_64M, engine->vaeBuf2_64M, nil, engine->vaeEnc.downSamplers[2],
-                          256u, 256u, 128u, 128u, 2u, 1, 1, 0, 0, 0u);
-            encodeBarrier(enc, true);
+                          256u, 256u, 128u, 128u, 2u, 1, 1, 0, 0, 0u, BarrierKind::AliasBlit);
             [enc copyFromBuffer:engine->vaeBuf2_64M sourceOffset:0 toBuffer:engine->vaeBuf0_16M destinationOffset:0 size:(16u * 1024u * 1024u)];
-            encodeBarrier(enc, true);
+            encodeAliasBarrier(enc, true);
 
             // down_blocks.3: 128x128x512 [0..16]
-            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.downRes[3][0], 128u, 128u);
-            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.downRes[3][1], 128u, 128u);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.downRes[3][0], 128u, 128u, BarrierKind::Compute);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.downRes[3][1], 128u, 128u, BarrierKind::Compute);
 
             // mid_block.res0 + mid_block.attentions.0
-            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.midRes[0], 128u, 128u);
-            encodeMidAttention(engine, enc, engine->vaeBuf0_16M, engine->vaeEnc.midAttn);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.midRes[0], 128u, 128u, BarrierKind::Compute);
+            encodeMidAttention(engine, enc, engine->vaeBuf0_16M, engine->vaeEnc.midAttn, BarrierKind::None);
         })) {
             copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Enc CB1 failed: %@", errText]);
             return report;
@@ -1171,11 +1148,11 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
 
         // CB2: mid_block.res1 + conv_norm_out + conv_out (512->16 * 0.3611 -> bufZLqShared)
         if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
-            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.midRes[1], 128u, 128u);
-            encodeGNFull(engine, enc, engine->vaeBuf0_16M, engine->vaeBuf0_16M, engine->vaeEnc.convNormOut, 128u, 128u, 1u);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.midRes[1], 128u, 128u, BarrierKind::Compute);
+            encodeGNFull(engine, enc, engine->vaeBuf0_16M, engine->vaeBuf0_16M, engine->vaeEnc.convNormOut, 128u, 128u, 1u, BarrierKind::Compute);
 
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB, BarrierKind::None);
                 VaeSmallConvParams p{128u, 128u, 512u, 16u, kVAEScalingFactor, 0u};
                 uint64_t pGPU = pushVaeParam(engine, p);
                 [engine->argTable setAddress:engine->vaeBuf0_16M.gpuAddress atIndex:0];
@@ -1184,7 +1161,6 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
                 [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:3];
                 [engine->argTable setAddress:pGPU atIndex:4];
                 [enc setComputePipelineState:engine->psoVaeEncConvOut16];
-                [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(128u, 128u, 16u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
             }
         })) {
@@ -1261,7 +1237,6 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             [tmpRS commit];
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
-            [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
             [engine->cmdBuf useResidencySet:tmpRS];
             id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
             [enc copyFromBuffer:tmpStage sourceOffset:0 toBuffer:engine->vaeBufDecIn destinationOffset:0 size:decInBytes];
@@ -1281,9 +1256,8 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             engine->vaeParamCursor = 0u;
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
-            [engine->cmdBuf useResidencySet:engine->weightResidencySet];
-            [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
             id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            [enc setArgumentTable:engine->argTable];
             beginCBProfile(engine, enc);
             work(enc);
             endCBProfile(engine, enc);
@@ -1299,9 +1273,9 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
         // CB0: conv_in (16->512) + mid_block.res0 + mid_block.attn
         if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
             encodeConv3x3(engine, enc, engine->vaeBufDecIn, engine->vaeBuf0_16M, nil, engine->vaeDec.convIn,
-                          128u, 128u, 128u, 128u, 1u, 0, 0, 0, 0, 0u);
-            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeDec.midRes[0], 128u, 128u);
-            encodeMidAttention(engine, enc, engine->vaeBuf0_16M, engine->vaeDec.midAttn);
+                          128u, 128u, 128u, 128u, 1u, 0, 0, 0, 0, 0u, BarrierKind::Compute);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeDec.midRes[0], 128u, 128u, BarrierKind::Compute);
+            encodeMidAttention(engine, enc, engine->vaeBuf0_16M, engine->vaeDec.midAttn, BarrierKind::None);
         })) {
             copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB0 failed: %@", errText]);
             return report;
@@ -1316,39 +1290,36 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
 
         // CB1: mid_block.res1 + up_blocks.0 + up_blocks.1 + up_blocks.2 (ends with Y_512 at vaeBuf0_128M [0..128 MiB])
         if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
-            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeDec.midRes[1], 128u, 128u);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeDec.midRes[1], 128u, 128u, BarrierKind::Compute);
 
             // up_blocks.0: 3x 128x128x512 + upsample -> 256x256x512 [0..64]
             for (int r = 0; r < 3; ++r) {
-                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeDec.upRes[0][r], 128u, 128u);
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeDec.upRes[0][r], 128u, 128u,
+                                       (r == 2) ? BarrierKind::AliasCompute : BarrierKind::Compute);
             }
-            encodeBarrier(enc, true);
-            encodeUpsample2x(engine, enc, engine->vaeBuf0_16M, engine->vaeBuf2_64M, 128u, 128u, 512u, 0u, 256u);
-            encodeBarrier(enc, true);
+            encodeUpsample2x(engine, enc, engine->vaeBuf0_16M, engine->vaeBuf2_64M, 128u, 128u, 512u, 0u, 256u, BarrierKind::AliasCompute);
             encodeConv3x3(engine, enc, engine->vaeBuf2_64M, engine->vaeBuf0_64M, nil, engine->vaeDec.upSamplers[0],
-                          256u, 256u, 256u, 256u, 1u, 0, 0, 0, 0, 0u);
-            encodeBarrier(enc, true);
+                          256u, 256u, 256u, 256u, 1u, 0, 0, 0, 0, 0u, BarrierKind::AliasCompute);
 
             // up_blocks.1: 3x 256x256x512 [0..64] + 4x128-row strip upsample -> 512x512x512 [256..512] (0% conv recompute!)
             for (int r = 0; r < 3; ++r) {
-                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_64M, engine->vaeBuf2_64M, engine->vaeBuf3_64M, engine->vaeDec.upRes[1][r], 256u, 256u);
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_64M, engine->vaeBuf2_64M, engine->vaeBuf3_64M, engine->vaeDec.upRes[1][r], 256u, 256u,
+                                       (r == 2) ? BarrierKind::AliasCompute : BarrierKind::Compute);
             }
-            encodeBarrier(enc, true);
             for (uint32_t s = 0; s < 4u; ++s) {
                 const uint32_t y0 = s * 128u;
                 const int32_t u0 = static_cast<int32_t>(y0) - 1;
-                encodeUpsample2x(engine, enc, engine->vaeBuf0_64M, engine->vaeUp1Strip, 256u, 256u, 512u, u0, 130u);
+                encodeUpsample2x(engine, enc, engine->vaeBuf0_64M, engine->vaeUp1Strip, 256u, 256u, 512u, u0, 130u, BarrierKind::Compute);
                 encodeConv3x3(engine, enc, engine->vaeUp1Strip, engine->vaeBuf1_256M, nil, engine->vaeDec.upSamplers[1],
-                              512u, 130u, 512u, 128u, 1u, 0, 1, static_cast<int32_t>(y0), 0, 0u);
+                              512u, 130u, 512u, 128u, 1u, 0, 1, static_cast<int32_t>(y0), 0, 0u,
+                              (s == 3u) ? BarrierKind::AliasCompute : BarrierKind::Compute);
             }
-            encodeBarrier(enc, true);
 
             // up_blocks.2: res0 (512->256) [256..512] -> [0..128], then res1..2 (256->256) at [0..128]
-            encodeResnetShortcutFull(engine, enc, engine->vaeBuf1_256M, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeDec.upRes[2][0], 512u, 512u);
-            encodeBarrier(enc, true); // Aliasing transition: vaeBuf1_256M [256..512) -> vaeBuf2_128M [256..384)
-            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeDec.upRes[2][1], 512u, 512u);
-            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeDec.upRes[2][2], 512u, 512u);
-            encodeBarrier(enc, true);
+            // Alias transition after res0: vaeBuf1_256M [256..512) -> vaeBuf2_128M [256..384)
+            encodeResnetShortcutFull(engine, enc, engine->vaeBuf1_256M, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeDec.upRes[2][0], 512u, 512u, BarrierKind::AliasCompute);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeDec.upRes[2][1], 512u, 512u, BarrierKind::Compute);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeDec.upRes[2][2], 512u, 512u, BarrierKind::None);
         })) {
             copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB1 failed: %@", errText]);
             return report;
@@ -1365,35 +1336,36 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             for (uint32_t s = 0; s < 16u; ++s) {
                 const uint32_t y0 = s * 64u;
                 const int32_t u0 = static_cast<int32_t>(y0) - 1;
-                encodeUpsample2x(engine, enc, engine->vaeBuf0_128M, engine->vaeStrip384, 512u, 512u, 256u, u0, 66u);
+                encodeUpsample2x(engine, enc, engine->vaeBuf0_128M, engine->vaeStrip384, 512u, 512u, 256u, u0, 66u, BarrierKind::Compute);
                 encodeConv3x3(engine, enc, engine->vaeStrip384, engine->vaeStrip420, nil, up2Conv,
-                              1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 0u);
-                encodeGNStatsPartial(engine, enc, engine->vaeStrip420, 1024u, 64u, 256u, 0u, s * 4u);
+                              1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 0u, BarrierKind::Compute);
+                encodeGNStatsPartial(engine, enc, engine->vaeStrip420, 1024u, 64u, 256u, 0u, s * 4u, BarrierKind::Compute);
             }
-            encodeGNStatsFinalize(engine, enc, engine->vaeBufGNMean, engine->vaeBufGNInvStd, 64u);
+            encodeGNStatsFinalize(engine, enc, engine->vaeBufGNMean, engine->vaeBufGNInvStd, 64u, BarrierKind::None);
         })) {
             copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB2a (up2/up3 Pass1) failed: %@", errText]);
             return report;
         }
 
         if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
-            // Pass 2: Materialize H0_1 [1024, 1024, 128] in vaeBuf1_256M_off128 + exact global GN2 stats
+            // Pass 2: Materialize H0_1 [1024, 1024, 128] in vaeBuf1_256M_off128, then compute exact global GN2 stats in ONE dispatch!
             for (uint32_t s = 0; s < 16u; ++s) {
                 const uint32_t y0 = s * 64u;
                 const int32_t t0 = static_cast<int32_t>(y0) - 1;
                 const int32_t u0 = static_cast<int32_t>(y0) - 2;
 
-                encodeUpsample2x(engine, enc, engine->vaeBuf0_128M, engine->vaeStrip384, 512u, 512u, 256u, u0, 68u);
+                encodeUpsample2x(engine, enc, engine->vaeBuf0_128M, engine->vaeStrip384, 512u, 512u, 256u, u0, 68u, BarrierKind::Compute);
                 encodeConv3x3(engine, enc, engine->vaeStrip384, engine->vaeStrip420, nil, up2Conv,
-                              1024u, 68u, 1024u, 66u, 1u, 0, 1, 0, 0, 0u);
+                              1024u, 68u, 1024u, 66u, 1u, 0, 1, 0, 0, 0u, BarrierKind::Compute);
                 encodeGNApply(engine, enc, engine->vaeStrip420, engine->vaeStrip420,
                               engine->vaeBufGNMean, engine->vaeBufGNInvStd, up3Res0.norm1,
-                              1024u, 66u, 1u, 0u, 0u, t0, 1024);
+                              1024u, 66u, 1u, 0u, 0u, t0, 1024, BarrierKind::Compute);
                 encodeConv3x3(engine, enc, engine->vaeStrip420, engine->vaeBuf1_256M_off128, nil, up3Res0.conv1,
-                              1024u, 66u, 1024u, 64u, 1u, 0, 1, static_cast<int32_t>(y0), 0, 0u);
-                encodeGNStatsPartial(engine, enc, engine->vaeBuf1_256M_off128, 1024u, 64u, 128u, y0, s * 4u);
+                              1024u, 66u, 1024u, 64u, 1u, 0, 1, static_cast<int32_t>(y0), 0, 0u, BarrierKind::Compute);
             }
-            encodeGNStatsFinalize(engine, enc, engine->vaeBufGNMean2, engine->vaeBufGNInvStd2, 64u);
+            // Bit-exact 1-dispatch full-tensor GN2 stats across all 1024 rows of H0_1 (replaces 16 serial 64-row dispatches!)
+            encodeGNStatsPartial(engine, enc, engine->vaeBuf1_256M_off128, 1024u, 1024u, 128u, 0u, 0u, BarrierKind::Compute);
+            encodeGNStatsFinalize(engine, enc, engine->vaeBufGNMean2, engine->vaeBufGNInvStd2, 64u, BarrierKind::None);
         })) {
             copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB2b (up2/up3 Pass2) failed: %@", errText]);
             return report;
@@ -1403,7 +1375,8 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
         if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
             // Apply GN2 + SiLU in-place across all 1024 rows of H0_1
             encodeGNApply(engine, enc, engine->vaeBuf1_256M_off128, engine->vaeBuf1_256M_off128,
-                          engine->vaeBufGNMean2, engine->vaeBufGNInvStd2, up3Res0.norm2, 1024u, 1024u, 1u);
+                          engine->vaeBufGNMean2, engine->vaeBufGNInvStd2, up3Res0.norm2, 1024u, 1024u, 1u,
+                          0u, 0u, 0, 0, BarrierKind::Compute);
 
             const NSUInteger rowBytes128 = 1024u * 128u * sizeof(uint16_t);
             for (uint32_t s = 0; s < 16u; ++s) {
@@ -1411,39 +1384,46 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
                 const uint32_t y1 = y0 + 64u;
                 const int32_t u0 = static_cast<int32_t>(y0) - 1;
 
-                // Recompute T0[y0..y1] -> shortcut 1x1 into vaeStrip476 [64, 1024, 128]
-                encodeUpsample2x(engine, enc, engine->vaeBuf0_128M, engine->vaeStrip384, 512u, 512u, 256u, u0, 66u);
-                encodeConv3x3(engine, enc, engine->vaeStrip384, engine->vaeStrip420, nil, up2Conv,
-                              1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 0u);
-                encodeConv1x1(engine, enc, engine->vaeStrip420, engine->vaeStrip476, up3Res0.shortcut, 64u * 1024u, 0u);
-
-                // Gather fixed 66-row zero-padded H0_1_act[y0-1..y1+1) with 1 saved boundary row -> conv2 (+ in-place into vaeStrip476!)
+                // Disjoint paths: gatherStrip (H0_1 + save2Rows -> vaeStrip456) and upsample2x (Y_512 -> vaeStrip384)
+                // run concurrently and drain together on one barrier!
                 encodeGatherStrip(engine, enc, engine->vaeBuf1_256M_off128, engine->vaeBufSave2Rows, engine->vaeStrip456,
-                                  1024u, 1024u, 128u, y0, u0, 66u, (s > 0u) ? 1u : 0u);
-                encodeConv3x3(engine, enc, engine->vaeStrip456, engine->vaeStrip476, nil, up3Res0.conv2,
-                              1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 1u);
+                                  1024u, 1024u, 128u, y0, u0, 66u, (s > 0u) ? 1u : 0u, BarrierKind::None);
+                encodeUpsample2x(engine, enc, engine->vaeBuf0_128M, engine->vaeStrip384, 512u, 512u, 256u, u0, 66u,
+                                 (s < 15u) ? BarrierKind::Blit : BarrierKind::Compute);
 
-                // Save H0_1_act[y1 - 1] before overwriting strip s in H0_1
+                // Overlap saving H0_1_act[y1 - 1] with up2Conv -> shortcut -> conv2!
                 if (s < 15u) {
                     [enc copyFromBuffer:engine->vaeBuf1_256M_off128 sourceOffset:(static_cast<NSUInteger>(y1 - 1u) * rowBytes128)
                                toBuffer:engine->vaeBufSave2Rows destinationOffset:0 size:rowBytes128];
-                    encodeBarrier(enc);
                 }
+
+                // Recompute T0[y0..y1] -> shortcut 1x1 into vaeStrip476 [64, 1024, 128], then conv2 (+ into vaeStrip476!)
+                encodeConv3x3(engine, enc, engine->vaeStrip384, engine->vaeStrip420, nil, up2Conv,
+                              1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 0u, BarrierKind::Compute);
+                encodeConv1x1(engine, enc, engine->vaeStrip420, engine->vaeStrip476, up3Res0.shortcut, 64u * 1024u, 0u, BarrierKind::Compute);
+                // Blit barrier drains BOTH conv2 & save1Row before copyStrip overwrites H0_1[y0..y1)!
+                encodeConv3x3(engine, enc, engine->vaeStrip456, engine->vaeStrip476, nil, up3Res0.conv2,
+                              1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 1u, BarrierKind::Blit);
+
                 [enc copyFromBuffer:engine->vaeStrip476 sourceOffset:0
                            toBuffer:engine->vaeBuf1_256M_off128 destinationOffset:(static_cast<NSUInteger>(y0) * rowBytes128)
                                size:(64u * rowBytes128)];
-                encodeBarrier(enc);
+                if (s < 15u) {
+                    encodeBlitBarrier(enc);
+                } else {
+                    // Final strip done & Y_512 is now dead: alias transition for vaeBuf0_128M -> vaeBuf0_256M!
+                    encodeAliasBarrier(enc, true);
+                }
             }
-            // Y_512 is now dead! Move T1 from [128..384] -> [0..256] safely in two non-overlapping 128 MiB blits!
-            encodeBarrier(enc, true);
+            // Move T1 from [128..384] -> [0..256] safely in two non-overlapping 128 MiB blits!
             [enc copyFromBuffer:engine->vaeBuf1_256M_off128 sourceOffset:0
                        toBuffer:engine->vaeBuf0_256M destinationOffset:0
                            size:(128u * 1024u * 1024u)];
-            encodeBarrier(enc, true);
+            encodeAliasBarrier(enc, true);
             [enc copyFromBuffer:engine->vaeBuf1_256M_off128 sourceOffset:(128u * 1024u * 1024u)
                        toBuffer:engine->vaeBuf0_256M destinationOffset:(128u * 1024u * 1024u)
                            size:(128u * 1024u * 1024u)];
-            encodeBarrier(enc, true);
+            engine->cbNeedsEndTimestamp = true;
         })) {
             copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB3 (up2/up3 Pass3) failed: %@", errText]);
             return report;
@@ -1452,12 +1432,12 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
         // CB4: up_blocks.3.res1 + up_blocks.3.res2 + conv_norm_out + conv_out (128->3 -> bufRgbShared)
         if (!useStrip) {
             if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
-                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeDec.upRes[3][1], 1024u, 1024u);
-                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeDec.upRes[3][2], 1024u, 1024u);
-                encodeGNFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf0_256M, engine->vaeDec.convNormOut, 1024u, 1024u, 1u);
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeDec.upRes[3][1], 1024u, 1024u, BarrierKind::Compute);
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeDec.upRes[3][2], 1024u, 1024u, BarrierKind::Compute);
+                encodeGNFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf0_256M, engine->vaeDec.convNormOut, 1024u, 1024u, 1u, BarrierKind::Compute);
 
                 {
-                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_DEC_IO_RGB);
+                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_DEC_IO_RGB, BarrierKind::None);
                     VaeSmallConvParams p{1024u, 1024u, 128u, 3u, 1.0f, 0u};
                     uint64_t pGPU = pushVaeParam(engine, p);
                     [engine->argTable setAddress:engine->vaeBuf0_256M.gpuAddress atIndex:0];
@@ -1466,7 +1446,6 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
                     [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:3];
                     [engine->argTable setAddress:pGPU atIndex:4];
                     [enc setComputePipelineState:engine->psoVaeDecConvOutRgb];
-                    [enc setArgumentTable:engine->argTable];
                     [enc dispatchThreadgroups:MTLSizeMake(1024u, 1024u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
                 }
             })) {
@@ -1475,19 +1454,19 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             }
         } else {
             if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
-                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][1]);
-                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][1]);
+                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][1], BarrierKind::Compute);
+                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][1], BarrierKind::None);
             })) {
                 copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB4a (512 MiB res1) failed: %@", errText]);
                 return report;
             }
             if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
-                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][2]);
-                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][2]);
-                encodeGNFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf0_256M, engine->vaeDec.convNormOut, 1024u, 1024u, 1u);
+                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][2], BarrierKind::Compute);
+                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][2], BarrierKind::Blit);
+                encodeGNFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf0_256M, engine->vaeDec.convNormOut, 1024u, 1024u, 1u, BarrierKind::Compute);
 
                 {
-                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_DEC_IO_RGB);
+                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_DEC_IO_RGB, BarrierKind::None);
                     VaeSmallConvParams p{1024u, 1024u, 128u, 3u, 1.0f, 0u};
                     uint64_t pGPU = pushVaeParam(engine, p);
                     [engine->argTable setAddress:engine->vaeBuf0_256M.gpuAddress atIndex:0];
@@ -1496,7 +1475,6 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
                     [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:3];
                     [engine->argTable setAddress:pGPU atIndex:4];
                     [enc setComputePipelineState:engine->psoVaeDecConvOutRgb];
-                    [enc setArgumentTable:engine->argTable];
                     [enc dispatchThreadgroups:MTLSizeMake(1024u, 1024u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
                 }
             })) {
@@ -1534,7 +1512,7 @@ UpcelloEngineRunReport upcello_engine_run_full_tile(
         return report;
     }
 
-    ProfileSessionScope profileSession(engine, "Full_Tile_E2E");
+    ProfileSessionScope profileSession(engine, "Full_Tile_E2E", true);
 
     // Stage 1: VAE Encoder -> writes z_lq directly into engine->bufZLqShared
     UpcelloEngineRunReport encRep = upcello_engine_run_vae_encode_tile(engine, rgbInNCHW, forceStrip512MiB, nullptr, nullptr);
