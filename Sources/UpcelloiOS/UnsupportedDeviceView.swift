@@ -28,7 +28,7 @@ struct UnsupportedDeviceView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     requirementRow(icon: "iphone", title: "iPhone", detail: "iPhone 17 Pro, iPhone 17 Pro Max, iPhone Air, or newer (12 GB+ RAM)")
                     requirementRow(icon: "ipad", title: "iPad", detail: "iPad Pro (M5) or newer running iPadOS 27.0+")
-                    requirementRow(icon: "cpu", title: "Metal 4.1 TensorOps", detail: "Dedicated Apple10+ Neural Accelerators required for on-device 4.9B super-resolution")
+                    requirementRow(icon: "cpu", title: "Metal 4.1 TensorOps", detail: "Dedicated Apple10+ Neural Accelerators required for on-device 4.0B super-resolution")
                 }
                 .padding(16)
                 .background(UpcelloTheme.Surface.card, in: RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous))
