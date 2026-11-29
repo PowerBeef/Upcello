@@ -279,8 +279,15 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             )
         }
 
-        // Verify bit-exact equivalence between 512 MiB strip-tiled heap and 768 MiB full-res heap
+        // Verify equivalence between 512 MiB strip-tiled heap and 768 MiB full-res heap:
+        // - Reference (tierID == 3) stays strictly bit-exact BF16 (`0.0`).
+        // - Studio (tierID != 3) uses Phase 1 V1 group-64 INT8 intermediates (`T0_i8`/`H0_1_i8`/`hConv_i8`)
+        //   inside 512 MiB to eliminate multi-pass recomputation, verified by PSNR >= 44.0 dB,
+        //   MAE < 0.005, and zero strip-seam discontinuity.
         var stripVsFullMaxAbsDiff: Float = 0
+        var stripVsFullMAE: Double = 0
+        var stripVsFullPSNR: Double = 999.0
+        var stripSeamRatio: Double = 1.0
         if let stripRGB = lastOutput?.rgbNCHW {
             await engine.setProfilingEnabled(false)
             await engine.unloadModel()
@@ -291,11 +298,76 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
                 bakedTimestepIndex: bakedIndex,
                 forceStrip512MiB: false
             )
-            for i in 0..<min(stripRGB.count, fullOut.rgbNCHW.count) {
+            let count = min(stripRGB.count, fullOut.rgbNCHW.count)
+            var sumAbs: Double = 0
+            var sumSq: Double = 0
+            for i in 0..<count {
                 let d = abs(stripRGB[i] - fullOut.rgbNCHW[i])
                 if d > stripVsFullMaxAbsDiff { stripVsFullMaxAbsDiff = d }
+                let dd = Double(d)
+                sumAbs += dd
+                sumSq += dd * dd
             }
-            XCTAssertEqual(stripVsFullMaxAbsDiff, 0.0, "Studio 512 MiB strip vs 768 MiB full-res must be bit-exact")
+            if count > 0 {
+                stripVsFullMAE = sumAbs / Double(count)
+                let mse = sumSq / Double(count)
+                stripVsFullPSNR = (mse > 0.0) ? (10.0 * log10(1.0 / mse)) : 999.0
+            }
+
+            // Seam check on `(stripRGB - fullOut.rgbNCHW)` across 32-row strip boundaries vs interior rows
+            if count == 3 * 1024 * 1024 {
+                let plane = 1024 * 1024
+                var boundaryJumpSum: Double = 0
+                var boundaryJumpCount: Int = 0
+                var interiorJumpSum: Double = 0
+                var interiorJumpCount: Int = 0
+                for c in 0..<3 {
+                    let cOff = c * plane
+                    for y in stride(from: 32, to: 1024, by: 32) {
+                        let rowA = cOff + (y - 1) * 1024
+                        let rowB = cOff + y * 1024
+                        for x in 0..<1024 {
+                            let diffA = Double(stripRGB[rowA + x] - fullOut.rgbNCHW[rowA + x])
+                            let diffB = Double(stripRGB[rowB + x] - fullOut.rgbNCHW[rowB + x])
+                            boundaryJumpSum += abs(diffB - diffA)
+                        }
+                        boundaryJumpCount += 1024
+                    }
+                    for y in stride(from: 16, to: 1024, by: 32) {
+                        let rowA = cOff + (y - 1) * 1024
+                        let rowB = cOff + y * 1024
+                        for x in 0..<1024 {
+                            let diffA = Double(stripRGB[rowA + x] - fullOut.rgbNCHW[rowA + x])
+                            let diffB = Double(stripRGB[rowB + x] - fullOut.rgbNCHW[rowB + x])
+                            interiorJumpSum += abs(diffB - diffA)
+                        }
+                        interiorJumpCount += 1024
+                    }
+                }
+                let boundaryMean = boundaryJumpSum / Double(max(1, boundaryJumpCount))
+                let interiorMean = interiorJumpSum / Double(max(1, interiorJumpCount))
+                stripSeamRatio = (interiorMean > 1e-9) ? (boundaryMean / interiorMean) : 1.0
+            }
+
+            if fullOut.tierID == 3 {
+                XCTAssertEqual(stripVsFullMaxAbsDiff, 0.0, "Reference 512 MiB strip vs 768 MiB full-res must be bit-exact")
+            } else {
+                XCTAssertGreaterThanOrEqual(
+                    stripVsFullPSNR,
+                    44.0,
+                    "Studio 512 MiB strip vs 768 MiB full-res PSNR (\(stripVsFullPSNR) dB) fell below 44.0 dB"
+                )
+                XCTAssertLessThan(
+                    stripVsFullMAE,
+                    0.005,
+                    "Studio 512 MiB strip vs 768 MiB full-res MAE (\(stripVsFullMAE)) exceeded 0.005"
+                )
+                XCTAssertLessThan(
+                    stripSeamRatio,
+                    2.0,
+                    "Studio 512 MiB strip boundary discontinuity detected (seam ratio \(stripSeamRatio)x)"
+                )
+            }
         }
 
         let meanGpuMs = samples.map(\.totalGpuMs).reduce(0, +) / Double(samples.count)
@@ -316,6 +388,9 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             let meanWallMs: Double
             let maxPeakFootprintMiB: Double
             let stripVsFullMaxAbsDiff: Float
+            let stripVsFullMAE: Double
+            let stripVsFullPSNR: Double
+            let stripSeamRatio: Double
             let runs: [TileRunSample]
             let lastKernelProfile: EngineKernelProfile?
         }
@@ -334,6 +409,9 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             meanWallMs: meanWallMs,
             maxPeakFootprintMiB: maxFootprintMiB,
             stripVsFullMaxAbsDiff: stripVsFullMaxAbsDiff,
+            stripVsFullMAE: stripVsFullMAE,
+            stripVsFullPSNR: stripVsFullPSNR.isFinite ? stripVsFullPSNR : 999.0,
+            stripSeamRatio: stripSeamRatio.isFinite ? stripSeamRatio : 1.0,
             runs: samples,
             lastKernelProfile: lastProfile
         )

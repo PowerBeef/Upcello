@@ -44,12 +44,97 @@ public struct MCPDirectoryAllowlist: Sendable {
     }
 }
 
+/// Coordinates automatic unloading of `UpcelloInferenceEngine` after an idle grace window
+/// (`120 s` default) following `EngineHostLease` release so idle `upcello mcp` daemons do not
+/// permanently pin the `768 MiB` GPU activation heap and `4.2–8.1 GB` weight residency on `16 GiB` Macs.
+public actor MCPIdleUnloadController {
+    private let idleTimeout: Duration
+    private let unloadAction: (@Sendable () async -> Void)?
+    private var activeInferenceCount: Int = 0
+    private var generation: UInt64 = 0
+    private var idleTask: Task<Void, Never>?
+
+    public init(
+        idleTimeout: Duration = UpcelloMCPServer.defaultIdleUnloadTimeout,
+        unloadAction: (@Sendable () async -> Void)? = nil
+    ) {
+        self.idleTimeout = idleTimeout
+        self.unloadAction = unloadAction
+    }
+
+    public func beginInferenceActivity() {
+        activeInferenceCount += 1
+        generation &+= 1
+        idleTask?.cancel()
+        idleTask = nil
+    }
+
+    public func endInferenceActivity() {
+        activeInferenceCount = max(0, activeInferenceCount - 1)
+        guard activeInferenceCount == 0 else { return }
+        scheduleIdleUnload()
+    }
+
+    public func cancelAndUnloadNow() async {
+        generation &+= 1
+        idleTask?.cancel()
+        idleTask = nil
+        activeInferenceCount = 0
+        await executeUnload()
+    }
+
+    public func hasPendingIdleUnload() -> Bool {
+        if let task = idleTask {
+            return !task.isCancelled
+        }
+        return false
+    }
+
+    private func scheduleIdleUnload() {
+        idleTask?.cancel()
+        generation &+= 1
+        let expectedGen = generation
+        let timeout = idleTimeout
+        idleTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            await self.performUnloadIfStillIdle(expectedGeneration: expectedGen)
+        }
+    }
+
+    private func performUnloadIfStillIdle(expectedGeneration: UInt64) async {
+        guard !Task.isCancelled, activeInferenceCount == 0, generation == expectedGeneration else {
+            return
+        }
+        idleTask = nil
+        await executeUnload()
+    }
+
+    private func executeUnload() async {
+        if let unloadAction {
+            await unloadAction()
+        } else {
+            await UpcelloInferenceEngine.shared.unloadModel()
+        }
+    }
+}
+
 /// Minimal, zero-dependency JSON-RPC 2.0 MCP stdio server (`protocolVersion: 2025-03-26`).
 public enum UpcelloMCPServer {
     public static let protocolVersion = "2025-03-26"
     public static let maxIncomingMessageBytes = 16 * 1_048_576 // 16 MiB stdin line ceiling
+    public static let defaultIdleUnloadTimeout: Duration = .seconds(120)
+    private static let sharedIdleUnloadController = MCPIdleUnloadController(idleTimeout: defaultIdleUnloadTimeout)
 
-    public static func runStdio(allowlist: MCPDirectoryAllowlist) async -> Int32 {
+    public static func runStdio(
+        allowlist: MCPDirectoryAllowlist,
+        idleUnloadController: MCPIdleUnloadController? = nil
+    ) async -> Int32 {
+        let idleController = idleUnloadController ?? sharedIdleUnloadController
         let stdin = FileHandle.standardInput
         var buffer = Data()
         var discardingOversizedLine = false
@@ -87,7 +172,11 @@ public enum UpcelloMCPServer {
                 }
                 let trimmed = lineData.filter { $0 != 0x0D }
                 guard !trimmed.isEmpty else { continue }
-                if let responseData = await handleJSONRPCMessage(Data(trimmed), allowlist: allowlist) {
+                if let responseData = await handleJSONRPCMessage(
+                    Data(trimmed),
+                    allowlist: allowlist,
+                    idleUnloadController: idleController
+                ) {
                     var framed = responseData
                     framed.append(0x0A)
                     try? FileHandle.standardOutput.write(contentsOf: framed)
@@ -104,12 +193,18 @@ public enum UpcelloMCPServer {
                 }
             }
         }
+        await idleController.cancelAndUnloadNow()
         return 0
     }
 
     /// Pure request handler (unit-testable directly without spawning pipes).
     /// Supports both single JSON-RPC 2.0 objects and JSON-RPC 2.0 batch arrays `[...]`.
-    public static func handleJSONRPCMessage(_ data: Data, allowlist: MCPDirectoryAllowlist) async -> Data? {
+    public static func handleJSONRPCMessage(
+        _ data: Data,
+        allowlist: MCPDirectoryAllowlist,
+        idleUnloadController: MCPIdleUnloadController? = nil
+    ) async -> Data? {
+        let idleController = idleUnloadController ?? sharedIdleUnloadController
         let parsed: Any
         do {
             parsed = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
@@ -124,7 +219,7 @@ public enum UpcelloMCPServer {
             var responses: [Any] = []
             for item in batch {
                 if let obj = item as? [String: Any] {
-                    if let respObj = await handleSingleRequestObject(obj, allowlist: allowlist) {
+                    if let respObj = await handleSingleRequestObject(obj, allowlist: allowlist, idleController: idleController) {
                         responses.append(respObj)
                     }
                 } else {
@@ -138,7 +233,7 @@ public enum UpcelloMCPServer {
         guard let obj = parsed as? [String: Any] else {
             return encodeJSONRPCError(id: nil, code: -32600, message: "Invalid Request: top-level JSON value must be an object or batch array.")
         }
-        guard let respObj = await handleSingleRequestObject(obj, allowlist: allowlist) else {
+        guard let respObj = await handleSingleRequestObject(obj, allowlist: allowlist, idleController: idleController) else {
             return nil
         }
         return try? JSONSerialization.data(withJSONObject: respObj, options: [.sortedKeys])
@@ -146,7 +241,8 @@ public enum UpcelloMCPServer {
 
     private static func handleSingleRequestObject(
         _ obj: [String: Any],
-        allowlist: MCPDirectoryAllowlist
+        allowlist: MCPDirectoryAllowlist,
+        idleController: MCPIdleUnloadController
     ) async -> [String: Any]? {
         let idVal = obj["id"]
         guard let method = obj["method"] as? String, !method.isEmpty else {
@@ -187,7 +283,12 @@ public enum UpcelloMCPServer {
                 return makeErrorObject(id: idVal, code: -32602, message: "Missing tool name.")
             }
             let args = (params["arguments"] as? [String: Any]) ?? [:]
-            let toolResult = await executeTool(name: toolName, arguments: args, allowlist: allowlist)
+            let toolResult = await executeTool(
+                name: toolName,
+                arguments: args,
+                allowlist: allowlist,
+                idleController: idleController
+            )
             return isNotification ? nil : makeResultObject(id: idVal, result: toolResult)
 
         default:
@@ -290,7 +391,8 @@ public enum UpcelloMCPServer {
     private static func executeTool(
         name: String,
         arguments: [String: Any],
-        allowlist: MCPDirectoryAllowlist
+        allowlist: MCPDirectoryAllowlist,
+        idleController: MCPIdleUnloadController
     ) async -> [String: Any] {
         switch name {
         case "upcello_doctor":
@@ -314,10 +416,12 @@ public enum UpcelloMCPServer {
             let creativity = CreativityLevel(clamping: (arguments["creativity"] as? Int) ?? 4)
             let stripGPS = (arguments["stripGPS"] as? Bool) ?? false
             let modelSpec = arguments["model"] as? String
+            await idleController.beginInferenceActivity()
+            var lease: EngineHostLease?
             do {
                 let modelURL = try await resolveMCPModelURL(specifier: modelSpec)
-                let lease = try await EngineHostLease.acquireAsync(hostKind: "upcello-mcp")
-                defer { lease.release() }
+                let acquired = try await EngineHostLease.acquireAsync(hostKind: "upcello-mcp")
+                lease = acquired
                 let summary = try await UpcelloImagePipeline.upscaleFile(
                     inputURL: inURL,
                     outputURL: outURL,
@@ -326,8 +430,13 @@ public enum UpcelloMCPServer {
                     creativity: creativity,
                     metadataPolicy: MetadataExportPolicy(stripGPS: stripGPS)
                 )
+                acquired.release()
+                lease = nil
+                await idleController.endInferenceActivity()
                 return wrapToolPayload(summary, isError: false)
             } catch {
+                lease?.release()
+                await idleController.endInferenceActivity()
                 return wrapToolText("upcello_upscale_image failed: \(error.localizedDescription)", isError: true)
             }
 
@@ -346,10 +455,12 @@ public enum UpcelloMCPServer {
             let cropY = arguments["cropY"] as? Int
             let stripGPS = (arguments["stripGPS"] as? Bool) ?? false
             let modelSpec = arguments["model"] as? String
+            await idleController.beginInferenceActivity()
+            var lease: EngineHostLease?
             do {
                 let modelURL = try await resolveMCPModelURL(specifier: modelSpec)
-                let lease = try await EngineHostLease.acquireAsync(hostKind: "upcello-mcp")
-                defer { lease.release() }
+                let acquired = try await EngineHostLease.acquireAsync(hostKind: "upcello-mcp")
+                lease = acquired
                 let summary = try await UpcelloImagePipeline.previewCrop(
                     inputURL: inURL,
                     outputURL: outURL,
@@ -360,8 +471,13 @@ public enum UpcelloMCPServer {
                     cropOriginY: cropY,
                     metadataPolicy: MetadataExportPolicy(stripGPS: stripGPS)
                 )
+                acquired.release()
+                lease = nil
+                await idleController.endInferenceActivity()
                 return wrapToolPayload(summary, isError: false)
             } catch {
+                lease?.release()
+                await idleController.endInferenceActivity()
                 return wrapToolText("upcello_preview_crop failed: \(error.localizedDescription)", isError: true)
             }
 
@@ -379,6 +495,7 @@ public enum UpcelloMCPServer {
             let recursive = (arguments["recursive"] as? Bool) ?? false
             let stripGPS = (arguments["stripGPS"] as? Bool) ?? false
             let modelSpec = arguments["model"] as? String
+            await idleController.beginInferenceActivity()
             do {
                 let modelURL = try await resolveMCPModelURL(specifier: modelSpec)
                 let discovered = BatchQueueCoordinator.discoverImages(
@@ -393,6 +510,7 @@ public enum UpcelloMCPServer {
                 safeImages.reserveCapacity(discovered.count)
                 for candidate in discovered {
                     guard let validated = allowlist.validatePath(candidate.path) else {
+                        await idleController.endInferenceActivity()
                         return wrapToolText(
                             "Access denied: symlink or file '\(candidate.lastPathComponent)' resolves outside --allow-dir.",
                             isError: true
@@ -409,8 +527,10 @@ public enum UpcelloMCPServer {
                     metadataPolicy: MetadataExportPolicy(stripGPS: stripGPS)
                 )
                 let summary = try await BatchQueueCoordinator.run(inputs: safeImages, config: cfg, hostKind: "upcello-mcp")
+                await idleController.endInferenceActivity()
                 return wrapToolPayload(summary, isError: false)
             } catch {
+                await idleController.endInferenceActivity()
                 return wrapToolText("upcello_batch_upscale failed: \(error.localizedDescription)", isError: true)
             }
 

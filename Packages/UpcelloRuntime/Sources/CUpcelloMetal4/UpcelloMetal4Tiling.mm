@@ -6,6 +6,67 @@ using namespace upcello;
 
 namespace {
 
+struct TilingFinalizePackedParams {
+    uint32_t outW;
+    uint32_t startY;
+    uint32_t rowCount;
+    uint32_t channels;
+    uint32_t hasAlpha;
+    uint32_t premultiplyAlpha;
+    uint32_t bigEndian16;
+    uint32_t srcTileStride;
+};
+
+struct TilingPackedPSOSlots {
+    __strong id<MTLComputePipelineState> finalizeRGBA8 = nil;
+    __strong id<MTLComputePipelineState> finalizeRGBA16 = nil;
+    __strong id<MTLComputePipelineState> tileNCHWToRGBA8 = nil;
+    __strong id<MTLComputePipelineState> tileNCHWToRGBA16 = nil;
+};
+
+std::mutex gTilingPackedPSOMutex;
+std::unordered_map<const UpcelloMetal4EngineOpaque *, std::unique_ptr<TilingPackedPSOSlots>> gTilingPackedPSOs;
+
+TilingPackedPSOSlots *allocateTilingPackedPSOs(const UpcelloMetal4EngineOpaque *eng) {
+    std::lock_guard<std::mutex> lk(gTilingPackedPSOMutex);
+    auto slots = std::make_unique<TilingPackedPSOSlots>();
+    TilingPackedPSOSlots *raw = slots.get();
+    gTilingPackedPSOs[eng] = std::move(slots);
+    return raw;
+}
+
+const TilingPackedPSOSlots *findTilingPackedPSOs(const UpcelloMetal4EngineOpaque *eng) {
+    std::lock_guard<std::mutex> lk(gTilingPackedPSOMutex);
+    auto it = gTilingPackedPSOs.find(eng);
+    return (it != gTilingPackedPSOs.end()) ? it->second.get() : nullptr;
+}
+
+struct StreamFormatInfo {
+    uint32_t bytesPerPixel;
+    uint32_t channels;
+    bool is16Bit;
+    bool bigEndian16;
+    bool isPackedGPU;
+};
+
+StreamFormatInfo describeStreamFormat(UpcelloStreamPixelFormat fmt) {
+    switch (fmt) {
+        case UPCELLO_STREAM_PIXEL_RGB_F32:
+            return {12u, 3u, false, false, false};
+        case UPCELLO_STREAM_PIXEL_RGB8:
+            return {3u, 3u, false, false, true};
+        case UPCELLO_STREAM_PIXEL_RGBA8:
+            return {4u, 4u, false, false, true};
+        case UPCELLO_STREAM_PIXEL_RGB16_BE:
+            return {6u, 3u, true, true, true};
+        case UPCELLO_STREAM_PIXEL_RGBA16_BE:
+            return {8u, 4u, true, true, true};
+        case UPCELLO_STREAM_PIXEL_RGBA16_LE:
+            return {8u, 4u, true, false, true};
+    }
+    return {12u, 3u, false, false, false};
+}
+
 std::vector<uint32_t> computeTilePositions(uint32_t length, uint32_t tileSize, uint32_t stride) {
     if (length <= tileSize) {
         return {0u};
@@ -53,6 +114,12 @@ void collectTilingPSOs(
     add(@"tiling_accumulate_hann_tile",     &eng->psoTilingAccumHann);
     add(@"tiling_finalize_and_clear_rows",  &eng->psoTilingFinalizeRows);
     add(@"tiling_clear_ring",               &eng->psoTilingClearRing);
+
+    TilingPackedPSOSlots *packed = allocateTilingPackedPSOs(eng);
+    add(@"tiling_finalize_rows_to_rgba8",   &packed->finalizeRGBA8);
+    add(@"tiling_finalize_rows_to_rgba16",  &packed->finalizeRGBA16);
+    add(@"tiling_tile_nchw_to_rgba8",       &packed->tileNCHWToRGBA8);
+    add(@"tiling_tile_nchw_to_rgba16",      &packed->tileNCHWToRGBA16);
 }
 
 } // namespace upcello
@@ -165,7 +232,9 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
     );
 }
 
-UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
+namespace {
+
+UpcelloImageUpscaleReport upscaleRGBImageInternal(
     UpcelloEngineRef engine,
     const float *srcRGBHWC,
     uint32_t srcWidth,
@@ -175,14 +244,17 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
     uint32_t bakedTimestepIndex,
     bool forceStrip512MiB,
     float *outRGBHWC,
+    const UpcelloStreamOutputConfig *streamConfig,
     UpcelloTileProgressCallback progressCallback,
     UpcelloCancelCheckCallback cancelCheckCallback,
     void *callbackUserData,
     const UpcelloTileResumeConfig *resumeConfig
 ) {
     UpcelloImageUpscaleReport rep{};
-    if (!engine || !engine->hasVAE || !engine->hasTiling || !srcRGBHWC || !outRGBHWC) {
-        copyErr(rep.errorMessage, @"Engine VAE/tiling not initialized or null image buffer.");
+    const bool isStreaming = (streamConfig != nullptr);
+    if (!engine || !engine->hasVAE || !engine->hasTiling || !srcRGBHWC ||
+        (!isStreaming && !outRGBHWC) || (isStreaming && !streamConfig->bandCallback)) {
+        copyErr(rep.errorMessage, @"Engine VAE/tiling not initialized or null image/stream buffer.");
         return rep;
     }
     if (engine->poisonedByTimeout) {
@@ -199,6 +271,27 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
     if (outW > 8192u || outH > 8192u) {
         copyErr(rep.errorMessage, [NSString stringWithFormat:@"Output size %ux%u exceeds 8192 px cap (pre-downscale input first).", outW, outH]);
         return rep;
+    }
+
+    const StreamFormatInfo fmtInfo = isStreaming
+        ? describeStreamFormat(streamConfig->pixelFormat)
+        : StreamFormatInfo{12u, 3u, false, false, false};
+    const TilingPackedPSOSlots *packedPSOs = nullptr;
+    if (isStreaming && fmtInfo.isPackedGPU) {
+        packedPSOs = findTilingPackedPSOs(engine);
+        if (!packedPSOs || !packedPSOs->finalizeRGBA8 || !packedPSOs->finalizeRGBA16 ||
+            !packedPSOs->tileNCHWToRGBA8 || !packedPSOs->tileNCHWToRGBA16) {
+            copyErr(rep.errorMessage, @"GPU packed row-streaming finalize pipelines not initialized.");
+            return rep;
+        }
+    }
+    const bool hasStreamAlpha = isStreaming && fmtInfo.isPackedGPU && (streamConfig->alphaPlaneHWC != nullptr);
+    if (hasStreamAlpha) {
+        const uint64_t requiredAlpha = static_cast<uint64_t>(outW) * static_cast<uint64_t>(outH);
+        if (streamConfig->alphaPlaneFloatCount < requiredAlpha) {
+            copyErr(rep.errorMessage, @"Streaming alpha plane buffer length is smaller than output dimensions.");
+            return rep;
+        }
     }
 
     @autoreleasepool {
@@ -240,20 +333,38 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
 
         id<MTLBuffer> bufRing = nil;
         id<MTLBuffer> bufEmitStrip = nil;
+        id<MTLBuffer> bufEmitAlpha = nil;
         NSUInteger ringBytes = 0u;
         constexpr uint32_t kMaxEmitChunkRows = 256u;
         const uint32_t emitChunkRows = std::min<uint32_t>(kMaxEmitChunkRows, outH);
         if (multiTile) {
             ringBytes = 1024u * static_cast<NSUInteger>(outW) * 4u * sizeof(float); // <= 128 MiB at 8K!
-            const NSUInteger stripBytes = static_cast<NSUInteger>(emitChunkRows) * outW * 3u * sizeof(float); // <= 24 MiB!
             // Shared storage on unified Apple Silicon memory enables zero-copy CPU checkpointing of the Hann ring.
             bufRing = [engine->device newBufferWithLength:ringBytes options:MTLResourceStorageModeShared];
-            bufEmitStrip = [engine->device newBufferWithLength:stripBytes options:MTLResourceStorageModeShared];
-            if (!bufRing || !bufEmitStrip) {
+            if (!bufRing) {
                 copyErr(rep.errorMessage, @"Failed allocating row-streaming Hann ring accumulator.");
                 return rep;
             }
             rep.ringBufferBytes = ringBytes;
+        }
+        if (multiTile || isStreaming) {
+            const NSUInteger emitBPP = isStreaming
+                ? static_cast<NSUInteger>(fmtInfo.bytesPerPixel)
+                : static_cast<NSUInteger>(3u * sizeof(float));
+            const NSUInteger stripBytes = static_cast<NSUInteger>(emitChunkRows) * outW * emitBPP; // <= 6..24 MiB at 8K!
+            bufEmitStrip = [engine->device newBufferWithLength:stripBytes options:MTLResourceStorageModeShared];
+            if (!bufEmitStrip) {
+                copyErr(rep.errorMessage, @"Failed allocating row-streaming finalize strip buffer.");
+                return rep;
+            }
+        }
+        if (hasStreamAlpha) {
+            const NSUInteger alphaBytes = static_cast<NSUInteger>(emitChunkRows) * outW * sizeof(float); // <= 8 MiB at 8K!
+            bufEmitAlpha = [engine->device newBufferWithLength:alphaBytes options:MTLResourceStorageModeShared];
+            if (!bufEmitAlpha) {
+                copyErr(rep.errorMessage, @"Failed allocating row-streaming alpha staging buffer.");
+                return rep;
+            }
         }
 
         const bool hasValidRingResume =
@@ -269,7 +380,7 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
 
         NSError *err = nil;
         MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
-        rd.initialCapacity = 4;
+        rd.initialCapacity = 5;
         id<MTLResidencySet> jobRS = [engine->device newResidencySetWithDescriptor:rd error:&err];
         if (!jobRS) {
             copyErr(rep.errorMessage, [NSString stringWithFormat:@"Job residency set failed: %@", err.localizedDescription]);
@@ -278,6 +389,7 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
         [jobRS addAllocation:bufLQTile];
         if (bufRing) [jobRS addAllocation:bufRing];
         if (bufEmitStrip) [jobRS addAllocation:bufEmitStrip];
+        if (bufEmitAlpha) [jobRS addAllocation:bufEmitAlpha];
         [jobRS commit];
 
         // Scope-guard draining any in-flight async zero-copy checkpoint reads BEFORE bufRing or outRGBHWC can be released!
@@ -318,7 +430,7 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
             }
         } cancelGuard(engine, cancelCheckCallback, callbackUserData);
 
-        ProfileSessionScope profileSession(engine, "Upscale_RGB_Image");
+        ProfileSessionScope profileSession(engine, isStreaming ? "Upscale_RGB_Image_Streaming" : "Upscale_RGB_Image");
         NSString *errText = nil;
         auto runTilingCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
             if (checkEngineCancelled(engine)) {
@@ -496,51 +608,208 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
                         while (emittedY < emitEndY) {
                             const uint32_t chunkRows = std::min<uint32_t>(emitChunkRows, emitEndY - emittedY);
                             const uint32_t startY = emittedY;
-                            if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
-                                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_ROW_FINALIZE, BarrierKind::None);
-                                TilingFinalizeParams p{outW, startY, chunkRows, 0u};
-                                uint64_t pGPU = pushTilingParam(engine, p);
-                                [engine->argTable setAddress:bufRing.gpuAddress atIndex:0];
-                                [engine->argTable setAddress:bufEmitStrip.gpuAddress atIndex:1];
-                                [engine->argTable setAddress:pGPU atIndex:2];
-                                [enc setComputePipelineState:engine->psoTilingFinalizeRows];
-                                [enc dispatchThreadgroups:MTLSizeMake((outW + 15u) / 16u, (chunkRows + 15u) / 16u, 1u)
-                                    threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
-                            })) {
-                                if (engine->activeCancelled) {
+                            if (isStreaming && fmtInfo.isPackedGPU) {
+                                if (hasStreamAlpha) {
+                                    std::memcpy(
+                                        bufEmitAlpha.contents,
+                                        streamConfig->alphaPlaneHWC + static_cast<size_t>(startY) * outW,
+                                        static_cast<size_t>(chunkRows) * outW * sizeof(float)
+                                    );
+                                }
+                                id<MTLComputePipelineState> packPSO = fmtInfo.is16Bit
+                                    ? packedPSOs->finalizeRGBA16
+                                    : packedPSOs->finalizeRGBA8;
+                                const uint64_t alphaAddr = hasStreamAlpha ? bufEmitAlpha.gpuAddress : engine->bufDummy.gpuAddress;
+                                const TilingFinalizePackedParams p{
+                                    outW,
+                                    startY,
+                                    chunkRows,
+                                    fmtInfo.channels,
+                                    hasStreamAlpha ? 1u : 0u,
+                                    streamConfig->premultiplyAlpha ? 1u : 0u,
+                                    fmtInfo.bigEndian16 ? 1u : 0u,
+                                    1024u
+                                };
+                                if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_ROW_FINALIZE, BarrierKind::None);
+                                    uint64_t pGPU = pushTilingParam(engine, p);
+                                    [engine->argTable setAddress:bufRing.gpuAddress atIndex:0];
+                                    [engine->argTable setAddress:bufEmitStrip.gpuAddress atIndex:1];
+                                    [engine->argTable setAddress:pGPU atIndex:2];
+                                    [engine->argTable setAddress:alphaAddr atIndex:3];
+                                    [enc setComputePipelineState:packPSO];
+                                    [enc dispatchThreadgroups:MTLSizeMake((outW + 15u) / 16u, (chunkRows + 15u) / 16u, 1u)
+                                        threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+                                })) {
+                                    if (engine->activeCancelled) {
+                                        rep.cancelled = true;
+                                        rep.completedTiles = completedTiles;
+                                        rep.emittedRows = emittedY;
+                                        return rep;
+                                    }
+                                    copyErr(rep.errorMessage, [NSString stringWithFormat:@"Ring packed finalize [%u..%u) failed: %@", startY, startY + chunkRows, errText]);
+                                    return rep;
+                                }
+                                const uint64_t chunkBytes = static_cast<uint64_t>(chunkRows) * outW * fmtInfo.bytesPerPixel;
+                                if (!streamConfig->bandCallback(
+                                    startY,
+                                    chunkRows,
+                                    outW,
+                                    streamConfig->pixelFormat,
+                                    bufEmitStrip.contents,
+                                    chunkBytes,
+                                    streamConfig->bandUserData
+                                )) {
                                     rep.cancelled = true;
                                     rep.completedTiles = completedTiles;
                                     rep.emittedRows = emittedY;
                                     return rep;
                                 }
-                                copyErr(rep.errorMessage, [NSString stringWithFormat:@"Ring row finalize [%u..%u) failed: %@", startY, startY + chunkRows, errText]);
-                                return rep;
+                            } else {
+                                if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_ROW_FINALIZE, BarrierKind::None);
+                                    TilingFinalizeParams p{outW, startY, chunkRows, 0u};
+                                    uint64_t pGPU = pushTilingParam(engine, p);
+                                    [engine->argTable setAddress:bufRing.gpuAddress atIndex:0];
+                                    [engine->argTable setAddress:bufEmitStrip.gpuAddress atIndex:1];
+                                    [engine->argTable setAddress:pGPU atIndex:2];
+                                    [enc setComputePipelineState:engine->psoTilingFinalizeRows];
+                                    [enc dispatchThreadgroups:MTLSizeMake((outW + 15u) / 16u, (chunkRows + 15u) / 16u, 1u)
+                                        threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+                                })) {
+                                    if (engine->activeCancelled) {
+                                        rep.cancelled = true;
+                                        rep.completedTiles = completedTiles;
+                                        rep.emittedRows = emittedY;
+                                        return rep;
+                                    }
+                                    copyErr(rep.errorMessage, [NSString stringWithFormat:@"Ring row finalize [%u..%u) failed: %@", startY, startY + chunkRows, errText]);
+                                    return rep;
+                                }
+                                if (isStreaming) {
+                                    const uint64_t chunkBytes = static_cast<uint64_t>(chunkRows) * outW * 3u * sizeof(float);
+                                    if (!streamConfig->bandCallback(
+                                        startY,
+                                        chunkRows,
+                                        outW,
+                                        streamConfig->pixelFormat,
+                                        bufEmitStrip.contents,
+                                        chunkBytes,
+                                        streamConfig->bandUserData
+                                    )) {
+                                        rep.cancelled = true;
+                                        rep.completedTiles = completedTiles;
+                                        rep.emittedRows = emittedY;
+                                        return rep;
+                                    }
+                                } else {
+                                    std::memcpy(
+                                        outRGBHWC + static_cast<size_t>(startY) * outW * 3u,
+                                        bufEmitStrip.contents,
+                                        static_cast<size_t>(chunkRows) * outW * 3u * sizeof(float)
+                                    );
+                                }
                             }
-                            std::memcpy(
-                                outRGBHWC + static_cast<size_t>(startY) * outW * 3u,
-                                bufEmitStrip.contents,
-                                static_cast<size_t>(chunkRows) * outW * 3u * sizeof(float)
-                            );
                             emittedY += chunkRows;
                         }
                         newlyEmittedRowCount = emittedY - newlyEmittedStartRow;
                     }
                 } else {
-                    // Single tile: directly copy top-left [outH, outW] NCHW -> HWC!
-                    const float *tileNCHW = static_cast<const float *>(engine->bufRgbShared.contents);
-                    constexpr size_t kTileHW = 1024u * 1024u;
-                    for (uint32_t y = 0u; y < outH; ++y) {
-                        float *dstRow = outRGBHWC + static_cast<size_t>(y) * outW * 3u;
-                        for (uint32_t x = 0u; x < outW; ++x) {
-                            const size_t pix = static_cast<size_t>(y) * 1024u + x;
-                            dstRow[x * 3u + 0u] = std::clamp(tileNCHW[0u * kTileHW + pix], 0.0f, 1.0f);
-                            dstRow[x * 3u + 1u] = std::clamp(tileNCHW[1u * kTileHW + pix], 0.0f, 1.0f);
-                            dstRow[x * 3u + 2u] = std::clamp(tileNCHW[2u * kTileHW + pix], 0.0f, 1.0f);
+                    // Single tile: GPU-packed streaming chunks OR direct crop-out to outRGBHWC
+                    if (isStreaming) {
+                        while (emittedY < outH) {
+                            const uint32_t chunkRows = std::min<uint32_t>(emitChunkRows, outH - emittedY);
+                            const uint32_t startY = emittedY;
+                            if (fmtInfo.isPackedGPU) {
+                                if (hasStreamAlpha) {
+                                    std::memcpy(
+                                        bufEmitAlpha.contents,
+                                        streamConfig->alphaPlaneHWC + static_cast<size_t>(startY) * outW,
+                                        static_cast<size_t>(chunkRows) * outW * sizeof(float)
+                                    );
+                                }
+                                id<MTLComputePipelineState> packPSO = fmtInfo.is16Bit
+                                    ? packedPSOs->tileNCHWToRGBA16
+                                    : packedPSOs->tileNCHWToRGBA8;
+                                const uint64_t alphaAddr = hasStreamAlpha ? bufEmitAlpha.gpuAddress : engine->bufDummy.gpuAddress;
+                                const TilingFinalizePackedParams p{
+                                    outW,
+                                    startY,
+                                    chunkRows,
+                                    fmtInfo.channels,
+                                    hasStreamAlpha ? 1u : 0u,
+                                    streamConfig->premultiplyAlpha ? 1u : 0u,
+                                    fmtInfo.bigEndian16 ? 1u : 0u,
+                                    1024u
+                                };
+                                if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_ROW_FINALIZE, BarrierKind::None);
+                                    uint64_t pGPU = pushTilingParam(engine, p);
+                                    [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:0];
+                                    [engine->argTable setAddress:bufEmitStrip.gpuAddress atIndex:1];
+                                    [engine->argTable setAddress:pGPU atIndex:2];
+                                    [engine->argTable setAddress:alphaAddr atIndex:3];
+                                    [enc setComputePipelineState:packPSO];
+                                    [enc dispatchThreadgroups:MTLSizeMake((outW + 15u) / 16u, (chunkRows + 15u) / 16u, 1u)
+                                        threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+                                })) {
+                                    if (engine->activeCancelled) {
+                                        rep.cancelled = true;
+                                        rep.completedTiles = completedTiles;
+                                        rep.emittedRows = emittedY;
+                                        return rep;
+                                    }
+                                    copyErr(rep.errorMessage, [NSString stringWithFormat:@"Single-tile packed finalize [%u..%u) failed: %@", startY, startY + chunkRows, errText]);
+                                    return rep;
+                                }
+                            } else {
+                                const float *tileNCHW = static_cast<const float *>(engine->bufRgbShared.contents);
+                                float *dstChunk = static_cast<float *>(bufEmitStrip.contents);
+                                constexpr size_t kTileHW = 1024u * 1024u;
+                                for (uint32_t ly = 0u; ly < chunkRows; ++ly) {
+                                    const uint32_t y = startY + ly;
+                                    float *dstRow = dstChunk + static_cast<size_t>(ly) * outW * 3u;
+                                    for (uint32_t x = 0u; x < outW; ++x) {
+                                        const size_t pix = static_cast<size_t>(y) * 1024u + x;
+                                        dstRow[x * 3u + 0u] = std::clamp(tileNCHW[0u * kTileHW + pix], 0.0f, 1.0f);
+                                        dstRow[x * 3u + 1u] = std::clamp(tileNCHW[1u * kTileHW + pix], 0.0f, 1.0f);
+                                        dstRow[x * 3u + 2u] = std::clamp(tileNCHW[2u * kTileHW + pix], 0.0f, 1.0f);
+                                    }
+                                }
+                            }
+                            const uint64_t chunkBytes = static_cast<uint64_t>(chunkRows) * outW * fmtInfo.bytesPerPixel;
+                            if (!streamConfig->bandCallback(
+                                startY,
+                                chunkRows,
+                                outW,
+                                streamConfig->pixelFormat,
+                                bufEmitStrip.contents,
+                                chunkBytes,
+                                streamConfig->bandUserData
+                            )) {
+                                rep.cancelled = true;
+                                rep.completedTiles = completedTiles;
+                                rep.emittedRows = emittedY;
+                                return rep;
+                            }
+                            emittedY += chunkRows;
                         }
+                    } else {
+                        const float *tileNCHW = static_cast<const float *>(engine->bufRgbShared.contents);
+                        constexpr size_t kTileHW = 1024u * 1024u;
+                        for (uint32_t y = 0u; y < outH; ++y) {
+                            float *dstRow = outRGBHWC + static_cast<size_t>(y) * outW * 3u;
+                            for (uint32_t x = 0u; x < outW; ++x) {
+                                const size_t pix = static_cast<size_t>(y) * 1024u + x;
+                                dstRow[x * 3u + 0u] = std::clamp(tileNCHW[0u * kTileHW + pix], 0.0f, 1.0f);
+                                dstRow[x * 3u + 1u] = std::clamp(tileNCHW[1u * kTileHW + pix], 0.0f, 1.0f);
+                                dstRow[x * 3u + 2u] = std::clamp(tileNCHW[2u * kTileHW + pix], 0.0f, 1.0f);
+                            }
+                        }
+                        emittedY = outH;
                     }
                     newlyEmittedStartRow = 0u;
                     newlyEmittedRowCount = outH;
-                    emittedY = outH;
                 }
 
                 completedTiles += 1u;
@@ -618,6 +887,74 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
     }
 }
 
+} // namespace
+
+UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
+    UpcelloEngineRef engine,
+    const float *srcRGBHWC,
+    uint32_t srcWidth,
+    uint32_t srcHeight,
+    uint32_t scale,
+    float timestep,
+    uint32_t bakedTimestepIndex,
+    bool forceStrip512MiB,
+    float *outRGBHWC,
+    UpcelloTileProgressCallback progressCallback,
+    UpcelloCancelCheckCallback cancelCheckCallback,
+    void *callbackUserData,
+    const UpcelloTileResumeConfig *resumeConfig
+) {
+    return upscaleRGBImageInternal(
+        engine,
+        srcRGBHWC,
+        srcWidth,
+        srcHeight,
+        scale,
+        timestep,
+        bakedTimestepIndex,
+        forceStrip512MiB,
+        outRGBHWC,
+        nullptr,
+        progressCallback,
+        cancelCheckCallback,
+        callbackUserData,
+        resumeConfig
+    );
+}
+
+UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_streaming(
+    UpcelloEngineRef engine,
+    const float *srcRGBHWC,
+    uint32_t srcWidth,
+    uint32_t srcHeight,
+    uint32_t scale,
+    float timestep,
+    uint32_t bakedTimestepIndex,
+    bool forceStrip512MiB,
+    const UpcelloStreamOutputConfig *streamConfig,
+    UpcelloTileProgressCallback progressCallback,
+    UpcelloCancelCheckCallback cancelCheckCallback,
+    void *callbackUserData,
+    const UpcelloTileResumeConfig *resumeConfig
+) {
+    return upscaleRGBImageInternal(
+        engine,
+        srcRGBHWC,
+        srcWidth,
+        srcHeight,
+        scale,
+        timestep,
+        bakedTimestepIndex,
+        forceStrip512MiB,
+        nullptr,
+        streamConfig,
+        progressCallback,
+        cancelCheckCallback,
+        callbackUserData,
+        resumeConfig
+    );
+}
+
 #else /* TARGET_OS_SIMULATOR */
 
 #include <cstdio>
@@ -655,6 +992,30 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
     uint32_t /* bakedTimestepIndex */,
     bool /* forceStrip512MiB */,
     float * /* outRGBHWC */,
+    UpcelloTileProgressCallback /* progressCallback */,
+    UpcelloCancelCheckCallback /* cancelCheckCallback */,
+    void * /* callbackUserData */,
+    const UpcelloTileResumeConfig * /* resumeConfig */
+) {
+    UpcelloImageUpscaleReport report{};
+    std::snprintf(
+        report.errorMessage,
+        sizeof(report.errorMessage),
+        "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+    );
+    return report;
+}
+
+UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_streaming(
+    UpcelloEngineRef /* engine */,
+    const float * /* srcRGBHWC */,
+    uint32_t /* srcWidth */,
+    uint32_t /* srcHeight */,
+    uint32_t /* scale */,
+    float /* timestep */,
+    uint32_t /* bakedTimestepIndex */,
+    bool /* forceStrip512MiB */,
+    const UpcelloStreamOutputConfig * /* streamConfig */,
     UpcelloTileProgressCallback /* progressCallback */,
     UpcelloCancelCheckCallback /* cancelCheckCallback */,
     void * /* callbackUserData */,

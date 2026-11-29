@@ -315,3 +315,197 @@ kernel void tiling_clear_ring(
     if (gid >= count) return;
     ringRGBA[gid] = float4(0.0f);
 }
+
+// ----------------------------------------------------------------------------
+// K7f: GPU Row-Streaming Packed Finalize (`RGB8` / `RGBA8` / `RGB16` / `RGBA16`)
+//      Eliminates full-frame FP32 `outRGB` allocation (`-192 MiB` 4K / `-768 MiB` 8K)
+//      and offloads float -> uint8/uint16 quantization + big-endian packing to GPU!
+// ----------------------------------------------------------------------------
+struct TilingFinalizePackedParams {
+    uint32_t outW;
+    uint32_t startY;
+    uint32_t rowCount;
+    uint32_t channels;         // 3 (packed RGB) or 4 (packed RGBA)
+    uint32_t hasAlpha;         // 0 = alpha 1.0, 1 = sample alphaStrip[localY * outW + x]
+    uint32_t premultiplyAlpha; // 0 = straight (PNG), 1 = premultiplied (CGImage)
+    uint32_t bigEndian16;      // 0 = native LE uint16 (CGImage), 1 = PNG big-endian byte pairs
+    uint32_t srcTileStride;    // 1024 for single-tile NCHW source (unused by ring kernels)
+};
+
+inline float tiling_sanitize_unit(float v) {
+    return isfinite(v) ? clamp(v, 0.0f, 1.0f) : 0.0f;
+}
+
+inline uint8_t tiling_quantize_u8(float v) {
+    return static_cast<uint8_t>(clamp(round(v * 255.0f), 0.0f, 255.0f));
+}
+
+inline uint16_t tiling_quantize_u16(float v) {
+    return static_cast<uint16_t>(clamp(round(v * 65535.0f), 0.0f, 65535.0f));
+}
+
+inline void tiling_store_u16_bytes(device uint8_t* dst, uint16_t v, bool bigEndian) {
+    if (bigEndian) {
+        dst[0] = static_cast<uint8_t>(v >> 8u);
+        dst[1] = static_cast<uint8_t>(v & 0xFFu);
+    } else {
+        dst[0] = static_cast<uint8_t>(v & 0xFFu);
+        dst[1] = static_cast<uint8_t>(v >> 8u);
+    }
+}
+
+kernel void tiling_finalize_rows_to_rgba8(
+    device float4*                       ringRGBA   [[buffer(0)]],
+    device uint8_t*                      outStrip   [[buffer(1)]],
+    constant TilingFinalizePackedParams& P          [[buffer(2)]],
+    device const float*                  alphaStrip [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= P.outW || gid.y >= P.rowCount) return;
+    const uint gy = P.startY + gid.y;
+    const uint ringRow = gy & 1023u;
+    const uint rIdx = ringRow * P.outW + gid.x;
+
+    const float4 acc = ringRGBA[rIdx];
+    const float invW = (acc.w > 1e-6f) ? (1.0f / acc.w) : 0.0f;
+    float r = tiling_sanitize_unit(acc.x * invW);
+    float g = tiling_sanitize_unit(acc.y * invW);
+    float b = tiling_sanitize_unit(acc.z * invW);
+    ringRGBA[rIdx] = float4(0.0f);
+
+    const uint pix = gid.y * P.outW + gid.x;
+    float a = 1.0f;
+    if (P.hasAlpha != 0u) {
+        a = tiling_sanitize_unit(alphaStrip[pix]);
+        if (P.premultiplyAlpha != 0u) {
+            r *= a;
+            g *= a;
+            b *= a;
+        }
+    }
+
+    const uint stride = (P.channels == 4u) ? 4u : 3u;
+    const uint dstOff = pix * stride;
+    outStrip[dstOff + 0u] = tiling_quantize_u8(r);
+    outStrip[dstOff + 1u] = tiling_quantize_u8(g);
+    outStrip[dstOff + 2u] = tiling_quantize_u8(b);
+    if (stride == 4u) {
+        outStrip[dstOff + 3u] = tiling_quantize_u8(a);
+    }
+}
+
+kernel void tiling_finalize_rows_to_rgba16(
+    device float4*                       ringRGBA   [[buffer(0)]],
+    device uint8_t*                      outStrip   [[buffer(1)]],
+    constant TilingFinalizePackedParams& P          [[buffer(2)]],
+    device const float*                  alphaStrip [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= P.outW || gid.y >= P.rowCount) return;
+    const uint gy = P.startY + gid.y;
+    const uint ringRow = gy & 1023u;
+    const uint rIdx = ringRow * P.outW + gid.x;
+
+    const float4 acc = ringRGBA[rIdx];
+    const float invW = (acc.w > 1e-6f) ? (1.0f / acc.w) : 0.0f;
+    float r = tiling_sanitize_unit(acc.x * invW);
+    float g = tiling_sanitize_unit(acc.y * invW);
+    float b = tiling_sanitize_unit(acc.z * invW);
+    ringRGBA[rIdx] = float4(0.0f);
+
+    const uint pix = gid.y * P.outW + gid.x;
+    float a = 1.0f;
+    if (P.hasAlpha != 0u) {
+        a = tiling_sanitize_unit(alphaStrip[pix]);
+        if (P.premultiplyAlpha != 0u) {
+            r *= a;
+            g *= a;
+            b *= a;
+        }
+    }
+
+    const uint strideBytes = (P.channels == 4u) ? 8u : 6u;
+    const uint dstOff = pix * strideBytes;
+    const bool be = (P.bigEndian16 != 0u);
+    tiling_store_u16_bytes(outStrip + dstOff + 0u, tiling_quantize_u16(r), be);
+    tiling_store_u16_bytes(outStrip + dstOff + 2u, tiling_quantize_u16(g), be);
+    tiling_store_u16_bytes(outStrip + dstOff + 4u, tiling_quantize_u16(b), be);
+    if (strideBytes == 8u) {
+        tiling_store_u16_bytes(outStrip + dstOff + 6u, tiling_quantize_u16(a), be);
+    }
+}
+
+kernel void tiling_tile_nchw_to_rgba8(
+    device const float*                  tileNCHW   [[buffer(0)]],
+    device uint8_t*                      outStrip   [[buffer(1)]],
+    constant TilingFinalizePackedParams& P          [[buffer(2)]],
+    device const float*                  alphaStrip [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= P.outW || gid.y >= P.rowCount) return;
+    const uint tileStride = P.srcTileStride;
+    const uint tileHW = tileStride * tileStride;
+    const uint srcPix = (P.startY + gid.y) * tileStride + gid.x;
+
+    float r = tiling_sanitize_unit(tileNCHW[0u * tileHW + srcPix]);
+    float g = tiling_sanitize_unit(tileNCHW[1u * tileHW + srcPix]);
+    float b = tiling_sanitize_unit(tileNCHW[2u * tileHW + srcPix]);
+
+    const uint pix = gid.y * P.outW + gid.x;
+    float a = 1.0f;
+    if (P.hasAlpha != 0u) {
+        a = tiling_sanitize_unit(alphaStrip[pix]);
+        if (P.premultiplyAlpha != 0u) {
+            r *= a;
+            g *= a;
+            b *= a;
+        }
+    }
+
+    const uint stride = (P.channels == 4u) ? 4u : 3u;
+    const uint dstOff = pix * stride;
+    outStrip[dstOff + 0u] = tiling_quantize_u8(r);
+    outStrip[dstOff + 1u] = tiling_quantize_u8(g);
+    outStrip[dstOff + 2u] = tiling_quantize_u8(b);
+    if (stride == 4u) {
+        outStrip[dstOff + 3u] = tiling_quantize_u8(a);
+    }
+}
+
+kernel void tiling_tile_nchw_to_rgba16(
+    device const float*                  tileNCHW   [[buffer(0)]],
+    device uint8_t*                      outStrip   [[buffer(1)]],
+    constant TilingFinalizePackedParams& P          [[buffer(2)]],
+    device const float*                  alphaStrip [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= P.outW || gid.y >= P.rowCount) return;
+    const uint tileStride = P.srcTileStride;
+    const uint tileHW = tileStride * tileStride;
+    const uint srcPix = (P.startY + gid.y) * tileStride + gid.x;
+
+    float r = tiling_sanitize_unit(tileNCHW[0u * tileHW + srcPix]);
+    float g = tiling_sanitize_unit(tileNCHW[1u * tileHW + srcPix]);
+    float b = tiling_sanitize_unit(tileNCHW[2u * tileHW + srcPix]);
+
+    const uint pix = gid.y * P.outW + gid.x;
+    float a = 1.0f;
+    if (P.hasAlpha != 0u) {
+        a = tiling_sanitize_unit(alphaStrip[pix]);
+        if (P.premultiplyAlpha != 0u) {
+            r *= a;
+            g *= a;
+            b *= a;
+        }
+    }
+
+    const uint strideBytes = (P.channels == 4u) ? 8u : 6u;
+    const uint dstOff = pix * strideBytes;
+    const bool be = (P.bigEndian16 != 0u);
+    tiling_store_u16_bytes(outStrip + dstOff + 0u, tiling_quantize_u16(r), be);
+    tiling_store_u16_bytes(outStrip + dstOff + 2u, tiling_quantize_u16(g), be);
+    tiling_store_u16_bytes(outStrip + dstOff + 4u, tiling_quantize_u16(b), be);
+    if (strideBytes == 8u) {
+        tiling_store_u16_bytes(outStrip + dstOff + 6u, tiling_quantize_u16(a), be);
+    }
+}

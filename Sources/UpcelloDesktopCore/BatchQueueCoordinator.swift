@@ -195,78 +195,181 @@ public enum BatchQueueCoordinator {
         }
     }
 
-    /// Processes all discovered items sequentially under a single loaded model and exclusive GPU lease.
-    public static func run(
+    private enum EncodeTaskOutcome: Sendable {
+        case completed(BatchItemOutcome)
+        case cancelled
+    }
+
+    /// Executes a bounded 3-stage cross-image pipeline (`Decode(k+1)` + `GPU(k)` + `Encode(k-1)`)
+    /// with strict `inFlight <= 1` decode-ahead and `inFlight <= 1` encode-behind while preserving
+    /// deterministic item order, progress events, per-item error isolation, and immediate cancellation.
+    public static func runPipelined<Decoded: Sendable, GPUResult: Sendable>(
         inputs: [URL],
-        config: BatchUpscaleConfiguration,
-        hostKind: String = "upcello-batch",
-        engine: UpcelloInferenceEngine = .shared,
+        outputURLs: [URL],
+        decodeStage: @escaping @Sendable (URL) async throws -> Decoded,
+        gpuStage: @escaping @Sendable (
+            Int,
+            URL,
+            URL,
+            Decoded,
+            @escaping @Sendable (Int, Int, Double) -> Void
+        ) async throws -> GPUResult,
+        encodeStage: @escaping @Sendable (Int, URL, URL, GPUResult) async throws -> UpcelloFileUpscaleSummary,
+        cancelPendingGPUOutput: (@Sendable (GPUResult) -> Void)? = nil,
         onEvent: (@Sendable (BatchProgressEvent) -> Void)? = nil
-    ) async throws -> BatchRunSummary {
+    ) async -> BatchRunSummary {
+        precondition(inputs.count == outputURLs.count, "inputs and outputURLs must have identical counts")
         let wallStart = CFAbsoluteTimeGetCurrent()
-        try FileManager.default.createDirectory(at: config.outputDirectory, withIntermediateDirectories: true)
-
-        let lease = try await EngineHostLease.acquireAsync(hostKind: hostKind)
-        defer { lease.release() }
-
         let total = inputs.count
         onEvent?(.started(totalItems: total))
 
         var outcomes: [BatchItemOutcome] = []
         outcomes.reserveCapacity(total)
-        var usedOutputPaths = Set<String>()
         var succeededCount = 0
         var failedCount = 0
         var totalGpuMs = 0.0
         var wasCancelled = false
 
-        for (idx, inputURL) in inputs.enumerated() {
+        guard total > 0 else {
+            let wallMs = (CFAbsoluteTimeGetCurrent() - wallStart) * 1000.0
+            return BatchRunSummary(
+                totalItems: 0,
+                succeededCount: 0,
+                failedCount: 0,
+                cancelled: Task.isCancelled,
+                totalGpuMilliseconds: 0.0,
+                totalWallMilliseconds: wallMs,
+                items: []
+            )
+        }
+
+        func startDecodeTask(for url: URL) -> Task<Result<Decoded, Error>, Never> {
+            Task.detached(priority: .userInitiated) {
+                do {
+                    try Task.checkCancellation()
+                    let decoded = try await decodeStage(url)
+                    return .success(decoded)
+                } catch {
+                    return .failure(error)
+                }
+            }
+        }
+
+        var pendingDecode: Task<Result<Decoded, Error>, Never>? = nil
+        var pendingEncode: Task<EncodeTaskOutcome, Never>? = nil
+
+        func drainPendingEncode() async {
+            guard let encTask = pendingEncode else { return }
+            pendingEncode = nil
+            switch await encTask.value {
+            case .completed(let outcome):
+                if outcome.succeeded {
+                    succeededCount += 1
+                    totalGpuMs += outcome.summary?.totalGpuMilliseconds ?? 0.0
+                } else {
+                    failedCount += 1
+                }
+                outcomes.append(outcome)
+                onEvent?(.itemCompleted(outcome))
+            case .cancelled:
+                wasCancelled = true
+            }
+        }
+
+        func cancelAndDrainPendingTasks() async {
+            if let decTask = pendingDecode {
+                decTask.cancel()
+                _ = await decTask.value
+                pendingDecode = nil
+            }
+            if let encTask = pendingEncode {
+                encTask.cancel()
+                if case .completed(let outcome) = await encTask.value {
+                    if outcome.succeeded {
+                        succeededCount += 1
+                        totalGpuMs += outcome.summary?.totalGpuMilliseconds ?? 0.0
+                    } else {
+                        failedCount += 1
+                    }
+                    outcomes.append(outcome)
+                    onEvent?(.itemCompleted(outcome))
+                }
+                pendingEncode = nil
+            }
+        }
+
+        if !Task.isCancelled {
+            pendingDecode = startDecodeTask(for: inputs[0])
+        } else {
+            wasCancelled = true
+        }
+
+        batchLoop: for idx in 0..<total {
+            if wasCancelled || Task.isCancelled {
+                wasCancelled = true
+                break batchLoop
+            }
+
+            let inputURL = inputs[idx]
+            let outURL = outputURLs[idx]
+
+            let currentDecodeTask = pendingDecode ?? startDecodeTask(for: inputURL)
+            pendingDecode = nil
+            let decodeResult = await currentDecodeTask.value
+
             if Task.isCancelled {
                 wasCancelled = true
-                break
+                break batchLoop
             }
+
+            // Stage 1 prefetch (`inFlight <= 1`): overlap `Decode(idx+1)` with `GPU(idx)` and `Encode(idx-1)`.
+            if idx + 1 < total && !Task.isCancelled {
+                pendingDecode = startDecodeTask(for: inputs[idx + 1])
+            }
+
             onEvent?(.itemStarted(index: idx, totalItems: total, inputURL: inputURL))
-            let baseOut = outputURL(for: inputURL, config: config)
-            let outURL = uniqueOutputURL(base: baseOut, inputURL: inputURL, usedPaths: &usedOutputPaths)
-            do {
-                try FileManager.default.createDirectory(
-                    at: outURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                let summary = try await UpcelloImagePipeline.upscaleFile(
-                    inputURL: inputURL,
-                    outputURL: outURL,
-                    modelURL: config.modelURL,
-                    scale: config.scale,
-                    creativity: config.creativity,
-                    requestedBitDepth: config.bitDepth,
-                    requestedFormat: config.format,
-                    metadataPolicy: config.metadataPolicy,
-                    forceStrip512MiB: config.forceStrip512MiB,
-                    engine: engine,
-                    onTileProgress: { completed, totalTiles, tileMs in
-                        onEvent?(.tileCompleted(
-                            itemIndex: idx,
-                            totalItems: total,
-                            completedTiles: completed,
-                            totalTiles: totalTiles,
-                            tileGpuMilliseconds: tileMs
-                        ))
-                    }
-                )
-                succeededCount += 1
-                totalGpuMs += summary.totalGpuMilliseconds
+
+            let decoded: Decoded
+            switch decodeResult {
+            case .success(let value):
+                decoded = value
+            case .failure(let err):
+                if err is CancellationError {
+                    wasCancelled = true
+                    break batchLoop
+                }
+                // Preserve strict output order before emitting this item's failure outcome.
+                await drainPendingEncode()
+                if wasCancelled { break batchLoop }
+                failedCount += 1
                 let outcome = BatchItemOutcome(
                     index: idx,
                     totalItems: total,
                     inputPath: inputURL.path,
-                    outputPath: outURL.path,
-                    succeeded: true,
-                    summary: summary,
-                    error: nil
+                    outputPath: nil,
+                    succeeded: false,
+                    summary: nil,
+                    error: err.localizedDescription
                 )
                 outcomes.append(outcome)
                 onEvent?(.itemCompleted(outcome))
+                continue batchLoop
+            }
+
+            if wasCancelled { break batchLoop }
+
+            // Stage 2 (`GPU(idx)`): executes sequentially on the single GPU engine actor.
+            let gpuResult: GPUResult
+            do {
+                gpuResult = try await gpuStage(idx, inputURL, outURL, decoded) { completed, totalTiles, tileMs in
+                    onEvent?(.tileCompleted(
+                        itemIndex: idx,
+                        totalItems: total,
+                        completedTiles: completed,
+                        totalTiles: totalTiles,
+                        tileGpuMilliseconds: tileMs
+                    ))
+                }
             } catch is CancellationError {
                 wasCancelled = true
                 break
@@ -274,6 +377,8 @@ public enum BatchQueueCoordinator {
                 wasCancelled = true
                 break
             } catch {
+                await drainPendingEncode()
+                if wasCancelled { break }
                 failedCount += 1
                 let outcome = BatchItemOutcome(
                     index: idx,
@@ -286,7 +391,58 @@ public enum BatchQueueCoordinator {
                 )
                 outcomes.append(outcome)
                 onEvent?(.itemCompleted(outcome))
+                continue
             }
+
+            // Enforce strict `inFlight <= 1` encode-behind and ordered `.itemCompleted` delivery.
+            await drainPendingEncode()
+            if wasCancelled || Task.isCancelled {
+                cancelPendingGPUOutput?(gpuResult)
+                wasCancelled = true
+                break
+            }
+
+            // Stage 3 (`Encode(idx)`): runs concurrently behind `Decode(idx+1)` + `GPU(idx+1)`.
+            pendingEncode = Task.detached(priority: .userInitiated) {
+                do {
+                    try Task.checkCancellation()
+                    let summary = try await encodeStage(idx, inputURL, outURL, gpuResult)
+                    return .completed(BatchItemOutcome(
+                        index: idx,
+                        totalItems: total,
+                        inputPath: inputURL.path,
+                        outputPath: outURL.path,
+                        succeeded: true,
+                        summary: summary,
+                        error: nil
+                    ))
+                } catch is CancellationError {
+                    cancelPendingGPUOutput?(gpuResult)
+                    return .cancelled
+                } catch {
+                    cancelPendingGPUOutput?(gpuResult)
+                    return .completed(BatchItemOutcome(
+                        index: idx,
+                        totalItems: total,
+                        inputPath: inputURL.path,
+                        outputPath: nil,
+                        succeeded: false,
+                        summary: nil,
+                        error: error.localizedDescription
+                    ))
+                }
+            }
+        }
+
+        if wasCancelled {
+            await cancelAndDrainPendingTasks()
+        } else {
+            if let strayDecode = pendingDecode {
+                strayDecode.cancel()
+                _ = await strayDecode.value
+                pendingDecode = nil
+            }
+            await drainPendingEncode()
         }
 
         let wallMs = (CFAbsoluteTimeGetCurrent() - wallStart) * 1000.0
@@ -298,6 +454,68 @@ public enum BatchQueueCoordinator {
             totalGpuMilliseconds: totalGpuMs,
             totalWallMilliseconds: wallMs,
             items: outcomes
+        )
+    }
+
+    /// Processes all discovered items using a bounded 3-stage cross-image pipeline
+    /// (`Decode(k+1)` + `GPU(k)` + `Encode(k-1)`, `inFlight <= 1` per CPU stage) under a single
+    /// hot model and exclusive GPU lease.
+    public static func run(
+        inputs: [URL],
+        config: BatchUpscaleConfiguration,
+        hostKind: String = "upcello-batch",
+        engine: UpcelloInferenceEngine = .shared,
+        onEvent: (@Sendable (BatchProgressEvent) -> Void)? = nil
+    ) async throws -> BatchRunSummary {
+        try FileManager.default.createDirectory(at: config.outputDirectory, withIntermediateDirectories: true)
+
+        let lease = try await EngineHostLease.acquireAsync(hostKind: hostKind)
+        defer { lease.release() }
+
+        var usedOutputPaths = Set<String>()
+        var outputURLs: [URL] = []
+        outputURLs.reserveCapacity(inputs.count)
+        for inputURL in inputs {
+            let baseOut = outputURL(for: inputURL, config: config)
+            outputURLs.append(uniqueOutputURL(base: baseOut, inputURL: inputURL, usedPaths: &usedOutputPaths))
+        }
+
+        let colorMode = config.metadataPolicy.colorManagement
+        return await runPipelined(
+            inputs: inputs,
+            outputURLs: outputURLs,
+            decodeStage: { inputURL in
+                try UpcelloImageIO.decode(url: inputURL, colorManagement: colorMode)
+            },
+            gpuStage: { _, inputURL, outURL, decoded, onTileProgress in
+                let itemWallStart = CFAbsoluteTimeGetCurrent()
+                try FileManager.default.createDirectory(
+                    at: outURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                return try await UpcelloImagePipeline.upscaleDecodedForBatch(
+                    decoded: decoded,
+                    inputURL: inputURL,
+                    outputURL: outURL,
+                    modelURL: config.modelURL,
+                    scale: config.scale,
+                    creativity: config.creativity,
+                    requestedBitDepth: config.bitDepth,
+                    requestedFormat: config.format,
+                    metadataPolicy: config.metadataPolicy,
+                    forceStrip512MiB: config.forceStrip512MiB,
+                    engine: engine,
+                    itemWallStart: itemWallStart,
+                    onTileProgress: onTileProgress
+                )
+            },
+            encodeStage: { _, _, _, gpuResult in
+                try UpcelloImagePipeline.finishBatchExport(gpuResult)
+            },
+            cancelPendingGPUOutput: { gpuResult in
+                gpuResult.cancelPendingExport()
+            },
+            onEvent: onEvent
         )
     }
 }

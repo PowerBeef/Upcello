@@ -327,6 +327,57 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
     const UpcelloTileResumeConfig *resumeConfig
 );
 
+/// Pixel format emitted per finalized horizontal row band by `upcello_engine_upscale_rgb_image_streaming`.
+typedef enum {
+    UPCELLO_STREAM_PIXEL_RGB_F32 = 0,       ///< Interleaved FP32 RGB [rowCount, outW, 3] (12 B/px)
+    UPCELLO_STREAM_PIXEL_RGB8 = 1,          ///< Packed 8-bit RGB [rowCount, outW, 3] (3 B/px, PNG-ready)
+    UPCELLO_STREAM_PIXEL_RGBA8 = 2,         ///< Packed 8-bit RGBA [rowCount, outW, 4] (4 B/px, PNG/CGImage-ready)
+    UPCELLO_STREAM_PIXEL_RGB16_BE = 3,      ///< Packed 16-bit big-endian RGB [rowCount, outW, 6] (6 B/px, PNG-ready)
+    UPCELLO_STREAM_PIXEL_RGBA16_BE = 4,     ///< Packed 16-bit big-endian RGBA [rowCount, outW, 8] (8 B/px, PNG-ready)
+    UPCELLO_STREAM_PIXEL_RGBA16_LE = 5      ///< Packed 16-bit little-endian RGBA [rowCount, outW, 8] (8 B/px, CGImage-ready)
+} UpcelloStreamPixelFormat;
+
+/// Synchronous callback delivering each finalized contiguous horizontal row band `[startRow .. startRow + rowCount)`.
+/// `bandBytes` points into the shared GPU emit buffer and is valid ONLY for the duration of this callback.
+/// Return `false` to abort streaming cleanly (`report.cancelled = true`).
+typedef bool (*UpcelloRowBandCallback)(
+    uint32_t startRow,
+    uint32_t rowCount,
+    uint32_t outputWidth,
+    UpcelloStreamPixelFormat pixelFormat,
+    const void *bandBytes,
+    uint64_t bandByteLength,
+    void *userData
+);
+
+typedef struct {
+    UpcelloStreamPixelFormat pixelFormat;
+    const float *alphaPlaneHWC;      ///< Optional [outH, outW] FP32 alpha plane (may be NULL when opaque)
+    uint64_t alphaPlaneFloatCount;   ///< Element count of `alphaPlaneHWC` (must be >= outW * outH when non-NULL)
+    bool premultiplyAlpha;           ///< false = straight alpha (PNG), true = premultiplied alpha (CGImage)
+    UpcelloRowBandCallback bandCallback;
+    void *bandUserData;
+} UpcelloStreamOutputConfig;
+
+/// Row-streaming super-resolution entry point that emits finalized tile-row bands directly from the GPU
+/// (FP32 RGB or GPU-quantized RGB8/RGBA8/RGB16/RGBA16) via `streamConfig->bandCallback` without allocating
+/// a full-frame `outRGBHWC` buffer (`-192 MiB` at 4K, `-768 MiB` at 8K).
+UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_streaming(
+    UpcelloEngineRef engine,
+    const float *srcRGBHWC,
+    uint32_t srcWidth,
+    uint32_t srcHeight,
+    uint32_t scale,
+    float timestep,
+    uint32_t bakedTimestepIndex,
+    bool forceStrip512MiB,
+    const UpcelloStreamOutputConfig *streamConfig,
+    UpcelloTileProgressCallback progressCallback,
+    UpcelloCancelCheckCallback cancelCheckCallback,
+    void *callbackUserData,
+    const UpcelloTileResumeConfig *resumeConfig
+);
+
 /// GPU Keys Bicubic (`a = -0.75`, `align_corners = false`) resize for `[srcH, srcW, C]` -> `[dstH, dstW, C]` (`C in 1..4`).
 /// Used for oversized input downscaling (> 8192 cap), alpha channels, and ISO 21496-1 HDR Gain Maps.
 bool upcello_engine_bicubic_resize_hwc(

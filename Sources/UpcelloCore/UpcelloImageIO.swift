@@ -712,40 +712,20 @@ public enum UpcelloImageIO {
         let targetCS: CGColorSpace = (metadataPolicy.colorManagement == .sRGBReference)
             ? (CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB())
             : sourceCS
-        let needsColorConversion = (metadataPolicy.colorManagement == .sRGBReference)
-            && (sourceCS.name != CGColorSpace.sRGB)
+        let needsColorConversion = needsColorSpaceConversion(metadata: metadata, metadataPolicy: metadataPolicy)
 
         let wantsAlpha = (alphaPlane != nil) && (format == .png || format == .tiff || format == .heic)
         let effectiveBits = (bitDepth >= 16 && (format == .png || format == .tiff)) ? 16 : 8
 
-        // Build sanitized EXIF/IPTC/TIFF metadata dictionary for all formats (including parallel PNG!)
-        var props = metadata.properties?.raw ?? [:]
-        props[kCGImagePropertyOrientation] = 1
-        props[kCGImagePropertyPixelWidth] = width
-        props[kCGImagePropertyPixelHeight] = height
-        props[kCGImagePropertyDepth] = effectiveBits
-        props.removeValue(forKey: kCGImagePropertyPNGDictionary)
-        if metadataPolicy.stripGPS {
-            props.removeValue(forKey: kCGImagePropertyGPSDictionary)
-        }
-        if var tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
-            tiff[kCGImagePropertyTIFFOrientation] = 1
-            tiff[kCGImagePropertyTIFFSoftware] = "Upcello"
-            props[kCGImagePropertyTIFFDictionary] = tiff
-        }
-        if var exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
-            exif[kCGImagePropertyExifPixelXDimension] = width
-            exif[kCGImagePropertyExifPixelYDimension] = height
-            props[kCGImagePropertyExifDictionary] = exif
-        }
-        if metadataPolicy.includeIPTCDigitalSourceType {
-            var iptc = (props[kCGImagePropertyIPTCDictionary] as? [CFString: Any]) ?? [:]
-            iptc[kCGImagePropertyIPTCExtDigitalSourceType] = MetadataExportPolicy.iptcCompositeTrainedAlgorithmicMediaURI
-            props[kCGImagePropertyIPTCDictionary] = iptc
-        }
-        if format == .jpeg || format == .heic {
-            props[kCGImageDestinationLossyCompressionQuality] = jpegQuality
-        }
+        let props = sanitizedExportProperties(
+            metadata: metadata,
+            width: width,
+            height: height,
+            effectiveBits: effectiveBits,
+            format: format,
+            jpegQuality: jpegQuality,
+            metadataPolicy: metadataPolicy
+        )
 
         // Fast native streaming parallel multi-slab PNG path (preserves ICC + EXIF + GPS + XMP + IPTC!).
         // Note: Apple ImageIO does not support auxiliary Gain Maps on `public.png`, so PNG always takes this path.
@@ -836,6 +816,98 @@ public enum UpcelloImageIO {
             throw UpcelloImageIOError.encodeFinalizeFailed(url)
         }
         _ = try fm.replaceItemAt(url, withItemAt: tmpURL, backupItemName: nil, options: [])
+    }
+
+    public static func needsColorSpaceConversion(
+        metadata: UpcelloSourceMetadata,
+        metadataPolicy: MetadataExportPolicy
+    ) -> Bool {
+        let sourceCS = metadata.resolvedColorSpace()
+        return (metadataPolicy.colorManagement == .sRGBReference) && (sourceCS.name != CGColorSpace.sRGB)
+    }
+
+    private static func sanitizedExportProperties(
+        metadata: UpcelloSourceMetadata,
+        width: Int,
+        height: Int,
+        effectiveBits: Int,
+        format: UpcelloImageFormat,
+        jpegQuality: Double,
+        metadataPolicy: MetadataExportPolicy
+    ) -> [CFString: Any] {
+        var props = metadata.properties?.raw ?? [:]
+        props[kCGImagePropertyOrientation] = 1
+        props[kCGImagePropertyPixelWidth] = width
+        props[kCGImagePropertyPixelHeight] = height
+        props[kCGImagePropertyDepth] = effectiveBits
+        props.removeValue(forKey: kCGImagePropertyPNGDictionary)
+        if metadataPolicy.stripGPS {
+            props.removeValue(forKey: kCGImagePropertyGPSDictionary)
+        }
+        if var tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            tiff[kCGImagePropertyTIFFOrientation] = 1
+            tiff[kCGImagePropertyTIFFSoftware] = "Upcello"
+            props[kCGImagePropertyTIFFDictionary] = tiff
+        }
+        if var exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            exif[kCGImagePropertyExifPixelXDimension] = width
+            exif[kCGImagePropertyExifPixelYDimension] = height
+            props[kCGImagePropertyExifDictionary] = exif
+        }
+        if metadataPolicy.includeIPTCDigitalSourceType {
+            var iptc = (props[kCGImagePropertyIPTCDictionary] as? [CFString: Any]) ?? [:]
+            iptc[kCGImagePropertyIPTCExtDigitalSourceType] = MetadataExportPolicy.iptcCompositeTrainedAlgorithmicMediaURI
+            props[kCGImagePropertyIPTCDictionary] = iptc
+        }
+        if format == .jpeg || format == .heic {
+            props[kCGImageDestinationLossyCompressionQuality] = jpegQuality
+        }
+        return props
+    }
+
+    /// Creates a row-streaming `StreamingPNGEncoder` configured with exact ICC, EXIF, GPS-strip,
+    /// and IPTC `DigitalSourceType` parity against `UpcelloImageIO.encode(..., format: .png)`.
+    public static func makeStreamingPNGEncoder(
+        width: Int,
+        height: Int,
+        hasAlpha: Bool,
+        bitDepth: Int,
+        metadata: UpcelloSourceMetadata,
+        metadataPolicy: MetadataExportPolicy = .default,
+        compressionLevel: Int32 = 3,
+        to url: URL
+    ) throws -> StreamingPNGEncoder {
+        let sourceCS = metadata.resolvedColorSpace()
+        let targetCS: CGColorSpace = (metadataPolicy.colorManagement == .sRGBReference)
+            ? (CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB())
+            : sourceCS
+        let effectiveBits = (bitDepth >= 16) ? 16 : 8
+        let props = sanitizedExportProperties(
+            metadata: metadata,
+            width: width,
+            height: height,
+            effectiveBits: effectiveBits,
+            format: .png,
+            jpegQuality: 1.0,
+            metadataPolicy: metadataPolicy
+        )
+        let iccData = targetCS.copyICCData() as Data?
+        let dstURI = metadataPolicy.includeIPTCDigitalSourceType
+            ? MetadataExportPolicy.iptcCompositeTrainedAlgorithmicMediaURI
+            : nil
+        let extraChunks = synthesizePNGMetadataChunks(from: props)
+        return try StreamingPNGEncoder(
+            width: width,
+            height: height,
+            hasAlpha: hasAlpha,
+            bitDepth: effectiveBits,
+            iccProfileData: iccData,
+            softwareTag: "Upcello",
+            digitalSourceTypeURI: dstURI,
+            extraChunks: extraChunks,
+            compressionLevel: compressionLevel,
+            to: url
+        )
     }
 
     /// Creates an 8-bit display-ready `CGImage` from floating-point `[0, 1]` HWC RGB (+ optional alpha)
@@ -1638,7 +1710,7 @@ public enum UpcelloImagePipeline {
     }
 
     /// Builds a per-tile boundary callback handling atomic disk checkpointing (synchronously or via
-    /// an optional `AsyncCheckpointWriter`), `.serious` thermal cooldown pacing, and `.critical`
+    /// an optional `AsyncCheckpointWriter`), adaptive EMA `.serious` thermal pacing, and `.critical`
     /// thermal auto-pause at tile boundaries.
     public static func makeTileBoundaryHandler(
         checkpointStore: UpcelloTileCheckpointStore?,
@@ -1651,11 +1723,15 @@ public enum UpcelloImagePipeline {
         asyncWriter: AsyncCheckpointWriter? = nil
     ) -> @Sendable (TileBoundarySnapshot) -> TileBoundaryAction {
         let manifestLock = OSAllocatedUnfairLock<TileCheckpointManifest?>(initialState: initialManifest)
+        let governorLock = OSAllocatedUnfairLock<AdaptiveThermalGovernor>(initialState: AdaptiveThermalGovernor())
         return { snap in
-            let guidance = ThermalPolicy.guidance(
-                level: thermalLevelProvider(),
-                isLowPowerModeEnabled: lowPowerProvider()
-            )
+            let guidance = governorLock.withLock { gov in
+                gov.evaluate(
+                    level: thermalLevelProvider(),
+                    isLowPowerModeEnabled: lowPowerProvider(),
+                    tileDurationMs: snap.tileGpuMilliseconds
+                )
+            }
             onThermalBanner?(guidance.userBannerText)
 
             let cancelled = shouldCancel()
@@ -1735,8 +1811,8 @@ public enum UpcelloImagePipeline {
 
     /// Builds a zero-copy per-tile boundary callback handling active-band atomic disk checkpointing
     /// directly from unified-memory `bufRing` and finalized `outRGB` rows (avoiding intermediate
-    /// `+64..128 MiB` `Data(bytes:)` heap copies), `.serious` thermal cooldown pacing, and `.critical`
-    /// thermal auto-pause at tile boundaries.
+    /// `+64..128 MiB` `Data(bytes:)` heap copies), optional overlapped row-streaming export sink
+    /// (`onNewlyEmittedRows`), adaptive EMA `.serious` thermal pacing, and `.critical` thermal auto-pause.
     ///
     /// Callers supplying an `asyncWriter` MUST pair this callback with
     /// `beforeRingAccumulate: { asyncWriter.drainSync() }` on `UpcelloInferenceEngine` so all in-flight
@@ -1750,9 +1826,11 @@ public enum UpcelloImagePipeline {
         lowPowerProvider: @escaping @Sendable () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled },
         onThermalBanner: (@Sendable (String?) -> Void)? = nil,
         onCheckpointSaved: (@Sendable (TileCheckpointManifest) -> Void)? = nil,
-        asyncWriter: AsyncCheckpointWriter? = nil
+        asyncWriter: AsyncCheckpointWriter? = nil,
+        onNewlyEmittedRows: (@Sendable (Int, Int, UnsafeRawBufferPointer) -> Bool)? = nil
     ) -> @Sendable (TileBoundaryRawSnapshot) -> TileBoundaryAction {
         let manifestLock = OSAllocatedUnfairLock<TileCheckpointManifest?>(initialState: initialManifest)
+        let governorLock = OSAllocatedUnfairLock<AdaptiveThermalGovernor>(initialState: AdaptiveThermalGovernor())
         return { snap in
             let completedTiles = unsafe snap.completedTiles
             let totalTiles = unsafe snap.totalTiles
@@ -1764,10 +1842,13 @@ public enum UpcelloImagePipeline {
             let tileGpuMilliseconds = unsafe snap.tileGpuMilliseconds
             let ringBytesCount = UInt64((unsafe snap.ringBufferBytes)?.count ?? 0)
 
-            let guidance = ThermalPolicy.guidance(
-                level: thermalLevelProvider(),
-                isLowPowerModeEnabled: lowPowerProvider()
-            )
+            let guidance = governorLock.withLock { gov in
+                gov.evaluate(
+                    level: thermalLevelProvider(),
+                    isLowPowerModeEnabled: lowPowerProvider(),
+                    tileDurationMs: tileGpuMilliseconds
+                )
+            }
             onThermalBanner?(guidance.userBannerText)
 
             let cancelled = shouldCancel()
@@ -1831,6 +1912,16 @@ public enum UpcelloImagePipeline {
                 }
             }
 
+            if !cancelled && !shouldPauseThermal,
+               let rowSink = unsafe onNewlyEmittedRows,
+               newlyEmittedRowCount > 0,
+               let rgbBytes = unsafe snap.newlyEmittedRGBBytes {
+                let keepGoing = unsafe rowSink(newlyEmittedStartRow, newlyEmittedRowCount, rgbBytes)
+                if !keepGoing {
+                    return .cancel
+                }
+            }
+
             if cancelled {
                 return .cancel
             }
@@ -1851,7 +1942,86 @@ public enum UpcelloImagePipeline {
         }
     }
 
-    public static func upscaleFile(
+    /// Output of Stage 2 (GPU inference + optional overlapped row-streaming PNG) handed off to
+    /// Stage 3 (background file export) in `BatchQueueCoordinator`'s 3-stage pipeline.
+    public struct BatchGPUResult: Sendable {
+        public let inputURL: URL
+        public let outputURL: URL
+        public let format: UpcelloImageFormat
+        public let bitDepth: Int
+        public let sourceMeta: UpcelloSourceMetadata
+        public let plan: TileGridPlan
+        public let scale: UpscaleFactor
+        public let creativity: CreativityLevel
+        public let metadataPolicy: MetadataExportPolicy
+        public let loadStats: EngineLoadStats
+        public let outputWidth: Int
+        public let outputHeight: Int
+        public let tileRows: Int
+        public let tileColumns: Int
+        public let totalTiles: Int
+        public let vaeEncGpuMilliseconds: Double
+        public let ditGpuMilliseconds: Double
+        public let vaeDecGpuMilliseconds: Double
+        public let tilingGpuMilliseconds: Double
+        public let totalGpuMilliseconds: Double
+        public let heapSizeBytes: UInt64
+        public let ringBufferBytes: UInt64
+        public let itemWallStart: Double
+        internal let rgbHWC: [Float]?
+        internal let outputAlpha: [Float]?
+        internal let outputGainMap: UpcelloGainMapData?
+        internal let streamingPNG: StreamingPNGEncoder?
+
+        /// Cancels any uncommitted streaming PNG temporary file if the batch is aborted before Stage 3 runs.
+        public func cancelPendingExport() {
+            streamingPNG?.cancel()
+        }
+    }
+
+    @unsafe
+    private static func submitStreamingFP32Band(
+        _ rgbBytes: UnsafeRawBufferPointer,
+        rowCount: Int,
+        outputWidth: Int,
+        encoder: StreamingPNGEncoder,
+        needsColorConversion: Bool,
+        sourceMeta: UpcelloSourceMetadata
+    ) throws {
+        guard rowCount > 0 else { return }
+        if needsColorConversion {
+            let expectedFloats = rowCount * outputWidth * 3
+            let expectedBytes = expectedFloats * MemoryLayout<Float>.stride
+            let actualBytes = rgbBytes.count
+            guard actualBytes >= expectedBytes, let srcBase = rgbBytes.baseAddress else {
+                throw ParallelPNGError.invalidBufferSize(expected: expectedBytes, actual: actualBytes)
+            }
+            var bandFloats = [Float](repeating: 0, count: expectedFloats)
+            bandFloats.withUnsafeMutableBytes { dst in
+                if let dstBase = dst.baseAddress {
+                    unsafe memcpy(dstBase, srcBase, expectedBytes)
+                }
+            }
+            let srcCS = sourceMeta.resolvedColorSpace()
+            let srgbCS = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            let converted = UpcelloImageIO.convertRGBColorSpace(
+                rgbHWC: bandFloats,
+                width: outputWidth,
+                height: rowCount,
+                from: srcCS,
+                to: srgbCS
+            ) ?? bandFloats
+            try encoder.submitFP32Band(rgbHWC: converted, alphaPlane: nil, rowCount: rowCount)
+        } else {
+            try unsafe encoder.submitFP32Band(rgbBytes: rgbBytes, alphaBytes: nil, rowCount: rowCount)
+        }
+    }
+
+    /// Executes GPU super-resolution on a pre-decoded image, overlapping row-streaming PNG deflate
+    /// across tile rows for opaque PNG outputs and returning a lightweight `BatchGPUResult` ready
+    /// for Stage 3 background export (`finishBatchExport`).
+    public static func upscaleDecodedForBatch(
+        decoded: UpcelloDecodedImage,
         inputURL: URL,
         outputURL: URL,
         modelURL: URL,
@@ -1865,67 +2035,98 @@ public enum UpcelloImagePipeline {
         resumeManifest: TileCheckpointManifest? = nil,
         modelTierID: String = "kandinsky-sr2-studio",
         engine: UpcelloInferenceEngine = .shared,
+        itemWallStart: Double = CFAbsoluteTimeGetCurrent(),
         onThermalBanner: (@Sendable (String?) -> Void)? = nil,
         onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil,
         checkpointWriter: AsyncCheckpointWriter? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
-    ) async throws -> UpcelloFileUpscaleSummary {
-        let wallStart = CFAbsoluteTimeGetCurrent()
+    ) async throws -> BatchGPUResult {
         try await checkThermalSafetyBeforeDispatch()
 
-        // Decode inside an inner scope so `decoded.rgbHWC` is freed BEFORE encoding the 8K output!
-        let sourceMeta: UpcelloSourceMetadata
-        let plan: TileGridPlan
+        let sourceMeta = decoded.metadata
+        let plan = TileGridPlanner.plan(
+            inputSize: PixelSize(width: decoded.width, height: decoded.height),
+            scale: scale.rawValue
+        )
         let jobID = resumeManifest?.jobID ?? UUID()
         let format = requestedFormat ?? UpcelloImageFormat.infer(from: outputURL)
+        let bitDepth = requestedBitDepth ?? ((format == .png || format == .tiff) ? sourceMeta.originalBitDepth : 8)
         let effectiveCancel: @Sendable () -> Bool = {
             Task.isCancelled || (shouldCancel?() ?? false)
         }
-        let turn: (
-            loadStats: EngineLoadStats,
-            upscaled: ImageUpscaleOutput,
-            outputAlpha: [Float]?,
-            outputGainMap: UpcelloGainMapData?
-        )
 
-        do {
-            let decoded = try UpcelloImageIO.decode(url: inputURL, colorManagement: metadataPolicy.colorManagement)
-            sourceMeta = decoded.metadata
-            plan = TileGridPlanner.plan(
-                inputSize: PixelSize(width: decoded.width, height: decoded.height),
-                scale: scale.rawValue
+        let resumeState: TileResumeState?
+        if let resumeManifest, let store = checkpointStore {
+            resumeState = try store.loadResumeState(for: resumeManifest)
+        } else {
+            resumeState = nil
+        }
+
+        let manifest: TileCheckpointManifest? = (checkpointStore != nil && plan.totalTiles > 1)
+            ? (resumeManifest ?? TileCheckpointManifest(
+                jobID: jobID,
+                inputPath: inputURL.path,
+                inputFilename: inputURL.lastPathComponent,
+                outputPath: outputURL.path,
+                modelTierID: modelTierID,
+                scale: scale.rawValue,
+                creativity: creativity.rawValue,
+                inputWidth: decoded.width,
+                inputHeight: decoded.height,
+                workingWidth: plan.workingInputSize.width,
+                workingHeight: plan.workingInputSize.height,
+                outputWidth: plan.outputSize.width,
+                outputHeight: plan.outputSize.height,
+                tileRows: plan.rows,
+                tileColumns: plan.columns,
+                totalTiles: plan.totalTiles,
+                exportFormat: format.rawValue,
+                exportBitDepth: bitDepth,
+                stripGPS: metadataPolicy.stripGPS,
+                useSRGBReference: metadataPolicy.colorManagement == .sRGBReference,
+                includeIPTCDigitalSourceType: metadataPolicy.includeIPTCDigitalSourceType
+            ))
+            : nil
+
+        // Overlap row-streaming PNG deflate directly with tile-row GPU execution for opaque PNG exports.
+        let useStreamingPNG = (format == .png && decoded.alphaPlane == nil)
+        let streamingEncoder: StreamingPNGEncoder?
+        let needsColorConversion = UpcelloImageIO.needsColorSpaceConversion(metadata: sourceMeta, metadataPolicy: metadataPolicy)
+        if useStreamingPNG {
+            streamingEncoder = try UpcelloImageIO.makeStreamingPNGEncoder(
+                width: plan.outputSize.width,
+                height: plan.outputSize.height,
+                hasAlpha: false,
+                bitDepth: bitDepth,
+                metadata: sourceMeta,
+                metadataPolicy: metadataPolicy,
+                to: outputURL
             )
-            let resumeState: TileResumeState?
-            if let resumeManifest, let store = checkpointStore {
-                resumeState = try store.loadResumeState(for: resumeManifest)
-            } else {
-                resumeState = nil
+        } else {
+            streamingEncoder = nil
+        }
+
+        let streamErrorLock = OSAllocatedUnfairLock<Error?>(initialState: nil)
+        do {
+            // If resuming a checkpointed multi-tile PNG, seed already-emitted rows into the streaming encoder first.
+            if let encoder = streamingEncoder, let rs = resumeState, rs.emittedRows > 0 {
+                let clampedRows = min(rs.emittedRows, plan.outputSize.height)
+                let expectedBytes = clampedRows * plan.outputSize.width * 3 * MemoryLayout<Float>.stride
+                guard rs.emittedRGBData.count >= expectedBytes else {
+                    throw UpcelloEngineError.invalidInputShape("Checkpoint output row data truncated for streaming PNG resume.")
+                }
+                try unsafe rs.emittedRGBData.withUnsafeBytes { raw in
+                    let slice = unsafe UnsafeRawBufferPointer(rebasing: raw.prefix(expectedBytes))
+                    try unsafe submitStreamingFP32Band(
+                        slice,
+                        rowCount: clampedRows,
+                        outputWidth: plan.outputSize.width,
+                        encoder: encoder,
+                        needsColorConversion: needsColorConversion,
+                        sourceMeta: sourceMeta
+                    )
+                }
             }
-            let manifest: TileCheckpointManifest? = (checkpointStore != nil && plan.totalTiles > 1)
-                ? (resumeManifest ?? TileCheckpointManifest(
-                    jobID: jobID,
-                    inputPath: inputURL.path,
-                    inputFilename: inputURL.lastPathComponent,
-                    outputPath: outputURL.path,
-                    modelTierID: modelTierID,
-                    scale: scale.rawValue,
-                    creativity: creativity.rawValue,
-                    inputWidth: decoded.width,
-                    inputHeight: decoded.height,
-                    workingWidth: plan.workingInputSize.width,
-                    workingHeight: plan.workingInputSize.height,
-                    outputWidth: plan.outputSize.width,
-                    outputHeight: plan.outputSize.height,
-                    tileRows: plan.rows,
-                    tileColumns: plan.columns,
-                    totalTiles: plan.totalTiles,
-                    exportFormat: format.rawValue,
-                    exportBitDepth: requestedBitDepth ?? ((format == .png || format == .tiff) ? decoded.originalBitDepth : 8),
-                    stripGPS: metadataPolicy.stripGPS,
-                    useSRGBReference: metadataPolicy.colorManagement == .sRGBReference,
-                    includeIPTCDigitalSourceType: metadataPolicy.includeIPTCDigitalSourceType
-                ))
-                : nil
 
             let effectiveWriter: AsyncCheckpointWriter? = checkpointWriter
                 ?? checkpointStore.flatMap { store in
@@ -1936,13 +2137,41 @@ public enum UpcelloImagePipeline {
             } else {
                 nil
             }
-            let boundaryHandler = unsafe makeTileBoundaryRawHandler(
-                checkpointStore: checkpointStore,
-                initialManifest: manifest,
-                shouldCancel: effectiveCancel,
-                onThermalBanner: onThermalBanner,
-                asyncWriter: effectiveWriter
-            )
+
+            let outWidth = plan.outputSize.width
+            let boundaryHandler: @Sendable (TileBoundaryRawSnapshot) -> TileBoundaryAction = if let encoder = streamingEncoder {
+                unsafe makeTileBoundaryRawHandler(
+                    checkpointStore: checkpointStore,
+                    initialManifest: manifest,
+                    shouldCancel: effectiveCancel,
+                    onThermalBanner: onThermalBanner,
+                    asyncWriter: effectiveWriter,
+                    onNewlyEmittedRows: { _, rowCount, rgbBytes in
+                        do {
+                            try unsafe submitStreamingFP32Band(
+                                rgbBytes,
+                                rowCount: rowCount,
+                                outputWidth: outWidth,
+                                encoder: encoder,
+                                needsColorConversion: needsColorConversion,
+                                sourceMeta: sourceMeta
+                            )
+                            return true
+                        } catch {
+                            streamErrorLock.withLock { if $0 == nil { $0 = error } }
+                            return false
+                        }
+                    }
+                )
+            } else {
+                unsafe makeTileBoundaryRawHandler(
+                    checkpointStore: checkpointStore,
+                    initialManifest: manifest,
+                    shouldCancel: effectiveCancel,
+                    onThermalBanner: onThermalBanner,
+                    asyncWriter: effectiveWriter
+                )
+            }
 
             let gm = decoded.gainMap
             let rawTurn: (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?)
@@ -1974,9 +2203,16 @@ public enum UpcelloImagePipeline {
                 throw UpcelloImageIOError.thermalPaused(checkpointID: manifest?.jobID, completedTiles: done, totalTiles: total)
             } catch {
                 if let effectiveWriter { _ = await effectiveWriter.drain() }
+                if let streamErr = streamErrorLock.withLock({ $0 }) {
+                    throw streamErr
+                }
                 throw error
             }
             if let effectiveWriter { _ = await effectiveWriter.drain() }
+            if let streamErr = streamErrorLock.withLock({ $0 }) {
+                throw streamErr
+            }
+
             let outGM: UpcelloGainMapData?
             if let gm, let resized = rawTurn.outputGainMap {
                 outGM = UpcelloGainMapData(
@@ -1991,62 +2227,162 @@ public enum UpcelloImagePipeline {
             } else {
                 outGM = nil
             }
-            turn = (rawTurn.loadStats, rawTurn.upscaled, rawTurn.outputAlpha, outGM)
+
+            // When rows were already streamed into `streamingEncoder`, drop the FP32 output array immediately!
+            let retainedRGB: [Float]? = (streamingEncoder != nil) ? nil : rawTurn.upscaled.rgbHWC
+            return BatchGPUResult(
+                inputURL: inputURL,
+                outputURL: outputURL,
+                format: format,
+                bitDepth: bitDepth,
+                sourceMeta: sourceMeta,
+                plan: plan,
+                scale: scale,
+                creativity: creativity,
+                metadataPolicy: metadataPolicy,
+                loadStats: rawTurn.loadStats,
+                outputWidth: rawTurn.upscaled.outputWidth,
+                outputHeight: rawTurn.upscaled.outputHeight,
+                tileRows: rawTurn.upscaled.tileRows,
+                tileColumns: rawTurn.upscaled.tileColumns,
+                totalTiles: rawTurn.upscaled.totalTiles,
+                vaeEncGpuMilliseconds: rawTurn.upscaled.vaeEncGpuMilliseconds,
+                ditGpuMilliseconds: rawTurn.upscaled.ditGpuMilliseconds,
+                vaeDecGpuMilliseconds: rawTurn.upscaled.vaeDecGpuMilliseconds,
+                tilingGpuMilliseconds: rawTurn.upscaled.tilingGpuMilliseconds,
+                totalGpuMilliseconds: rawTurn.upscaled.totalGpuMilliseconds,
+                heapSizeBytes: rawTurn.upscaled.heapSizeBytes,
+                ringBufferBytes: rawTurn.upscaled.ringBufferBytes,
+                itemWallStart: itemWallStart,
+                rgbHWC: retainedRGB,
+                outputAlpha: rawTurn.outputAlpha,
+                outputGainMap: outGM,
+                streamingPNG: streamingEncoder
+            )
+        } catch {
+            streamingEncoder?.cancel()
+            throw error
+        }
+    }
+
+    /// Completes Stage 3 file export for a `BatchGPUResult` (finishing overlapped `StreamingPNGEncoder`
+    /// or encoding HEIC/JPEG/TIFF/alpha-PNG on a background CPU thread).
+    public static func finishBatchExport(_ result: BatchGPUResult) throws -> UpcelloFileUpscaleSummary {
+        if let encoder = result.streamingPNG {
+            try encoder.finish()
+        } else {
+            guard let rgb = result.rgbHWC else {
+                throw UpcelloImageIOError.encodeImageCreationFailed
+            }
+            try UpcelloImageIO.encode(
+                rgbHWC: rgb,
+                width: result.outputWidth,
+                height: result.outputHeight,
+                alphaPlane: result.outputAlpha,
+                metadata: result.sourceMeta,
+                to: result.outputURL,
+                format: result.format,
+                bitDepth: result.bitDepth,
+                upscaledGainMap: result.outputGainMap,
+                metadataPolicy: result.metadataPolicy
+            )
         }
 
-        try Task.checkCancellation()
-
-        let bitDepth = requestedBitDepth ?? ((format == .png || format == .tiff) ? sourceMeta.originalBitDepth : 8)
-
-        try UpcelloImageIO.encode(
-            rgbHWC: turn.upscaled.rgbHWC,
-            width: turn.upscaled.outputWidth,
-            height: turn.upscaled.outputHeight,
-            alphaPlane: turn.outputAlpha,
-            metadata: sourceMeta,
-            to: outputURL,
-            format: format,
-            bitDepth: bitDepth,
-            upscaledGainMap: turn.outputGainMap,
-            metadataPolicy: metadataPolicy
-        )
-        checkpointStore?.removeCheckpoint(jobID: jobID)
-
-        let wallMs = (CFAbsoluteTimeGetCurrent() - wallStart) * 1000.0
-        let preservedGM = (turn.outputGainMap != nil) && (format == .heic || format == .jpeg)
+        let wallMs = (CFAbsoluteTimeGetCurrent() - result.itemWallStart) * 1000.0
+        let preservedGM = (result.outputGainMap != nil) && (result.format == .heic || result.format == .jpeg)
         return UpcelloFileUpscaleSummary(
-            inputPath: inputURL.path,
-            outputPath: outputURL.path,
-            format: format.rawValue,
-            bitDepth: bitDepth,
-            inputWidth: sourceMeta.width,
-            inputHeight: sourceMeta.height,
-            workingWidth: plan.workingInputSize.width,
-            workingHeight: plan.workingInputSize.height,
-            outputWidth: turn.upscaled.outputWidth,
-            outputHeight: turn.upscaled.outputHeight,
-            scale: scale.rawValue,
-            creativity: creativity.rawValue,
-            creativityLabel: creativity.semanticLabel,
-            wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
-            preservedICCProfile: sourceMeta.colorSpaceICCData != nil,
-            preservedAlpha: turn.outputAlpha != nil && (format == .png || format == .tiff || format == .heic),
+            inputPath: result.inputURL.path,
+            outputPath: result.outputURL.path,
+            format: result.format.rawValue,
+            bitDepth: result.bitDepth,
+            inputWidth: result.sourceMeta.width,
+            inputHeight: result.sourceMeta.height,
+            workingWidth: result.plan.workingInputSize.width,
+            workingHeight: result.plan.workingInputSize.height,
+            outputWidth: result.outputWidth,
+            outputHeight: result.outputHeight,
+            scale: result.scale.rawValue,
+            creativity: result.creativity.rawValue,
+            creativityLabel: result.creativity.semanticLabel,
+            wasDownscaledForOutputCap: result.plan.wasDownscaledForOutputCap,
+            preservedICCProfile: result.sourceMeta.colorSpaceICCData != nil,
+            preservedAlpha: result.outputAlpha != nil && (result.format == .png || result.format == .tiff || result.format == .heic),
             preservedGainMap: preservedGM,
-            tierID: turn.loadStats.tierID,
-            heapMiB: turn.upscaled.heapSizeBytes / (1024 * 1024),
-            ringBufferMiB: Double(turn.upscaled.ringBufferBytes) / (1024.0 * 1024.0),
-            psoArchiveHit: turn.loadStats.psoArchiveHit,
-            psoCompileMilliseconds: turn.loadStats.psoCompileMilliseconds,
-            tileRows: turn.upscaled.tileRows,
-            tileColumns: turn.upscaled.tileColumns,
-            totalTiles: turn.upscaled.totalTiles,
-            vaeEncGpuMilliseconds: turn.upscaled.vaeEncGpuMilliseconds,
-            ditGpuMilliseconds: turn.upscaled.ditGpuMilliseconds,
-            vaeDecGpuMilliseconds: turn.upscaled.vaeDecGpuMilliseconds,
-            tilingGpuMilliseconds: turn.upscaled.tilingGpuMilliseconds,
-            totalGpuMilliseconds: turn.upscaled.totalGpuMilliseconds,
+            tierID: result.loadStats.tierID,
+            heapMiB: result.heapSizeBytes / (1024 * 1024),
+            ringBufferMiB: Double(result.ringBufferBytes) / (1024.0 * 1024.0),
+            psoArchiveHit: result.loadStats.psoArchiveHit,
+            psoCompileMilliseconds: result.loadStats.psoCompileMilliseconds,
+            tileRows: result.tileRows,
+            tileColumns: result.tileColumns,
+            totalTiles: result.totalTiles,
+            vaeEncGpuMilliseconds: result.vaeEncGpuMilliseconds,
+            ditGpuMilliseconds: result.ditGpuMilliseconds,
+            vaeDecGpuMilliseconds: result.vaeDecGpuMilliseconds,
+            tilingGpuMilliseconds: result.tilingGpuMilliseconds,
+            totalGpuMilliseconds: result.totalGpuMilliseconds,
             totalWallMilliseconds: wallMs
         )
+    }
+
+    public static func upscaleFile(
+        inputURL: URL,
+        outputURL: URL,
+        modelURL: URL,
+        scale: UpscaleFactor,
+        creativity: CreativityLevel = .balanced,
+        requestedBitDepth: Int? = nil,
+        requestedFormat: UpcelloImageFormat? = nil,
+        metadataPolicy: MetadataExportPolicy = .default,
+        forceStrip512MiB: Bool = false,
+        checkpointStore: UpcelloTileCheckpointStore? = nil,
+        resumeManifest: TileCheckpointManifest? = nil,
+        modelTierID: String = "kandinsky-sr2-studio",
+        engine: UpcelloInferenceEngine = .shared,
+        onThermalBanner: (@Sendable (String?) -> Void)? = nil,
+        onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil,
+        checkpointWriter: AsyncCheckpointWriter? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) async throws -> UpcelloFileUpscaleSummary {
+        let wallStart = CFAbsoluteTimeGetCurrent()
+        let jobID = resumeManifest?.jobID ?? UUID()
+
+        // Decode inside an inner scope so `decoded.rgbHWC` is freed BEFORE finalizing 8K export!
+        let gpuResult: BatchGPUResult
+        do {
+            let decoded = try UpcelloImageIO.decode(url: inputURL, colorManagement: metadataPolicy.colorManagement)
+            gpuResult = try await upscaleDecodedForBatch(
+                decoded: decoded,
+                inputURL: inputURL,
+                outputURL: outputURL,
+                modelURL: modelURL,
+                scale: scale,
+                creativity: creativity,
+                requestedBitDepth: requestedBitDepth,
+                requestedFormat: requestedFormat,
+                metadataPolicy: metadataPolicy,
+                forceStrip512MiB: forceStrip512MiB,
+                checkpointStore: checkpointStore,
+                resumeManifest: resumeManifest,
+                modelTierID: modelTierID,
+                engine: engine,
+                itemWallStart: wallStart,
+                onThermalBanner: onThermalBanner,
+                onTileProgress: onTileProgress,
+                checkpointWriter: checkpointWriter,
+                shouldCancel: shouldCancel
+            )
+        }
+
+        do {
+            try Task.checkCancellation()
+            let summary = try finishBatchExport(gpuResult)
+            checkpointStore?.removeCheckpoint(jobID: jobID)
+            return summary
+        } catch {
+            gpuResult.cancelPendingExport()
+            throw error
+        }
     }
 
     /// Runs a single-tile (`1024 × 1024` output) instant preview crop centered at `(cropOriginX, cropOriginY)` in input space.
