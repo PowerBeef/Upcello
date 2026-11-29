@@ -17,7 +17,7 @@
       "minimumMemoryGiB": 16,
       "bundleIdentifier": "com.patricedery.upcello.mac",
       "cliBundleIdentifier": "com.patricedery.upcello.cli",
-      "distribution": "direct-dmg-sparkle"
+      "distribution": "direct-dmg"
     },
     "iOS": {
       "minimumVersion": "27.0",

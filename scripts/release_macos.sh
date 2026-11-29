@@ -199,6 +199,14 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 LIB_DIR="${PREFIX}/lib/upcello"
 BIN_DIR="${PREFIX}/bin"
 
+path_is_writable() {
+    local p="$1"
+    while [[ ! -e "$p" && "$p" != "/" ]]; do
+        p="$(dirname "$p")"
+    done
+    [[ -w "$p" ]]
+}
+
 install_files() {
     mkdir -p "$LIB_DIR" "$BIN_DIR"
     rm -rf "$LIB_DIR/UpcelloRuntime_UpcelloKernels.bundle"
@@ -208,7 +216,7 @@ install_files() {
     ln -sf "$LIB_DIR/upcello" "$BIN_DIR/upcello"
 }
 
-if [[ -w "$(dirname "$BIN_DIR")" ]] || [[ -w "$BIN_DIR" ]]; then
+if path_is_writable "$BIN_DIR" && path_is_writable "$LIB_DIR"; then
     install_files
 else
     echo "Administrator privileges required to install into ${PREFIX}..."
@@ -233,12 +241,23 @@ PREFIX="/usr/local"
 if [[ "${1:-}" == "--prefix" && -n "${2:-}" ]]; then
     PREFIX="$2"
 fi
-if [[ -w "${PREFIX}/bin" ]]; then
-    rm -f "${PREFIX}/bin/upcello"
-    rm -rf "${PREFIX}/lib/upcello"
+BIN_DIR="${PREFIX}/bin"
+LIB_DIR="${PREFIX}/lib/upcello"
+
+path_is_writable() {
+    local p="$1"
+    while [[ ! -e "$p" && "$p" != "/" ]]; do
+        p="$(dirname "$p")"
+    done
+    [[ -w "$p" ]]
+}
+
+if path_is_writable "$BIN_DIR" && path_is_writable "$(dirname "$LIB_DIR")" && { [[ ! -e "$LIB_DIR" ]] || [[ -w "$LIB_DIR" ]]; }; then
+    rm -f "${BIN_DIR}/upcello"
+    rm -rf "${LIB_DIR}"
 else
-    sudo rm -f "${PREFIX}/bin/upcello"
-    sudo rm -rf "${PREFIX}/lib/upcello"
+    sudo rm -f "${BIN_DIR}/upcello"
+    sudo rm -rf "${LIB_DIR}"
 fi
 echo "Uninstalled upcello from ${PREFIX}."
 EOF

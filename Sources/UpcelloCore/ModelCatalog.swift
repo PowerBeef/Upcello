@@ -13,6 +13,30 @@ public struct ModelCatalogEntry: Codable, Equatable, Identifiable, Sendable {
     public let downloadURL: URL
     public let activationHeapMiB: Int
 
+    public init(
+        id: String,
+        tier: ComputeTier,
+        displayName: String,
+        summary: String,
+        hostingRepo: String,
+        filename: String,
+        approximateBytes: UInt64,
+        sha256: String,
+        downloadURL: URL,
+        activationHeapMiB: Int
+    ) {
+        self.id = id
+        self.tier = tier
+        self.displayName = displayName
+        self.summary = summary
+        self.hostingRepo = hostingRepo
+        self.filename = filename
+        self.approximateBytes = approximateBytes
+        self.sha256 = sha256
+        self.downloadURL = downloadURL
+        self.activationHeapMiB = activationHeapMiB
+    }
+
     public var approximateGigabytes: Double {
         Double(approximateBytes) / 1_000_000_000.0
     }

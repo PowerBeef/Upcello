@@ -50,6 +50,8 @@
 		8F14E0170554491A306FD353 /* MacRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 916C8F9A6D7FCB85BEE1BF9C /* MacRootView.swift */; };
 		8F28E799C9DE3C1F94B37057 /* UpcelloMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54F2BB4C1B8303599E65CE3E /* UpcelloMacApp.swift */; };
 		90AC023253459A7125BD2772 /* FolderWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 639C44A39C42EBB22C80B35F /* FolderWatcher.swift */; };
+		98F56878F1FBEF2E62754F67 /* MCPClientConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F01B5F7A78E97FC0403C846 /* MCPClientConfig.swift */; };
+		9C2CF6109EE614B78039CC7A /* V101HardeningTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49FB5A5CEABF0275FD37883B /* V101HardeningTests.swift */; };
 		A5518091738A4FFA305E7A9E /* UpcelloEngine in Frameworks */ = {isa = PBXBuildFile; productRef = D7CEB1F6E8937FA838210E98 /* UpcelloEngine */; };
 		A56817856962221D4CDAEE79 /* M3CoreAndCLITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECD90475883C299990B9BB1B /* M3CoreAndCLITests.swift */; };
 		AE71DC1E7DCE2ED8225B8337 /* UpcelloMCPServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CDA0B26B72E1D067DE5C932 /* UpcelloMCPServer.swift */; };
@@ -285,7 +287,9 @@
 		46DD9EBCD1C15B6201718695 /* AmbientBackdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AmbientBackdrop.swift; sourceTree = "<group>"; };
 		47242A81A7B63EE4FB72ABBA /* UpcelloiOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = UpcelloiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		496F2DF2334D2A84B715C6FC /* UpcelloCLIMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloCLIMain.swift; sourceTree = "<group>"; };
+		49FB5A5CEABF0275FD37883B /* V101HardeningTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V101HardeningTests.swift; sourceTree = "<group>"; };
 		4C88F8FB7B4B16BD8CD27F4B /* ViewportInspectionState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewportInspectionState.swift; sourceTree = "<group>"; };
+		4F01B5F7A78E97FC0403C846 /* MCPClientConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPClientConfig.swift; sourceTree = "<group>"; };
 		52EF5BA24FEDA50DDD60391D /* StudioStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioStore.swift; sourceTree = "<group>"; };
 		54F2BB4C1B8303599E65CE3E /* UpcelloMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpcelloMacApp.swift; sourceTree = "<group>"; };
 		604075F33DB32AA3286B2641 /* UpcelloMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = UpcelloMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -510,6 +514,7 @@
 				C5C4BF7AA137A7BE69F52198 /* BatchQueueCoordinator.swift */,
 				E1B90D3E5957F02189863DC4 /* EngineHostLease.swift */,
 				639C44A39C42EBB22C80B35F /* FolderWatcher.swift */,
+				4F01B5F7A78E97FC0403C846 /* MCPClientConfig.swift */,
 			);
 			path = UpcelloDesktopCore;
 			sourceTree = "<group>";
@@ -568,6 +573,7 @@
 				6B75A6C0A190C196948F1390 /* M4ViewportAndUITests.swift */,
 				E45135A31DB25DF634AFE79A /* M45HardeningTests.swift */,
 				1DC120B313558B7B4B12539F /* UpcelloCoreTests.swift */,
+				49FB5A5CEABF0275FD37883B /* V101HardeningTests.swift */,
 			);
 			path = UpcelloCoreTests;
 			sourceTree = "<group>";
@@ -967,6 +973,7 @@
 				50F8E309261740D6D9EA16B6 /* BatchQueueCoordinator.swift in Sources */,
 				CD4F579F71D21485F7BC073A /* EngineHostLease.swift in Sources */,
 				90AC023253459A7125BD2772 /* FolderWatcher.swift in Sources */,
+				98F56878F1FBEF2E62754F67 /* MCPClientConfig.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -992,6 +999,7 @@
 				2C346FABE4547DF5169A791F /* M45HardeningTests.swift in Sources */,
 				DE3C1C45DF9280BBD62CA768 /* M4ViewportAndUITests.swift in Sources */,
 				7A148520F95ABFB273397940 /* UpcelloCoreTests.swift in Sources */,
+				9C2CF6109EE614B78039CC7A /* V101HardeningTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

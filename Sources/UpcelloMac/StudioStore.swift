@@ -1091,16 +1091,7 @@ final class StudioStore {
         let bin = cliInstalledPath ?? bundledCLIURL()?.path ?? "/usr/local/bin/upcello"
         let dir = allowDirectory ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Pictures").path
-        return """
-        {
-          "mcpServers": {
-            "upcello": {
-              "command": "\(bin)",
-              "args": ["mcp", "--allow-dir", "\(dir)"]
-            }
-          }
-        }
-        """
+        return UpcelloMCPClientConfig.serverConfigJSON(commandPath: bin, allowDirectory: dir)
     }
 
     func copyMCPConfigToClipboard() {

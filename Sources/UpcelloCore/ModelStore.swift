@@ -1,5 +1,6 @@
 import CryptoKit
 import Darwin
+import Dispatch
 import Foundation
 import Network
 import os
@@ -138,10 +139,13 @@ private final class RangeWorkerSession: NSObject, URLSessionDataDelegate, @unche
         fd: Int32,
         rangeStart: UInt64,
         expectedLength: UInt64,
+        allowExpensiveNetwork: Bool,
         onBytesDelta: @escaping @Sendable (UInt64) -> Void
     ) async throws {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
+        req.allowsExpensiveNetworkAccess = allowExpensiveNetwork
+        req.allowsConstrainedNetworkAccess = allowExpensiveNetwork
         let rangeEnd = rangeStart + expectedLength - 1
         req.setValue("bytes=\(rangeStart)-\(rangeEnd)", forHTTPHeaderField: "Range")
 
@@ -620,16 +624,57 @@ public actor ModelStore {
 
     public let modelsDirectory: URL
     private let customSessionConfiguration: URLSessionConfiguration?
+    private let enableParallelRangeDownloads: Bool?
+    private let parallelChunkSizeBytes: UInt64
+    private let parallelStreamCount: Int
     private var activeDownloads: [String: Task<URL, Error>] = [:]
     private var activeWaiters: [String: Set<UUID>] = [:]
     private var progressSubscribers: [String: [UUID: @Sendable (ModelDownloadProgress) -> Void]] = [:]
 
     public init(
         modelsDirectory: URL? = nil,
-        sessionConfiguration: URLSessionConfiguration? = nil
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        enableParallelRangeDownloads: Bool? = nil,
+        parallelChunkSizeBytes: UInt64 = 16 * 1_048_576,
+        parallelStreamCount: Int = 4
     ) {
         self.modelsDirectory = modelsDirectory ?? Self.defaultModelsDirectory()
         self.customSessionConfiguration = sessionConfiguration
+        self.enableParallelRangeDownloads = enableParallelRangeDownloads
+        self.parallelChunkSizeBytes = max(1024, parallelChunkSizeBytes)
+        self.parallelStreamCount = max(1, parallelStreamCount)
+    }
+
+    /// Builds a `URLSessionConfiguration` that consistently enforces Upcello's cellular/metered
+    /// and Low Data Mode policy across probe, parallel Range, and sequential fallback transfers.
+    public static func makeDownloadSessionConfiguration(
+        base: URLSessionConfiguration?,
+        ephemeralFallback: Bool,
+        allowExpensiveNetwork: Bool,
+        waitsForConnectivity: Bool,
+        maxConnectionsPerHost: Int? = nil,
+        requestTimeout: TimeInterval? = nil,
+        resourceTimeout: TimeInterval? = nil
+    ) -> URLSessionConfiguration {
+        let config: URLSessionConfiguration
+        if let copied = base?.copy() as? URLSessionConfiguration {
+            config = copied
+        } else {
+            config = ephemeralFallback ? .ephemeral : .default
+        }
+        config.allowsExpensiveNetworkAccess = allowExpensiveNetwork
+        config.allowsConstrainedNetworkAccess = allowExpensiveNetwork
+        config.waitsForConnectivity = waitsForConnectivity
+        if let maxConnectionsPerHost {
+            config.httpMaximumConnectionsPerHost = maxConnectionsPerHost
+        }
+        if let requestTimeout {
+            config.timeoutIntervalForRequest = requestTimeout
+        }
+        if let resourceTimeout {
+            config.timeoutIntervalForResource = resourceTimeout
+        }
+        return config
     }
 
     public static func defaultModelsDirectory() -> URL {
@@ -930,8 +975,8 @@ public actor ModelStore {
         }
     }
 
-    /// Resumable download into `.partial` with chunked `URLSessionDataDelegate` streaming,
-    /// concurrent-install coalescing per `modelID`, `Content-Range` / HTTP 416 handling,
+    /// Resumable download into `.partial` with parallel HTTP Range or chunked `URLSessionDataDelegate`
+    /// streaming, concurrent-install coalescing per `modelID`, `Content-Range` / HTTP 416 handling,
     /// streaming SHA-256 verification, atomic move, and Guideline 2.23 backup exclusion.
     public func installModel(
         id: String,
@@ -943,7 +988,24 @@ public actor ModelStore {
         guard let entry = ModelCatalog.entry(id: id) else {
             throw ModelStoreError.unknownModelID(id)
         }
+        return try await installEntry(
+            entry,
+            allowExpensiveNetwork: allowExpensiveNetwork,
+            isExpensiveNetwork: isExpensiveNetwork,
+            isConstrainedNetwork: isConstrainedNetwork,
+            onProgress: onProgress
+        )
+    }
 
+    /// Installs an explicit `ModelCatalogEntry` through the exact same coalescing, resume,
+    /// SHA-256 verification, and backup-exclusion pipeline as `installModel(id:)`.
+    public func installEntry(
+        _ entry: ModelCatalogEntry,
+        allowExpensiveNetwork: Bool = false,
+        isExpensiveNetwork: Bool? = nil,
+        isConstrainedNetwork: Bool? = nil,
+        onProgress: (@Sendable (ModelDownloadProgress) -> Void)? = nil
+    ) async throws -> URL {
         let waiterToken = UUID()
         activeWaiters[entry.id, default: []].insert(waiterToken)
         if let onProgress {
@@ -1051,9 +1113,13 @@ public actor ModelStore {
         }
 
         // Prefer 4-stream parallel HTTP Range downloads on multi-GB models (2.5-4x faster on HuggingFace CDN)
-        // with automatic crash-safe `.partial.meta` resume and seamless single-stream fallback.
+        // with crash-safe `.partial.meta` resume and safe single-stream fallback when Range is unsupported.
         var usedParallel = false
-        let parallelEligible = (customSessionConfiguration == nil) && (entry.approximateBytes >= 32 * 1_048_576)
+        let allowParallel = enableParallelRangeDownloads ?? (customSessionConfiguration == nil)
+        let minParallelBytes: UInt64 = (enableParallelRangeDownloads == true)
+            ? (parallelChunkSizeBytes * 2)
+            : max(32 * 1_048_576, parallelChunkSizeBytes * 2)
+        let parallelEligible = allowParallel && (entry.approximateBytes >= minParallelBytes)
         if parallelEligible {
             let existingMeta = fm.fileExists(atPath: tempURL.path) ? loadPartialMeta(for: entry) : nil
             let existingParallelBytes = existingMeta?.completedByteCount() ?? 0
@@ -1074,24 +1140,41 @@ public actor ModelStore {
             }
             if remainingParallel == 0 && existingMeta != nil {
                 usedParallel = true
-            } else if let probe = await probeRangeSupport(for: entry) {
-                if probe.totalBytes == entry.approximateBytes {
+            } else {
+                // Transient transport / HTTP 5xx errors throw here WITHOUT touching `.partial` or `.partial.meta`
+                // so paused sparse downloads are never silently wiped on resume.
+                let probe = try await probeRangeSupport(for: entry, allowExpensiveNetwork: allowExpensiveNetwork)
+                switch probe {
+                case .supported(let totalBytes, let etag):
+                    guard totalBytes == entry.approximateBytes else {
+                        throw ModelStoreError.sizeMismatch(expected: entry.approximateBytes, actual: totalBytes)
+                    }
                     try await runParallelRangeDownload(
                         entry: entry,
                         tempURL: tempURL,
-                        etag: probe.etag,
+                        etag: etag,
                         existingMeta: existingMeta,
-                        streamCount: 4,
+                        chunkSize: parallelChunkSizeBytes,
+                        streamCount: parallelStreamCount,
+                        allowExpensiveNetwork: allowExpensiveNetwork,
                         onProgress: emit
                     )
                     usedParallel = true
+                case .unsupported:
+                    break
                 }
             }
         }
 
         if !usedParallel {
-            // Clean any stale parallel metadata if falling back to sequential Range stream
-            try? fm.removeItem(at: partialMetaURL(for: entry))
+            // If `.partial.meta` exists, `.partial` was sparsely pre-extended by parallel mode and
+            // contains uninitialized holes. Discard BOTH files before starting a sequential stream
+            // so sequential resume never mistakes sparse file length for downloaded bytes.
+            let metaURL = partialMetaURL(for: entry)
+            if fm.fileExists(atPath: metaURL.path) {
+                try? fm.removeItem(at: metaURL)
+                try? fm.removeItem(at: tempURL)
+            }
             // Up to 2 attempts: initial Range resume + optional single full restart after HTTP 416 / Range mismatch
             for attempt in 0..<2 {
                 try Task.checkCancellation()
@@ -1212,24 +1295,55 @@ public actor ModelStore {
         return finalURL
     }
 
-    private func probeRangeSupport(for entry: ModelCatalogEntry) async -> (totalBytes: UInt64, etag: String?)? {
+    private enum RangeProbeOutcome: Sendable {
+        case supported(totalBytes: UInt64, etag: String?)
+        case unsupported
+    }
+
+    private func probeRangeSupport(
+        for entry: ModelCatalogEntry,
+        allowExpensiveNetwork: Bool
+    ) async throws -> RangeProbeOutcome {
         var req = URLRequest(url: entry.downloadURL)
         req.httpMethod = "GET"
         req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         req.timeoutInterval = 15
-        let config = URLSessionConfiguration.ephemeral
+        req.allowsExpensiveNetworkAccess = allowExpensiveNetwork
+        req.allowsConstrainedNetworkAccess = allowExpensiveNetwork
+        let config = Self.makeDownloadSessionConfiguration(
+            base: customSessionConfiguration,
+            ephemeralFallback: true,
+            allowExpensiveNetwork: allowExpensiveNetwork,
+            waitsForConnectivity: false,
+            requestTimeout: 15
+        )
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
-        guard let (_, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse,
-              http.statusCode == 206,
-              let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
-              let slash = rangeHeader.lastIndex(of: "/") else {
-            return nil
+        let resp: URLResponse
+        do {
+            (_, resp) = try await session.data(for: req)
+        } catch let err as URLError where err.code == .cancelled {
+            throw CancellationError()
         }
-        let totalStr = String(rangeHeader[rangeHeader.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
-        guard let total = UInt64(totalStr), total > 0 else { return nil }
-        return (total, http.value(forHTTPHeaderField: "ETag"))
+        guard let http = resp as? HTTPURLResponse else {
+            throw ModelStoreError.httpError(-1, entry.downloadURL)
+        }
+        switch http.statusCode {
+        case 206:
+            guard let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                  let slash = rangeHeader.lastIndex(of: "/") else {
+                return .unsupported
+            }
+            let totalStr = String(rangeHeader[rangeHeader.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
+            guard let total = UInt64(totalStr), total > 0 else {
+                return .unsupported
+            }
+            return .supported(totalBytes: total, etag: http.value(forHTTPHeaderField: "ETag"))
+        case 200, 405, 501:
+            return .unsupported
+        default:
+            throw ModelStoreError.httpError(http.statusCode, http.url ?? entry.downloadURL)
+        }
     }
 
     private func runParallelRangeDownload(
@@ -1237,24 +1351,28 @@ public actor ModelStore {
         tempURL: URL,
         etag: String?,
         existingMeta: PartialDownloadMetadata?,
+        chunkSize: UInt64,
         streamCount: Int,
+        allowExpensiveNetwork: Bool,
         onProgress: (@Sendable (ModelDownloadProgress) -> Void)?
     ) async throws {
-        let chunkSize: UInt64 = 16 * 1_048_576 // 16 MiB segments
         let totalBytes = entry.approximateBytes
         let totalChunks = Int((totalBytes + chunkSize - 1) / chunkSize)
         let fm = FileManager.default
+        let metaURL = partialMetaURL(for: entry)
 
         var meta: PartialDownloadMetadata
+        let isFreshStart: Bool
         if let existing = existingMeta,
            existing.chunkSize == chunkSize,
            (existing.etag == nil || etag == nil || existing.etag == etag),
            fm.fileExists(atPath: tempURL.path) {
             meta = existing
             if meta.etag == nil { meta.etag = etag }
+            isFreshStart = false
         } else {
             try? fm.removeItem(at: tempURL)
-            try? fm.removeItem(at: partialMetaURL(for: entry))
+            try? fm.removeItem(at: metaURL)
             meta = PartialDownloadMetadata(
                 modelID: entry.id,
                 expectedBytes: totalBytes,
@@ -1263,28 +1381,38 @@ public actor ModelStore {
                 etag: etag,
                 completedChunks: []
             )
+            isFreshStart = true
         }
+
+        // Write `.partial.meta` BEFORE sparsely pre-extending `.partial` so a crash or kill
+        // can never leave a sparse full-length `.partial` without its parallel sidecar.
+        savePartialMeta(meta, for: entry)
 
         let fd = tempURL.path.withCString { cPath in
             unsafe Darwin.open(cPath, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
         }
         guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            let errCode = POSIXErrorCode(rawValue: errno) ?? .EIO
+            if isFreshStart { try? fm.removeItem(at: metaURL) }
+            throw POSIXError(errCode)
         }
         defer { _ = Darwin.close(fd) }
 
         if Darwin.ftruncate(fd, off_t(totalBytes)) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOSPC)
+            let errCode = POSIXErrorCode(rawValue: errno) ?? .ENOSPC
+            if isFreshStart {
+                try? fm.removeItem(at: tempURL)
+                try? fm.removeItem(at: metaURL)
+            }
+            throw POSIXError(errCode)
         }
         _ = try? StorageProtectionPolicy.excludeFromBackup(at: tempURL)
-        savePartialMeta(meta, for: entry)
 
         let completedSet = Set(meta.completedChunks)
         let pendingChunks = (0..<totalChunks).filter { !completedSet.contains($0) }
         if pendingChunks.isEmpty { return }
 
         let initialCompletedBytes = meta.completedByteCount()
-        let metaURL = partialMetaURL(for: entry)
 
         struct SharedCoordinatorState {
             var nextQueueIndex: Int = 0
@@ -1307,12 +1435,17 @@ public actor ModelStore {
                 lastEmitTime: now0 - 1.0
             )
         )
+        let metaWriteQueue = DispatchQueue(label: "com.patricedery.upcello.partial-meta-writer.\(entry.id)")
 
-        let config = URLSessionConfiguration.default
-        config.waitsForConnectivity = true
-        config.httpMaximumConnectionsPerHost = max(streamCount + 2, 6)
-        config.timeoutIntervalForRequest = 45
-        config.timeoutIntervalForResource = 60 * 60 * 6
+        let config = Self.makeDownloadSessionConfiguration(
+            base: customSessionConfiguration,
+            ephemeralFallback: false,
+            allowExpensiveNetwork: allowExpensiveNetwork,
+            waitsForConnectivity: true,
+            maxConnectionsPerHost: max(streamCount + 2, 6),
+            requestTimeout: 45,
+            resourceTimeout: 60 * 60 * 6
+        )
 
         let workerCount = min(max(1, streamCount), pendingChunks.count)
         let downloadURL = entry.downloadURL
@@ -1353,6 +1486,7 @@ public actor ModelStore {
                                     fd: fd,
                                     rangeStart: rangeStart,
                                     expectedLength: expectedLen,
+                                    allowExpensiveNetwork: allowExpensiveNetwork,
                                     onBytesDelta: { delta in
                                         retryBytesWritten.withLock { $0 &+= delta }
                                         let now = CFAbsoluteTimeGetCurrent()
@@ -1411,21 +1545,27 @@ public actor ModelStore {
                             throw lastErr ?? ModelStoreError.httpError(-1, downloadURL)
                         }
 
-                        // Persist completed chunk bitmap atomically for instant Pause/Resume!
-                        let updatedMeta: PartialDownloadMetadata = stateLock.withLock { st in
-                            st.completedChunks.insert(chunkIdx)
-                            return PartialDownloadMetadata(
+                        // Persist completed chunk bitmap monotonically on a serialized writer queue
+                        // so concurrent workers can never overwrite a newer superset with an older snapshot.
+                        stateLock.withLock { st in
+                            _ = st.completedChunks.insert(chunkIdx)
+                        }
+                        metaWriteQueue.sync {
+                            let latestCompleted = stateLock.withLock { st in
+                                st.completedChunks.sorted()
+                            }
+                            let updatedMeta = PartialDownloadMetadata(
                                 modelID: entryID,
                                 expectedBytes: totalBytes,
                                 sha256: entrySHA,
                                 chunkSize: chunkSize,
                                 etag: etag,
-                                completedChunks: st.completedChunks.sorted()
+                                completedChunks: latestCompleted
                             )
-                        }
-                        if let encoded = try? JSONEncoder().encode(updatedMeta) {
-                            try? encoded.write(to: metaURL, options: .atomic)
-                            _ = try? StorageProtectionPolicy.excludeFromBackup(at: metaURL)
+                            if let encoded = try? JSONEncoder().encode(updatedMeta) {
+                                try? encoded.write(to: metaURL, options: .atomic)
+                                _ = try? StorageProtectionPolicy.excludeFromBackup(at: metaURL)
+                            }
                         }
                     }
                 }
@@ -1445,12 +1585,18 @@ public actor ModelStore {
     ) async throws -> ChunkedDownloadOutcome {
         var request = URLRequest(url: entry.downloadURL)
         request.httpMethod = "GET"
+        request.allowsExpensiveNetworkAccess = allowExpensiveNetwork
+        request.allowsConstrainedNetworkAccess = allowExpensiveNetwork
         if requestedOffset > 0 {
             request.setValue("bytes=\(requestedOffset)-", forHTTPHeaderField: "Range")
         }
 
-        let config = (customSessionConfiguration?.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.default
-        config.waitsForConnectivity = true
+        let config = Self.makeDownloadSessionConfiguration(
+            base: customSessionConfiguration,
+            ephemeralFallback: false,
+            allowExpensiveNetwork: allowExpensiveNetwork,
+            waitsForConnectivity: true
+        )
         let delegateQueue = OperationQueue()
         delegateQueue.name = "com.patricedery.upcello.model-download.\(entry.id)"
         delegateQueue.maxConcurrentOperationCount = 1

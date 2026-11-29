@@ -12,16 +12,19 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
 fi
 
 CLI_BIN="${UPCELLO_CLI_BIN:-$PROJECT_DIR/build/DerivedData/Build/Products/Release/upcello}"
-if [[ ! -x "$CLI_BIN" ]]; then
-    echo "Error: upcello CLI not found at $CLI_BIN. Build first with ./scripts/dev.sh build." >&2
-    exit 1
-fi
+require_cli() {
+    if [[ ! -x "$CLI_BIN" ]]; then
+        echo "Error: upcello CLI not found at $CLI_BIN. Build first with ./scripts/dev.sh build." >&2
+        exit 1
+    fi
+}
 
 MODE="${1:-oracle}"
 shift || true
 
 case "$MODE" in
     oracle)
+        require_cli
         OUT_DIR="${1:-golden-dumps/quality-audit-1.0}"
         "$PYTHON_BIN" tools/quality-harness/upcello_quality_eval.py audit-tiers \
             --cli "$CLI_BIN" \
@@ -33,6 +36,7 @@ case "$MODE" in
             --out-dir "$OUT_DIR"
         ;;
     photo)
+        require_cli
         [[ $# -ge 1 ]] || { echo "Usage: $0 photo <image> [out-dir] [scale] [creativity]" >&2; exit 2; }
         INPUT_IMG="$1"
         OUT_DIR="${2:-golden-dumps/quality-photo-audit}"

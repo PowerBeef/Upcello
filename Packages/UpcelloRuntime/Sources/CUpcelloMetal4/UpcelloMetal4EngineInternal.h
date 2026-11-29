@@ -631,7 +631,38 @@ inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
     if (resolved && resolved.length >= static_cast<NSUInteger>(eng->nextCounterSlot) * sizeof(MTL4TimestampHeapEntry)) {
         const auto *entries = static_cast<const MTL4TimestampHeapEntry *>(resolved.bytes);
 
-        // Compute exact tick-to-ms calibration from the first and last valid non-zero timestamps in this CB
+        // Query exact GPU timestamp frequency from Metal 4 (falling back to Apple Silicon Mach timebase).
+        double hardwareMsPerTick = 0.0;
+        if (eng->device) {
+            const uint64_t freqHz = [eng->device queryTimestampFrequency];
+            if (freqHz > 0ull) {
+                hardwareMsPerTick = 1000.0 / static_cast<double>(freqHz);
+            }
+        }
+        if (hardwareMsPerTick <= 0.0) {
+            mach_timebase_info_data_t tb{};
+            mach_timebase_info(&tb);
+            hardwareMsPerTick = (tb.denom > 0u)
+                ? ((static_cast<double>(tb.numer) / static_cast<double>(tb.denom)) * 1e-6)
+                : 1e-6;
+        }
+
+        // Inspect spans first so we know whether slot 0 (or any span start) resolved to 0.
+        uint32_t zeroStartSpanIdx = UINT32_MAX;
+        uint32_t zeroStartCount = 0u;
+        uint64_t spanTickSum = 0ull;
+        for (uint32_t idx = 0u; idx < static_cast<uint32_t>(eng->cbSpans.size()); ++idx) {
+            const auto &span = eng->cbSpans[idx];
+            const uint64_t t0 = entries[span.startSlot].timestamp;
+            const uint64_t t1 = entries[span.endSlot].timestamp;
+            if (t1 > t0 && t0 != 0ull) {
+                spanTickSum += (t1 - t0);
+            } else if (t0 == 0ull && t1 != 0ull) {
+                zeroStartSpanIdx = idx;
+                zeroStartCount += 1u;
+            }
+        }
+
         uint64_t firstTs = 0ull;
         uint64_t lastTs = 0ull;
         for (uint32_t s = 0u; s < eng->nextCounterSlot; ++s) {
@@ -641,32 +672,22 @@ inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
                 lastTs = ts;
             }
         }
-        // Fallback tick rate: Apple Silicon Mach/GPU counter ticks via mach_timebase_info (24 MHz = 41.667 ns/tick)
-        mach_timebase_info_data_t tb{};
-        mach_timebase_info(&tb);
-        double msPerTick = (tb.denom > 0u) ? ((static_cast<double>(tb.numer) / static_cast<double>(tb.denom)) * 1e-6) : 1e-6;
-        if (lastTs > firstTs && cbGpuMs > 0.0) {
-            // Sum all valid span ticks; calibrate against cbGpuMs when timestamps cover the CB
-            uint64_t spanTickSum = 0ull;
-            for (const auto &span : eng->cbSpans) {
-                const uint64_t t0 = entries[span.startSlot].timestamp;
-                const uint64_t t1 = entries[span.endSlot].timestamp;
-                if (t1 > t0 && t0 != 0ull) {
-                    spanTickSum += (t1 - t0);
-                }
-            }
-            const uint64_t denomTicks = (lastTs - firstTs);
+
+        // Only normalize against full cbGpuMs when cbStartSlot is valid and no span is missing its
+        // start timestamp. When slot 0 is 0 (zeroStartCount > 0), (lastTs - firstTs) only covers
+        // spans 1..N-1; dividing full cbGpuMs by it would smear span 0's duration across later
+        // buckets and starve span 0 to 0.0 ms. Use hardwareMsPerTick directly in that case.
+        const bool startSlotValid = (eng->cbStartSlot < eng->nextCounterSlot) &&
+                                    (entries[eng->cbStartSlot].timestamp != 0ull);
+        double msPerTick = hardwareMsPerTick;
+        if (startSlotValid && zeroStartCount == 0u && lastTs > firstTs && cbGpuMs > 0.0) {
+            const uint64_t denomTicks = std::max(lastTs - firstTs, spanTickSum);
             if (denomTicks > 0ull) {
-                // Only rescale if the span ticks cover a meaningful fraction of the CB; otherwise use calibrated ratio
-                msPerTick = cbGpuMs / static_cast<double>(std::max(denomTicks, spanTickSum));
+                msPerTick = cbGpuMs / static_cast<double>(denomTicks);
             }
         }
 
         eng->lastProfile.counterHeapUsed = true;
-        // If cbStartSlot (slot 0) had timestamp 0 because no prior dispatch preceded it,
-        // compute span 0 from cbGpuMs - sum(rest) when it is the only missing span!
-        uint32_t zeroStartSpanIdx = UINT32_MAX;
-        uint32_t zeroStartCount = 0u;
         double accountedMs = 0.0;
         for (uint32_t idx = 0u; idx < static_cast<uint32_t>(eng->cbSpans.size()); ++idx) {
             const auto &span = eng->cbSpans[idx];
@@ -678,9 +699,6 @@ inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
                 const double ms = static_cast<double>(t1 - t0) * msPerTick;
                 eng->lastProfile.bucketGpuMilliseconds[span.bucket] += ms;
                 accountedMs += ms;
-            } else if (t0 == 0ull && t1 != 0ull) {
-                zeroStartSpanIdx = idx;
-                zeroStartCount += 1u;
             }
         }
         if (zeroStartCount == 1u && zeroStartSpanIdx < eng->cbSpans.size() && cbGpuMs > accountedMs) {

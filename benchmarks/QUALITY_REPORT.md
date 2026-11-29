@@ -41,6 +41,9 @@ Every metric and visual contact sheet above is generated deterministically by Up
 # 1. Full 3-tier parity audit against the PyTorch BF16 golden oracle + proof contact sheet
 ./scripts/quality_eval.sh oracle golden-dumps/quality-audit-1.0
 
-# 2. Evaluate any real photograph (EXIF/ICC/HDR audit + detail gain + seam continuity + zoom sheet)
-./scripts/quality_eval.sh pair input.png output_4x.png --scale 4 --out-dir ./audit-photo
+# 2. Evaluate any real photograph across tiers (EXIF/ICC/HDR audit + detail gain + seam continuity + zoom sheet)
+./scripts/quality_eval.sh photo input.png ./audit-photo 4 4
+
+# 3. Compare two already-rendered images directly (PSNR, SSIM, MS-SSIM, CIEDE2000, Sobel sharpness)
+./scripts/quality_eval.sh compare --candidate output_4x.png --reference reference_4x.png --contact-sheet ./compare.png --out-json ./compare.json
 ```
