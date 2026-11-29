@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import CoreImage
 import Foundation
@@ -974,7 +975,10 @@ public enum UpcelloImageIO {
         return ctx.makeImage()
     }
 
-    private static func convertRGBColorSpace(
+    /// Converts floating-point interleaved `[0, 1]` HWC RGB between two `CGColorSpace`s using
+    /// strip-wise `vImageConverter` (keeping temporary scratch strictly `<= 4 MiB` even at 8K
+    /// instead of allocating multi-GB full-frame RGBA CoreGraphics staging buffers).
+    public static func convertRGBColorSpace(
         rgbHWC: [Float],
         width: Int,
         height: Int,
@@ -982,66 +986,289 @@ public enum UpcelloImageIO {
         to targetCS: CGColorSpace
     ) -> [Float]? {
         let pixelCount = width * height
-        guard pixelCount > 0, rgbHWC.count == pixelCount * 3 else { return nil }
-        // Fast 32-bit float CGImage -> CGContext color-management conversion
-        var srcRGBA = [Float](repeating: 1.0, count: pixelCount * 4)
-        for i in 0..<pixelCount {
-            let s = i * 3
-            let d = i * 4
-            srcRGBA[d + 0] = rgbHWC[s + 0]
-            srcRGBA[d + 1] = rgbHWC[s + 1]
-            srcRGBA[d + 2] = rgbHWC[s + 2]
+        guard width > 0, height > 0, pixelCount > 0, rgbHWC.count == pixelCount * 3 else { return nil }
+
+        // Primary path: direct 96-bpp 3-channel RGBFFF vImageConverter (zero RGBA expansion!)
+        if let direct = convertRGBColorSpaceStripRGBFFF(
+            rgbHWC: rgbHWC,
+            width: width,
+            height: height,
+            from: sourceCS,
+            to: targetCS
+        ) {
+            return direct
         }
-        let srcData: Data = srcRGBA.withUnsafeBytes { unsafe Data($0) }
-        srcRGBA.removeAll(keepingCapacity: false)
-        let floatBitmap = CGBitmapInfo(
+
+        // Fallback path for profiles that require 4-channel RGBAFFFF: strip-wise <= 4 MiB scratch
+        return convertRGBColorSpaceStripRGBAFFFF(
+            rgbHWC: rgbHWC,
+            width: width,
+            height: height,
+            from: sourceCS,
+            to: targetCS
+        )
+    }
+
+    private static func convertRGBColorSpaceStripRGBFFF(
+        rgbHWC: [Float],
+        width: Int,
+        height: Int,
+        from sourceCS: CGColorSpace,
+        to targetCS: CGColorSpace
+    ) -> [Float]? {
+        let rgbBitmap = CGBitmapInfo(
             rawValue: CGBitmapInfo.floatComponents.rawValue
                 | CGBitmapInfo.byteOrder32Little.rawValue
-                | CGImageAlphaInfo.noneSkipLast.rawValue
+                | CGImageAlphaInfo.none.rawValue
         )
-        guard let provider = CGDataProvider(data: srcData as CFData),
-              let srcCG = unsafe CGImage(
-                  width: width,
-                  height: height,
+        guard var srcFormat = unsafe vImage_CGImageFormat(
                   bitsPerComponent: 32,
-                  bitsPerPixel: 128,
-                  bytesPerRow: width * 4 * MemoryLayout<Float>.stride,
-                  space: sourceCS,
-                  bitmapInfo: floatBitmap,
-                  provider: provider,
-                  decode: nil,
-                  shouldInterpolate: false,
-                  intent: .perceptual
+                  bitsPerPixel: 96,
+                  colorSpace: sourceCS,
+                  bitmapInfo: rgbBitmap,
+                  renderingIntent: .perceptual
+              ),
+              var dstFormat = unsafe vImage_CGImageFormat(
+                  bitsPerComponent: 32,
+                  bitsPerPixel: 96,
+                  colorSpace: targetCS,
+                  bitmapInfo: rgbBitmap,
+                  renderingIntent: .perceptual
               ) else {
             return nil
         }
 
-        var dstRGBA = [Float](repeating: 0, count: pixelCount * 4)
-        let ok: Bool = dstRGBA.withUnsafeMutableBytes { buf in
-            guard let base = buf.baseAddress,
-                  let ctx = unsafe CGContext(
-                      data: base,
-                      width: width,
-                      height: height,
-                      bitsPerComponent: 32,
-                      bytesPerRow: width * 4 * MemoryLayout<Float>.stride,
-                      space: targetCS,
-                      bitmapInfo: floatBitmap.rawValue
-                  ) else {
-                return false
-            }
-            ctx.interpolationQuality = .none
-            ctx.draw(srcCG, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
+        var createErr = kvImageNoError
+        guard let converterUnmanaged = unsafe vImageConverter_CreateWithCGImageFormat(
+            &srcFormat,
+            &dstFormat,
+            nil,
+            vImage_Flags(kvImageNoFlags),
+            &createErr
+        ), createErr == kvImageNoError else {
+            return nil
         }
-        guard ok else { return nil }
-        var out = [Float](repeating: 0, count: pixelCount * 3)
-        for i in 0..<pixelCount {
-            let s = i * 4
-            let d = i * 3
-            out[d + 0] = min(max(dstRGBA[s + 0], 0.0), 1.0)
-            out[d + 1] = min(max(dstRGBA[s + 1], 0.0), 1.0)
-            out[d + 2] = min(max(dstRGBA[s + 2], 0.0), 1.0)
+        let converter = unsafe converterUnmanaged.takeRetainedValue()
+
+        let rowStrideFloats = width * 3
+        let rowBytes = rowStrideFloats * MemoryLayout<Float>.stride
+        // Keep per-strip working set <= 2 MiB (total scratch incl. vImage tempBuffer <= 4 MiB even at 8K)
+        let maxStripBytes = 2 * 1024 * 1024
+        let stripRows = max(1, min(64, maxStripBytes / max(1, rowBytes)))
+
+        var out = [Float](repeating: 0, count: width * height * 3)
+        let succeeded: Bool = rgbHWC.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let srcBase = srcRaw.baseAddress,
+                      let dstBase = dstRaw.baseAddress else {
+                    return false
+                }
+
+                // Query temp buffer size for the maximum strip height and reuse across all strips
+                let probeRows = min(stripRows, height)
+                var probeSrc = unsafe vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcBase),
+                    height: vImagePixelCount(probeRows),
+                    width: vImagePixelCount(width),
+                    rowBytes: rowBytes
+                )
+                var probeDst = unsafe vImage_Buffer(
+                    data: dstBase,
+                    height: vImagePixelCount(probeRows),
+                    width: vImagePixelCount(width),
+                    rowBytes: rowBytes
+                )
+                let tempSize = unsafe vImageConvert_AnyToAny(
+                    converter,
+                    &probeSrc,
+                    &probeDst,
+                    nil,
+                    vImage_Flags(kvImageGetTempBufferSize)
+                )
+                if tempSize < 0 {
+                    return false
+                }
+
+                var tempStorage = [UInt8](repeating: 0, count: Int(tempSize))
+                return tempStorage.withUnsafeMutableBytes { tempBuf in
+                    let tempPtr = (tempSize > 0) ? tempBuf.baseAddress : nil
+                    let dstFloatBase = unsafe dstBase.assumingMemoryBound(to: Float.self)
+                    var y = 0
+                    while y < height {
+                        let rowsThisStrip = min(stripRows, height - y)
+                        let byteOffset = y * rowBytes
+                        var srcBuf = unsafe vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: byteOffset)),
+                            height: vImagePixelCount(rowsThisStrip),
+                            width: vImagePixelCount(width),
+                            rowBytes: rowBytes
+                        )
+                        var dstBuf = unsafe vImage_Buffer(
+                            data: dstBase.advanced(by: byteOffset),
+                            height: vImagePixelCount(rowsThisStrip),
+                            width: vImagePixelCount(width),
+                            rowBytes: rowBytes
+                        )
+                        let err = unsafe vImageConvert_AnyToAny(
+                            converter,
+                            &srcBuf,
+                            &dstBuf,
+                            tempPtr,
+                            vImage_Flags(kvImageNoFlags)
+                        )
+                        guard err == kvImageNoError else { return false }
+
+                        // Clamp out-of-gamut converted samples to [0, 1] in-place per strip
+                        let floatStart = y * rowStrideFloats
+                        let floatCount = rowsThisStrip * rowStrideFloats
+                        for idx in floatStart..<(floatStart + floatCount) {
+                            let v = unsafe dstFloatBase[idx]
+                            unsafe dstFloatBase[idx] = v.isFinite ? min(max(v, 0.0), 1.0) : 0.0
+                        }
+                        y += rowsThisStrip
+                    }
+                    return true
+                }
+            }
+        }
+        return succeeded ? out : nil
+    }
+
+    private static func convertRGBColorSpaceStripRGBAFFFF(
+        rgbHWC: [Float],
+        width: Int,
+        height: Int,
+        from sourceCS: CGColorSpace,
+        to targetCS: CGColorSpace
+    ) -> [Float]? {
+        let rgbaBitmap = CGBitmapInfo(
+            rawValue: CGBitmapInfo.floatComponents.rawValue
+                | CGBitmapInfo.byteOrder32Little.rawValue
+                | CGImageAlphaInfo.noneSkipLast.rawValue
+        )
+        guard var srcFormat = unsafe vImage_CGImageFormat(
+                  bitsPerComponent: 32,
+                  bitsPerPixel: 128,
+                  colorSpace: sourceCS,
+                  bitmapInfo: rgbaBitmap,
+                  renderingIntent: .perceptual
+              ),
+              var dstFormat = unsafe vImage_CGImageFormat(
+                  bitsPerComponent: 32,
+                  bitsPerPixel: 128,
+                  colorSpace: targetCS,
+                  bitmapInfo: rgbaBitmap,
+                  renderingIntent: .perceptual
+              ) else {
+            return nil
+        }
+
+        var createErr = kvImageNoError
+        guard let converterUnmanaged = unsafe vImageConverter_CreateWithCGImageFormat(
+            &srcFormat,
+            &dstFormat,
+            nil,
+            vImage_Flags(kvImageNoFlags),
+            &createErr
+        ), createErr == kvImageNoError else {
+            return nil
+        }
+        let converter = unsafe converterUnmanaged.takeRetainedValue()
+
+        let rgbaRowBytes = width * 4 * MemoryLayout<Float>.stride
+        // Keep srcStripRGBA + dstStripRGBA <= 3 MiB total so peak scratch stays <= 4 MiB even at 8K
+        let maxPairBytes = 3 * 1024 * 1024
+        let stripRows = max(1, min(64, maxPairBytes / max(1, 2 * rgbaRowBytes)))
+
+        var srcStripRGBA = [Float](repeating: 1.0, count: stripRows * width * 4)
+        var dstStripRGBA = [Float](repeating: 0.0, count: stripRows * width * 4)
+        var out = [Float](repeating: 0.0, count: width * height * 3)
+
+        let probeRows = min(stripRows, height)
+        let tempSize: Int = srcStripRGBA.withUnsafeMutableBytes { sRaw in
+            dstStripRGBA.withUnsafeMutableBytes { dRaw in
+                guard let sBase = sRaw.baseAddress, let dBase = dRaw.baseAddress else { return -1 }
+                var sBuf = unsafe vImage_Buffer(
+                    data: sBase,
+                    height: vImagePixelCount(probeRows),
+                    width: vImagePixelCount(width),
+                    rowBytes: rgbaRowBytes
+                )
+                var dBuf = unsafe vImage_Buffer(
+                    data: dBase,
+                    height: vImagePixelCount(probeRows),
+                    width: vImagePixelCount(width),
+                    rowBytes: rgbaRowBytes
+                )
+                return Int(unsafe vImageConvert_AnyToAny(
+                    converter,
+                    &sBuf,
+                    &dBuf,
+                    nil,
+                    vImage_Flags(kvImageGetTempBufferSize)
+                ))
+            }
+        }
+        guard tempSize >= 0 else { return nil }
+        var tempStorage = [UInt8](repeating: 0, count: tempSize)
+
+        var y = 0
+        while y < height {
+            let rowsThisStrip = min(stripRows, height - y)
+            let stripPixels = rowsThisStrip * width
+            let srcPixelOffset = y * width
+
+            for p in 0..<stripPixels {
+                let s = (srcPixelOffset + p) * 3
+                let d = p * 4
+                srcStripRGBA[d + 0] = rgbHWC[s + 0]
+                srcStripRGBA[d + 1] = rgbHWC[s + 1]
+                srcStripRGBA[d + 2] = rgbHWC[s + 2]
+                srcStripRGBA[d + 3] = 1.0
+            }
+
+            let err: vImage_Error = srcStripRGBA.withUnsafeMutableBytes { sRaw in
+                dstStripRGBA.withUnsafeMutableBytes { dRaw in
+                    tempStorage.withUnsafeMutableBytes { tRaw in
+                        guard let sBase = sRaw.baseAddress, let dBase = dRaw.baseAddress else {
+                            return kvImageNullPointerArgument
+                        }
+                        var sBuf = unsafe vImage_Buffer(
+                            data: sBase,
+                            height: vImagePixelCount(rowsThisStrip),
+                            width: vImagePixelCount(width),
+                            rowBytes: rgbaRowBytes
+                        )
+                        var dBuf = unsafe vImage_Buffer(
+                            data: dBase,
+                            height: vImagePixelCount(rowsThisStrip),
+                            width: vImagePixelCount(width),
+                            rowBytes: rgbaRowBytes
+                        )
+                        let tPtr = (tempSize > 0) ? tRaw.baseAddress : nil
+                        return unsafe vImageConvert_AnyToAny(
+                            converter,
+                            &sBuf,
+                            &dBuf,
+                            tPtr,
+                            vImage_Flags(kvImageNoFlags)
+                        )
+                    }
+                }
+            }
+            guard err == kvImageNoError else { return nil }
+
+            for p in 0..<stripPixels {
+                let s = p * 4
+                let d = (srcPixelOffset + p) * 3
+                let r = dstStripRGBA[s + 0]
+                let g = dstStripRGBA[s + 1]
+                let b = dstStripRGBA[s + 2]
+                out[d + 0] = r.isFinite ? min(max(r, 0.0), 1.0) : 0.0
+                out[d + 1] = g.isFinite ? min(max(g, 0.0), 1.0) : 0.0
+                out[d + 2] = b.isFinite ? min(max(b, 0.0), 1.0) : 0.0
+            }
+            y += rowsThisStrip
         }
         return out
     }
@@ -1410,8 +1637,9 @@ public enum UpcelloImagePipeline {
         }
     }
 
-    /// Builds a synchronous per-tile boundary callback handling atomic disk checkpointing,
-    /// `.serious` thermal cooldown pacing, and `.critical` thermal auto-pause at tile boundaries.
+    /// Builds a per-tile boundary callback handling atomic disk checkpointing (synchronously or via
+    /// an optional `AsyncCheckpointWriter`), `.serious` thermal cooldown pacing, and `.critical`
+    /// thermal auto-pause at tile boundaries.
     public static func makeTileBoundaryHandler(
         checkpointStore: UpcelloTileCheckpointStore?,
         initialManifest: TileCheckpointManifest?,
@@ -1419,7 +1647,8 @@ public enum UpcelloImagePipeline {
         thermalLevelProvider: @escaping @Sendable () -> ThermalLevel = { ThermalLevel(systemState: ProcessInfo.processInfo.thermalState) },
         lowPowerProvider: @escaping @Sendable () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled },
         onThermalBanner: (@Sendable (String?) -> Void)? = nil,
-        onCheckpointSaved: (@Sendable (TileCheckpointManifest) -> Void)? = nil
+        onCheckpointSaved: (@Sendable (TileCheckpointManifest) -> Void)? = nil,
+        asyncWriter: AsyncCheckpointWriter? = nil
     ) -> @Sendable (TileBoundarySnapshot) -> TileBoundaryAction {
         let manifestLock = OSAllocatedUnfairLock<TileCheckpointManifest?>(initialState: initialManifest)
         return { snap in
@@ -1445,14 +1674,41 @@ public enum UpcelloImagePipeline {
                     return cur
                 }
                 if let updated, snap.completedTiles < snap.totalTiles {
-                    try? store.saveBoundary(
+                    if let writer = asyncWriter {
+                        if cancelled || shouldPauseThermal {
+                            if let saved = try? writer.writeBoundarySync(
+                                manifest: updated,
+                                newlyEmittedStartRow: snap.newlyEmittedStartRow,
+                                newlyEmittedRowCount: snap.newlyEmittedRowCount,
+                                newlyEmittedRGBData: snap.newlyEmittedRGBData,
+                                ringBufferData: snap.ringBufferData
+                            ) {
+                                manifestLock.withLock { $0?.activeRingFilename = saved.activeRingFilename }
+                                onCheckpointSaved?(saved)
+                            }
+                        } else {
+                            writer.enqueueBoundaryWrite(
+                                manifest: updated,
+                                newlyEmittedStartRow: snap.newlyEmittedStartRow,
+                                newlyEmittedRowCount: snap.newlyEmittedRowCount,
+                                newlyEmittedRGBData: snap.newlyEmittedRGBData,
+                                ringBufferData: snap.ringBufferData
+                            ) { result in
+                                if case .success(let saved) = result {
+                                    onCheckpointSaved?(saved)
+                                }
+                            }
+                        }
+                    } else if let saved = try? store.saveBoundaryReturningManifest(
                         manifest: updated,
                         newlyEmittedStartRow: snap.newlyEmittedStartRow,
                         newlyEmittedRowCount: snap.newlyEmittedRowCount,
                         newlyEmittedRGBData: snap.newlyEmittedRGBData,
                         ringBufferData: snap.ringBufferData
-                    )
-                    onCheckpointSaved?(updated)
+                    ) {
+                        manifestLock.withLock { $0?.activeRingFilename = saved.activeRingFilename }
+                        onCheckpointSaved?(saved)
+                    }
                 }
             }
 
@@ -1491,7 +1747,9 @@ public enum UpcelloImagePipeline {
         modelTierID: String = "kandinsky-sr2-studio",
         engine: UpcelloInferenceEngine = .shared,
         onThermalBanner: (@Sendable (String?) -> Void)? = nil,
-        onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
+        onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil,
+        checkpointWriter: AsyncCheckpointWriter? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
     ) async throws -> UpcelloFileUpscaleSummary {
         let wallStart = CFAbsoluteTimeGetCurrent()
         try await checkThermalSafetyBeforeDispatch()
@@ -1501,6 +1759,9 @@ public enum UpcelloImagePipeline {
         let plan: TileGridPlan
         let jobID = resumeManifest?.jobID ?? UUID()
         let format = requestedFormat ?? UpcelloImageFormat.infer(from: outputURL)
+        let effectiveCancel: @Sendable () -> Bool = {
+            Task.isCancelled || (shouldCancel?() ?? false)
+        }
         let turn: (
             loadStats: EngineLoadStats,
             upscaled: ImageUpscaleOutput,
@@ -1550,8 +1811,9 @@ public enum UpcelloImagePipeline {
             let boundaryHandler = makeTileBoundaryHandler(
                 checkpointStore: checkpointStore,
                 initialManifest: manifest,
-                shouldCancel: { Task.isCancelled },
-                onThermalBanner: onThermalBanner
+                shouldCancel: effectiveCancel,
+                onThermalBanner: onThermalBanner,
+                asyncWriter: checkpointWriter
             )
 
             let gm = decoded.gainMap
@@ -1576,11 +1838,16 @@ public enum UpcelloImagePipeline {
                     resumeState: resumeState,
                     onTileProgress: onTileProgress,
                     onTileBoundary: boundaryHandler,
-                    shouldCancel: { Task.isCancelled }
+                    shouldCancel: effectiveCancel
                 )
             } catch UpcelloEngineError.pausedForThermal(let done, let total) {
+                if let checkpointWriter { _ = await checkpointWriter.drain() }
                 throw UpcelloImageIOError.thermalPaused(checkpointID: manifest?.jobID, completedTiles: done, totalTiles: total)
+            } catch {
+                if let checkpointWriter { _ = await checkpointWriter.drain() }
+                throw error
             }
+            if let checkpointWriter { _ = await checkpointWriter.drain() }
             let outGM: UpcelloGainMapData?
             if let gm, let resized = rawTurn.outputGainMap {
                 outGM = UpcelloGainMapData(
@@ -1806,11 +2073,16 @@ public enum UpcelloImagePipeline {
         metadataPolicy: MetadataExportPolicy = .default,
         engine: UpcelloInferenceEngine = .shared,
         onThermalBanner: (@Sendable (String?) -> Void)? = nil,
-        onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
+        onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil,
+        checkpointWriter: AsyncCheckpointWriter? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
     ) async throws -> InMemoryResult {
         let wallStart = CFAbsoluteTimeGetCurrent()
         try await checkThermalSafetyBeforeDispatch()
 
+        let effectiveCancel: @Sendable () -> Bool = {
+            Task.isCancelled || (shouldCancel?() ?? false)
+        }
         let plan = TileGridPlanner.plan(
             inputSize: PixelSize(width: decoded.width, height: decoded.height),
             scale: scale.rawValue
@@ -1851,8 +2123,9 @@ public enum UpcelloImagePipeline {
         let boundaryHandler = makeTileBoundaryHandler(
             checkpointStore: checkpointStore,
             initialManifest: manifest,
-            shouldCancel: { Task.isCancelled },
-            onThermalBanner: onThermalBanner
+            shouldCancel: effectiveCancel,
+            onThermalBanner: onThermalBanner,
+            asyncWriter: checkpointWriter
         )
 
         let gm = decoded.gainMap
@@ -1877,11 +2150,16 @@ public enum UpcelloImagePipeline {
                 resumeState: resumeState,
                 onTileProgress: onTileProgress,
                 onTileBoundary: boundaryHandler,
-                shouldCancel: { Task.isCancelled }
+                shouldCancel: effectiveCancel
             )
         } catch UpcelloEngineError.pausedForThermal(let done, let total) {
+            if let checkpointWriter { _ = await checkpointWriter.drain() }
             throw UpcelloImageIOError.thermalPaused(checkpointID: manifest?.jobID, completedTiles: done, totalTiles: total)
+        } catch {
+            if let checkpointWriter { _ = await checkpointWriter.drain() }
+            throw error
         }
+        if let checkpointWriter { _ = await checkpointWriter.drain() }
         checkpointStore?.removeCheckpoint(jobID: jobID)
 
         let outputGainMap: UpcelloGainMapData?

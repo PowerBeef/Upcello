@@ -1,6 +1,8 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 import Observation
+import os
 import Photos
 import PhotosUI
 import SwiftUI
@@ -225,6 +227,7 @@ final class IOSStudioStore {
     private var downloadTask: Task<Void, Never>?
     private var historyStore: UpcelloHistoryStore?
     private var thermalObserver: NSObjectProtocol?
+    private var memoryWarningObserver: NSObjectProtocol?
 
     init(engineStore: EngineStore = EngineStore()) {
         self.engineStore = engineStore
@@ -265,7 +268,27 @@ final class IOSStudioStore {
                 self?.refreshThermalState()
             }
         }
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleMemoryWarning()
+            }
+        }
         refreshThermalState()
+    }
+
+    func handleMemoryWarning() async {
+        guard !isProcessing, !isRunningBatch else { return }
+        // Reclaim idle cached output/preview buffers and unload the idle Metal engine under Jetsam pressure.
+        resultCGImage = nil
+        lastInMemoryResult = nil
+        if !isExporting {
+            stagedExportURL = nil
+        }
+        await UpcelloInferenceEngine.shared.unloadModel()
     }
 
     // MARK: - Computed Properties
@@ -623,6 +646,11 @@ final class IOSStudioStore {
         }
         errorMessage = nil
         statusBanner = nil
+        // Release any previous 4K/8K in-memory result before allocating a new preview buffer.
+        lastInMemoryResult = nil
+        resultCGImage = nil
+        stagedExportURL = nil
+        savedToPhotosBanner = false
         isProcessing = true
         completedTiles = 0
         totalTiles = 1
@@ -699,6 +727,9 @@ final class IOSStudioStore {
 
         errorMessage = nil
         statusBanner = nil
+        // Release any previous 4K/8K in-memory RGB buffer and display CGImage before allocating the next output.
+        lastInMemoryResult = nil
+        resultCGImage = nil
         stagedExportURL = nil
         savedToPhotosBanner = false
         isProcessing = true
@@ -714,6 +745,7 @@ final class IOSStudioStore {
         let bits = exportBitDepth
         let policy = metadataExportPolicy
         let colorSpace = decoded.resolvedColorSpace()
+        let checkpointWriter = AsyncCheckpointWriter(store: .shared)
 
         activeTask?.cancel()
         activeTask = Task { [weak self] in
@@ -739,6 +771,9 @@ final class IOSStudioStore {
                         Task { @MainActor in
                             storeRef?.activeTask?.cancel()
                         }
+                    },
+                    onDrainBeforeExpiration: {
+                        _ = await checkpointWriter.drain(timeoutSeconds: IOSBackgroundUpscaleCoordinator.maxExpirationDrainSeconds)
                     },
                     operation: { [weak storeRef = self] bgHandle in
                         try await UpcelloImagePipeline.upscaleInMemory(
@@ -774,7 +809,9 @@ final class IOSStudioStore {
                                     }
                                     storeRef.publishWidgetSnapshot(activeTitle: displayName, activeDone: done, activeTotal: total)
                                 }
-                            }
+                            },
+                            checkpointWriter: checkpointWriter,
+                            shouldCancel: { Task.isCancelled || bgHandle.isExpired }
                         )
                     }
                 )
@@ -976,6 +1013,17 @@ final class IOSStudioStore {
             showOnboardingSheet = true
             return
         }
+        let pendingItems = batchItems.filter {
+            if case .succeeded = $0.status { return false }
+            return true
+        }
+        guard !pendingItems.isEmpty else { return }
+
+        // Release any stale Studio 4K/8K output buffers before allocating batch inference buffers.
+        lastInMemoryResult = nil
+        resultCGImage = nil
+        stagedExportURL = nil
+
         isRunningBatch = true
         isProcessing = true
         errorMessage = nil
@@ -988,6 +1036,24 @@ final class IOSStudioStore {
         let policy = metadataExportPolicy
         let strip512 = shouldUseStrip512MiB
         let exportDir = UpcelloAppGroup.exportsStagingDirectory()
+
+        // Pre-compute aggregate tile count across all queued images from lightweight image headers (no pixel decode).
+        let estimatedTilesPerItem: [Int] = pendingItems.map { item in
+            Self.estimatedTileCount(for: item.sourceURL, scale: chosenScale.rawValue)
+        }
+        let initialAggregateTotalTiles = max(1, estimatedTilesPerItem.reduce(0, +))
+        let batchJobID = UUID()
+        let batchDisplayTitle = pendingItems.count == 1
+            ? pendingItems[0].filename
+            : "\(pendingItems.count) photos"
+        let batchDimensionsLabel = pendingItems.count == 1
+            ? "×\(chosenScale.rawValue)"
+            : "\(pendingItems.count) items · ×\(chosenScale.rawValue)"
+        let checkpointWriter = AsyncCheckpointWriter(store: .shared)
+
+        completedTiles = 0
+        totalTiles = initialAggregateTotalTiles
+        activeTileMs = nil
 
         activeTask?.cancel()
         activeTask = Task { [weak self] in
@@ -1008,87 +1074,182 @@ final class IOSStudioStore {
                 return
             }
 
-            let itemsSnapshot = self.batchItems
-            for item in itemsSnapshot {
-                if Task.isCancelled { break }
-                if case .succeeded = item.status { continue }
+            let progressState = OSAllocatedUnfairLock<(priorCompleted: Int, aggregateTotal: Int)>(
+                initialState: (0, initialAggregateTotalTiles)
+            )
 
-                let stem = (item.filename as NSString).deletingPathExtension
-                let outURL = exportDir.appendingPathComponent("\(stem)_\(chosenScale.rawValue)x.\(fmt.rawValue)")
-                if let idx = self.batchItems.firstIndex(where: { $0.id == item.id }) {
-                    self.batchItems[idx].status = .running(completedTiles: 0, totalTiles: 1)
-                }
+            // Wrap the entire batch in ONE BGContinuedProcessingTask so iOS 27 keeps GPU execution
+            // alive seamlessly from Image 1 through Image N after moving to the background.
+            do {
+                try await IOSBackgroundUpscaleCoordinator.shared.runWithBackgroundContinuation(
+                    jobID: batchJobID,
+                    filename: batchDisplayTitle,
+                    outputDimensions: batchDimensionsLabel,
+                    scaleLabel: "×\(chosenScale.rawValue)",
+                    creativityStop: chosenCreativity.rawValue,
+                    totalTiles: initialAggregateTotalTiles,
+                    onExpired: { [weak storeRef = self] in
+                        Task { @MainActor in storeRef?.activeTask?.cancel() }
+                    },
+                    onDrainBeforeExpiration: {
+                        _ = await checkpointWriter.drain(timeoutSeconds: IOSBackgroundUpscaleCoordinator.maxExpirationDrainSeconds)
+                    },
+                    operation: { [weak storeRef = self] bgHandle in
+                        for (itemIndex, item) in pendingItems.enumerated() {
+                            if Task.isCancelled || bgHandle.isExpired { break }
 
-                do {
-                    let summary = try await IOSBackgroundUpscaleCoordinator.shared.runWithBackgroundContinuation(
-                        jobID: item.id,
-                        filename: item.filename,
-                        outputDimensions: "×\(chosenScale.rawValue)",
-                        scaleLabel: "×\(chosenScale.rawValue)",
-                        creativityStop: chosenCreativity.rawValue,
-                        totalTiles: 1,
-                        onExpired: { [weak storeRef = self] in
-                            Task { @MainActor in storeRef?.activeTask?.cancel() }
-                        },
-                        operation: { [weak storeRef = self] bgHandle in
-                            try await UpcelloImagePipeline.upscaleFile(
-                                inputURL: item.sourceURL,
-                                outputURL: outURL,
-                                modelURL: modelURL,
-                                scale: chosenScale,
-                                creativity: chosenCreativity,
-                                requestedBitDepth: bits,
-                                requestedFormat: fmt,
-                                metadataPolicy: policy,
-                                forceStrip512MiB: strip512,
-                                checkpointStore: .shared,
-                                modelTierID: tierID,
-                                onThermalBanner: { banner in
-                                    Task { @MainActor in storeRef?.thermalBannerText = banner }
-                                },
-                                onTileProgress: { done, total, tileMs in
-                                    bgHandle.updateProgress(completedTiles: done, totalTiles: total, subtitle: "Tile \(done) of \(total)")
-                                    Task { @MainActor in
-                                        guard let storeRef else { return }
-                                        storeRef.completedTiles = done
-                                        storeRef.totalTiles = total
-                                        storeRef.activeTileMs = tileMs
-                                        if let idx = storeRef.batchItems.firstIndex(where: { $0.id == item.id }) {
-                                            storeRef.batchItems[idx].status = .running(completedTiles: done, totalTiles: total)
+                            let estimatedTiles = estimatedTilesPerItem[itemIndex]
+                            let stem = (item.filename as NSString).deletingPathExtension
+                            let outURL = exportDir.appendingPathComponent("\(stem)_\(chosenScale.rawValue)x.\(fmt.rawValue)")
+                            await MainActor.run {
+                                guard let storeRef else { return }
+                                if let idx = storeRef.batchItems.firstIndex(where: { $0.id == item.id }) {
+                                    storeRef.batchItems[idx].status = .running(completedTiles: 0, totalTiles: estimatedTiles)
+                                }
+                            }
+
+                            let itemAdjusted = OSAllocatedUnfairLock<Bool>(initialState: false)
+                            do {
+                                let summary = try await UpcelloImagePipeline.upscaleFile(
+                                    inputURL: item.sourceURL,
+                                    outputURL: outURL,
+                                    modelURL: modelURL,
+                                    scale: chosenScale,
+                                    creativity: chosenCreativity,
+                                    requestedBitDepth: bits,
+                                    requestedFormat: fmt,
+                                    metadataPolicy: policy,
+                                    forceStrip512MiB: strip512,
+                                    checkpointStore: .shared,
+                                    modelTierID: tierID,
+                                    onThermalBanner: { banner in
+                                        Task { @MainActor in storeRef?.thermalBannerText = banner }
+                                    },
+                                    onTileProgress: { done, total, tileMs in
+                                        let (aggDone, aggTotal) = progressState.withLock { st -> (Int, Int) in
+                                            let needsAdjust = itemAdjusted.withLock { adjusted -> Bool in
+                                                if adjusted { return false }
+                                                adjusted = true
+                                                return true
+                                            }
+                                            if needsAdjust && total != estimatedTiles {
+                                                st.aggregateTotal = max(1, st.aggregateTotal + (total - estimatedTiles))
+                                            }
+                                            let currentDone = st.priorCompleted + done
+                                            let currentTotal = max(currentDone, st.aggregateTotal)
+                                            return (currentDone, currentTotal)
                                         }
+                                        let sub = pendingItems.count > 1
+                                            ? "Photo \(itemIndex + 1)/\(pendingItems.count) · Tile \(done)/\(total)"
+                                            : "Tile \(done) of \(total)"
+                                        bgHandle.updateProgress(completedTiles: aggDone, totalTiles: aggTotal, subtitle: sub)
+                                        Task { @MainActor in
+                                            guard let storeRef else { return }
+                                            storeRef.completedTiles = aggDone
+                                            storeRef.totalTiles = aggTotal
+                                            storeRef.activeTileMs = tileMs
+                                            if let idx = storeRef.batchItems.firstIndex(where: { $0.id == item.id }) {
+                                                storeRef.batchItems[idx].status = .running(completedTiles: done, totalTiles: total)
+                                            }
+                                            storeRef.publishWidgetSnapshot(
+                                                activeTitle: item.filename,
+                                                activeDone: aggDone,
+                                                activeTotal: aggTotal
+                                            )
+                                        }
+                                    },
+                                    checkpointWriter: checkpointWriter,
+                                    shouldCancel: { Task.isCancelled || bgHandle.isExpired }
+                                )
+
+                                let actualTiles = max(1, summary.totalTiles)
+                                let (aggDone, aggTotal) = progressState.withLock { st -> (Int, Int) in
+                                    let needsAdjust = itemAdjusted.withLock { adjusted -> Bool in
+                                        if adjusted { return false }
+                                        adjusted = true
+                                        return true
+                                    }
+                                    if needsAdjust && actualTiles != estimatedTiles {
+                                        st.aggregateTotal = max(1, st.aggregateTotal + (actualTiles - estimatedTiles))
+                                    }
+                                    st.priorCompleted += actualTiles
+                                    return (st.priorCompleted, max(st.priorCompleted, st.aggregateTotal))
+                                }
+                                bgHandle.updateProgress(
+                                    completedTiles: aggDone,
+                                    totalTiles: aggTotal,
+                                    subtitle: "Completed \(itemIndex + 1)/\(pendingItems.count) · \(item.filename)"
+                                )
+
+                                await MainActor.run {
+                                    guard let storeRef else { return }
+                                    storeRef.completedTiles = aggDone
+                                    storeRef.totalTiles = aggTotal
+                                    if let idx = storeRef.batchItems.firstIndex(where: { $0.id == item.id }) {
+                                        storeRef.batchItems[idx].status = .succeeded(
+                                            outputURL: outURL,
+                                            outputDimensions: "\(summary.outputWidth)×\(summary.outputHeight)",
+                                            durationSeconds: summary.totalGpuMilliseconds / 1000.0
+                                        )
+                                    }
+                                    IOSHaptics.tileMilestone()
+                                }
+                                if let storeRef, let hist = await MainActor.run(body: { storeRef.historyStore }) {
+                                    _ = try? await hist.record(from: summary, modelTierID: tierID, strippedGPS: policy.stripGPS)
+                                    await storeRef.refreshHistory()
+                                }
+                            } catch UpcelloImageIOError.thermalPaused(let cpID, let done, let total) {
+                                await MainActor.run {
+                                    guard let storeRef else { return }
+                                    if let idx = storeRef.batchItems.firstIndex(where: { $0.id == item.id }), let cpID {
+                                        storeRef.batchItems[idx].status = .pausedThermal(checkpointID: cpID, completedTiles: done, totalTiles: total)
+                                    }
+                                    storeRef.statusBanner = "Batch paused to cool down. Completed tiles are checkpointed."
+                                    IOSHaptics.warning()
+                                }
+                                throw UpcelloImageIOError.thermalPaused(checkpointID: cpID, completedTiles: done, totalTiles: total)
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch UpcelloEngineError.cancelled {
+                                throw CancellationError()
+                            } catch {
+                                // Advance past failed item's estimated tiles so aggregate progress stays monotonic.
+                                progressState.withLock { st in
+                                    st.priorCompleted += estimatedTiles
+                                }
+                                await MainActor.run {
+                                    guard let storeRef else { return }
+                                    if let idx = storeRef.batchItems.firstIndex(where: { $0.id == item.id }) {
+                                        storeRef.batchItems[idx].status = .failed(error.localizedDescription)
                                     }
                                 }
-                            )
+                            }
                         }
-                    )
-                    if let idx = self.batchItems.firstIndex(where: { $0.id == item.id }) {
-                        self.batchItems[idx].status = .succeeded(
-                            outputURL: outURL,
-                            outputDimensions: "\(summary.outputWidth)×\(summary.outputHeight)",
-                            durationSeconds: summary.totalGpuMilliseconds / 1000.0
-                        )
                     }
-                    if let hist = self.historyStore {
-                        _ = try? await hist.record(from: summary, modelTierID: tierID, strippedGPS: policy.stripGPS)
-                        await self.refreshHistory()
-                    }
-                    IOSHaptics.tileMilestone()
-                } catch UpcelloImageIOError.thermalPaused(let cpID, let done, let total) {
-                    if let idx = self.batchItems.firstIndex(where: { $0.id == item.id }), let cpID {
-                        self.batchItems[idx].status = .pausedThermal(checkpointID: cpID, completedTiles: done, totalTiles: total)
-                    }
-                    self.statusBanner = "Batch paused to cool down. Completed tiles are checkpointed."
-                    IOSHaptics.warning()
-                    break
-                } catch is CancellationError {
-                    break
-                } catch {
-                    if let idx = self.batchItems.firstIndex(where: { $0.id == item.id }) {
-                        self.batchItems[idx].status = .failed(error.localizedDescription)
-                    }
-                }
+                )
+            } catch UpcelloImageIOError.thermalPaused {
+                // Status banner and per-item thermal pause state already recorded inside the operation.
+            } catch is CancellationError {
+                self.statusBanner = "Batch paused. Completed tiles remain checkpointed."
+            } catch {
+                self.errorMessage = error.localizedDescription
             }
         }
+    }
+
+    private static func estimatedTileCount(for url: URL, scale: Int) -> Int {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let rawW = props[kCGImagePropertyPixelWidth] as? Int,
+              let rawH = props[kCGImagePropertyPixelHeight] as? Int,
+              rawW > 0, rawH > 0 else {
+            return 1
+        }
+        let orientation = (props[kCGImagePropertyOrientation] as? UInt32) ?? 1
+        let swapsAxes = (5...8).contains(orientation)
+        let w = swapsAxes ? rawH : rawW
+        let h = swapsAxes ? rawW : rawH
+        return max(1, TileGridPlanner.plan(inputSize: PixelSize(width: w, height: h), scale: scale).totalTiles)
     }
 
     // MARK: - Model Store Actions (4.2.3(ii) Transparent Download & Consent)
@@ -1187,9 +1348,13 @@ final class IOSStudioStore {
     }
 
     func removeModel(id: String) async {
+        guard !isProcessing, !isRunningBatch else {
+            errorMessage = "Finish or cancel active upscaling before deleting a model."
+            return
+        }
         do {
-            try await ModelStore.shared.removeModel(id: id)
             await UpcelloInferenceEngine.shared.unloadModel()
+            try await ModelStore.shared.removeModel(id: id)
             await refreshModels()
             statusBanner = "Removed \(ModelCatalog.entry(id: id)?.displayName ?? id) weights."
         } catch {

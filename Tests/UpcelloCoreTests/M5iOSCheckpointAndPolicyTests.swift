@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import os
 import Testing
@@ -348,5 +349,458 @@ struct M5iOSCheckpointAndPolicyTests {
         }
         #expect(maxDiff == 0.0, "Bit-exact multi-tile checkpoint resume failed: maxDiff = \(maxDiff)")
         await engine.unloadModel()
+    }
+
+    // MARK: - 5. Phase 0A (R1): Active-Band Ring Persistence, Alternating Slots & Crash Safety
+
+    @Test("Active-band ring checkpoint persists only active modulo rows (incl. wrap-around), alternates ring.a/ring.b, survives mid-write crash, and loads legacy ring.bin")
+    func activeBandRingCheckpointAndAlternatingSlotCrashSafety() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upcello-p0a-ring-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+
+        let inputURL = tmpRoot.appendingPathComponent("photo.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: inputURL)
+
+        let store = UpcelloTileCheckpointStore(rootDirectory: tmpRoot.appendingPathComponent("Checkpoints", isDirectory: true))
+        _ = try store.ensureProtectedDirectory()
+
+        // workingHeight=500, scale=4 -> outputHeight=2000, ys=[0, 192, 244], hrY0=[0, 768, 976]
+        let outW = 32
+        let outH = 2000
+        let ringRows = UpcelloTileCheckpointStore.ringCapacityRows
+        let rowStrideFloats = outW * 4
+        let rowStrideBytes = UpcelloTileCheckpointStore.ringRowByteStride(outputWidth: outW)
+        let fullRingBytes = UpcelloTileCheckpointStore.fullRingByteCount(outputWidth: outW)
+        let jobID = UUID()
+
+        // --- Boundary 1: End of tile row 0 (completedTiles=2, emittedRows=768) -> active [768..<1024), 256 rows (4x smaller!) ---
+        var ring1 = [Float](repeating: 0, count: ringRows * rowStrideFloats)
+        // Deliberately write non-zero garbage into inactive rows [0..<768) to prove they are NOT saved and restore to 0.0
+        for r in 0..<768 {
+            ring1[r * rowStrideFloats] = 999.0
+        }
+        for r in 768..<1024 {
+            for x in 0..<outW {
+                let idx = r * rowStrideFloats + x * 4
+                ring1[idx + 0] = Float(r) * 0.001 + Float(x) * 0.0001
+                ring1[idx + 1] = Float(r - 768) * 0.002
+                ring1[idx + 2] = Float(x) * 0.01
+                ring1[idx + 3] = 0.75
+            }
+        }
+        let emitted1 = [Float](repeating: 0.42, count: 768 * outW * 3)
+
+        var manifest = TileCheckpointManifest(
+            jobID: jobID,
+            inputPath: inputURL.path,
+            inputFilename: "photo.png",
+            modelTierID: "kandinsky-sr2-studio",
+            scale: 4,
+            creativity: 4,
+            inputWidth: 8,
+            inputHeight: 500,
+            workingWidth: 8,
+            workingHeight: 500,
+            outputWidth: outW,
+            outputHeight: outH,
+            tileRows: 3,
+            tileColumns: 2,
+            totalTiles: 6,
+            completedTiles: 2,
+            emittedRows: 768
+        )
+
+        let saved1: TileCheckpointManifest = try emitted1.withUnsafeBytes { rgbRaw in
+            try ring1.withUnsafeBytes { ringRaw in
+                try unsafe store.saveBoundaryRaw(
+                    manifest: manifest,
+                    newlyEmittedStartRow: 0,
+                    newlyEmittedRowCount: 768,
+                    newlyEmittedRGB: rgbRaw,
+                    fullRingBuffer: ringRaw
+                )
+            }
+        }
+        #expect(saved1.activeRingFilename == UpcelloTileCheckpointStore.ringSlotAFilename)
+        #expect(saved1.activeRingRowStart == 768)
+        #expect(saved1.activeRingRowCount == 256)
+        #expect(saved1.ringBufferBytes == UInt64(fullRingBytes))
+
+        let ringAURL = store.ringSlotURL(for: jobID, filename: UpcelloTileCheckpointStore.ringSlotAFilename)
+        let ringASize = (try FileManager.default.attributesOfItem(atPath: ringAURL.path)[.size] as? UInt64) ?? 0
+        #expect(ringASize == UInt64(256 * rowStrideBytes), "Expected 256-row active band (4x smaller than 1024-row full ring)")
+        #expect(StorageProtectionPolicy.isExcludedFromBackup(at: ringAURL))
+        #expect(StorageProtectionPolicy.isExcludedFromBackup(at: store.manifestURL(for: jobID)))
+        #expect(StorageProtectionPolicy.isExcludedFromBackup(at: store.outputRowsURL(for: jobID)))
+
+        let resume1 = try store.loadResumeState(for: saved1)
+        #expect(resume1.ringBufferData.count == fullRingBytes)
+        let restored1: [Float] = unsafe resume1.ringBufferData.withUnsafeBytes { raw in
+            unsafe Array(raw.bindMemory(to: Float.self))
+        }
+        for r in 0..<768 {
+            for j in 0..<rowStrideFloats {
+                #expect(restored1[r * rowStrideFloats + j] == 0.0, "Cleared row \(r) must restore bit-exact 0.0")
+            }
+        }
+        for r in 768..<1024 {
+            for j in 0..<rowStrideFloats {
+                #expect(restored1[r * rowStrideFloats + j] == ring1[r * rowStrideFloats + j], "Active row \(r) must restore bit-exact")
+            }
+        }
+
+        // --- Boundary 2: End of tile row 1 (completedTiles=4, emittedRows=976) -> wrap-around [976..1024) + [0..768) = 816 rows! ---
+        var ring2 = [Float](repeating: 0, count: ringRows * rowStrideFloats)
+        // Put sentinel non-zero values in cleared rows [768..<976) to verify they are excluded & zeroed on reload
+        for r in 768..<976 {
+            ring2[r * rowStrideFloats] = -777.0
+        }
+        for r in (0..<768) {
+            for x in 0..<outW {
+                let idx = r * rowStrideFloats + x * 4
+                ring2[idx + 0] = 0.25 + Float(r) * 0.0005
+                ring2[idx + 1] = Float(x) * 0.02
+                ring2[idx + 2] = 0.5
+                ring2[idx + 3] = 1.0
+            }
+        }
+        for r in 976..<1024 {
+            for x in 0..<outW {
+                let idx = r * rowStrideFloats + x * 4
+                ring2[idx + 0] = 0.8 + Float(r - 976) * 0.003
+                ring2[idx + 1] = Float(x) * 0.01
+                ring2[idx + 2] = 0.1
+                ring2[idx + 3] = 0.5
+            }
+        }
+        let emitted2 = [Float](repeating: 0.77, count: (976 - 768) * outW * 3)
+        manifest = saved1
+        manifest.completedTiles = 4
+        manifest.emittedRows = 976
+
+        let saved2: TileCheckpointManifest = try emitted2.withUnsafeBytes { rgbRaw in
+            try ring2.withUnsafeBytes { ringRaw in
+                try unsafe store.saveBoundaryRaw(
+                    manifest: manifest,
+                    newlyEmittedStartRow: 768,
+                    newlyEmittedRowCount: 976 - 768,
+                    newlyEmittedRGB: rgbRaw,
+                    fullRingBuffer: ringRaw
+                )
+            }
+        }
+        #expect(saved2.activeRingFilename == UpcelloTileCheckpointStore.ringSlotBFilename)
+        #expect(saved2.activeRingRowStart == 976)
+        #expect(saved2.activeRingRowCount == 816)
+
+        let ringBURL = store.ringSlotURL(for: jobID, filename: UpcelloTileCheckpointStore.ringSlotBFilename)
+        let ringBSize = (try FileManager.default.attributesOfItem(atPath: ringBURL.path)[.size] as? UInt64) ?? 0
+        #expect(ringBSize == UInt64(816 * rowStrideBytes))
+        #expect(StorageProtectionPolicy.isExcludedFromBackup(at: ringBURL))
+        #expect(store.ringBufferURL(for: jobID) == ringBURL)
+
+        // Simulate a mid-write crash while boundary 3 was corrupting inactive slot ring.a (before checkpoint.json swap)
+        try Data([0xDE, 0xAD, 0xBE, 0xEF]).write(to: ringAURL)
+
+        // Manifest on disk still references ring.b and reloads wrap-around band bit-exact!
+        let loadedManifest = try #require(store.loadManifest(jobID: jobID))
+        #expect(loadedManifest.activeRingFilename == UpcelloTileCheckpointStore.ringSlotBFilename)
+        let resume2 = try store.loadResumeState(for: loadedManifest)
+        let restored2: [Float] = unsafe resume2.ringBufferData.withUnsafeBytes { raw in
+            unsafe Array(raw.bindMemory(to: Float.self))
+        }
+        for r in 0..<768 {
+            for j in 0..<rowStrideFloats {
+                #expect(restored2[r * rowStrideFloats + j] == ring2[r * rowStrideFloats + j])
+            }
+        }
+        for r in 768..<976 {
+            for j in 0..<rowStrideFloats {
+                #expect(restored2[r * rowStrideFloats + j] == 0.0, "Cleared wrap gap row \(r) must restore bit-exact 0.0")
+            }
+        }
+        for r in 976..<1024 {
+            for j in 0..<rowStrideFloats {
+                #expect(restored2[r * rowStrideFloats + j] == ring2[r * rowStrideFloats + j])
+            }
+        }
+
+        // --- Legacy full-ring ring.bin backward compatibility ---
+        let legacyJobID = UUID()
+        let legacyDir = store.jobDirectory(for: legacyJobID)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        let legacyRing = Data((0..<256).map { UInt8(($0 * 11 + 3) & 0xFF) })
+        try legacyRing.write(to: store.ringSlotURL(for: legacyJobID, filename: UpcelloTileCheckpointStore.legacyRingFilename))
+        let legacyManifest = TileCheckpointManifest(
+            jobID: legacyJobID,
+            inputPath: inputURL.path,
+            inputFilename: "photo.png",
+            modelTierID: "kandinsky-sr2-studio",
+            scale: 4,
+            creativity: 4,
+            inputWidth: 8,
+            inputHeight: 8,
+            workingWidth: 8,
+            workingHeight: 8,
+            outputWidth: 32,
+            outputHeight: 32,
+            tileRows: 1,
+            tileColumns: 2,
+            totalTiles: 2,
+            completedTiles: 1,
+            emittedRows: 0,
+            ringBufferBytes: UInt64(legacyRing.count),
+            activeRingFilename: nil,
+            activeRingRowStart: nil,
+            activeRingRowCount: nil
+        )
+        let legacyEnc = JSONEncoder()
+        legacyEnc.dateEncodingStrategy = .iso8601
+        try legacyEnc.encode(legacyManifest).write(to: store.manifestURL(for: legacyJobID))
+
+        let loadedLegacy = try #require(store.loadManifest(jobID: legacyJobID))
+        #expect(loadedLegacy.activeRingFilename == nil)
+        #expect(loadedLegacy.activeRingRowStart == nil)
+        #expect(loadedLegacy.activeRingRowCount == nil)
+        let legacyResume = try store.loadResumeState(for: loadedLegacy)
+        #expect(legacyResume.ringBufferData == legacyRing)
+    }
+
+    @Test("AsyncCheckpointWriter preserves FIFO ordering, alternates ring.a/ring.b, supports raw-pointer writes, and guarantees drain()")
+    func asyncCheckpointWriterOrderingAndDrain() async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upcello-p0a-async-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+
+        let inputURL = tmpRoot.appendingPathComponent("async_photo.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: inputURL)
+
+        let store = UpcelloTileCheckpointStore(rootDirectory: tmpRoot.appendingPathComponent("Checkpoints", isDirectory: true))
+        let writer = AsyncCheckpointWriter(store: store)
+        let jobID = UUID()
+        let outW = 16
+        let fullBytes = UpcelloTileCheckpointStore.fullRingByteCount(outputWidth: outW)
+
+        let completionOrder = OSAllocatedUnfairLock<[(Int, String)]>(initialState: [])
+
+        func makeManifest(completed: Int, emitted: Int) -> TileCheckpointManifest {
+            TileCheckpointManifest(
+                jobID: jobID,
+                inputPath: inputURL.path,
+                inputFilename: "async_photo.png",
+                modelTierID: "kandinsky-sr2-studio",
+                scale: 4,
+                creativity: 4,
+                inputWidth: 4,
+                inputHeight: 512,
+                workingWidth: 4,
+                workingHeight: 512,
+                outputWidth: outW,
+                outputHeight: 2048,
+                tileRows: 3,
+                tileColumns: 3,
+                totalTiles: 9,
+                completedTiles: completed,
+                emittedRows: emitted
+            )
+        }
+
+        // Enqueue 4 async Data writes in rapid succession
+        for step in 1...4 {
+            let ringData = Data(repeating: UInt8(step), count: fullBytes)
+            writer.enqueueBoundaryWrite(
+                manifest: makeManifest(completed: step, emitted: step >= 3 ? 768 : 0),
+                newlyEmittedStartRow: 0,
+                newlyEmittedRowCount: 0,
+                newlyEmittedRGBData: nil,
+                ringBufferData: ringData,
+                activeRingRowStart: step >= 3 ? 768 : 0,
+                activeRingRowCount: step >= 3 ? 256 : 1024
+            ) { result in
+                if case .success(let saved) = result {
+                    completionOrder.withLock { $0.append((saved.completedTiles, saved.activeRingFilename ?? "")) }
+                }
+            }
+        }
+
+        // Mix in a zero-copy raw-pointer async write (kept alive until drainSync() returns!)
+        var rawRing = [Float](repeating: 0, count: UpcelloTileCheckpointStore.ringCapacityRows * outW * 4)
+        for i in 0..<(256 * outW * 4) {
+            rawRing[768 * outW * 4 + i] = Float(i % 97) * 0.01
+        }
+        rawRing.withUnsafeBytes { rawBuf in
+            unsafe writer.enqueueBoundaryWrite(
+                manifest: makeManifest(completed: 5, emitted: 768),
+                newlyEmittedStartRow: 0,
+                newlyEmittedRowCount: 0,
+                newlyEmittedRGB: nil,
+                fullRingBuffer: rawBuf,
+                activeRingRowStart: 768,
+                activeRingRowCount: 256
+            ) { result in
+                if case .success(let saved) = result {
+                    completionOrder.withLock { $0.append((saved.completedTiles, saved.activeRingFilename ?? "")) }
+                }
+            }
+            #expect(writer.drainSync(timeoutSeconds: 2.0), "drainSync must finish before raw buffer exits scope")
+        }
+
+        // Final async write + bounded async drain (matching IOSBackgroundWork <= 1.5 s contract)
+        let finalRing = Data(repeating: 0x3F, count: fullBytes)
+        writer.enqueueBoundaryWrite(
+            manifest: makeManifest(completed: 6, emitted: 1536),
+            newlyEmittedStartRow: 0,
+            newlyEmittedRowCount: 0,
+            newlyEmittedRGBData: nil,
+            ringBufferData: finalRing,
+            activeRingRowStart: 512,
+            activeRingRowCount: 256
+        ) { result in
+            if case .success(let saved) = result {
+                completionOrder.withLock { $0.append((saved.completedTiles, saved.activeRingFilename ?? "")) }
+            }
+        }
+
+        let drained = await writer.drain(timeoutSeconds: 1.5)
+        #expect(drained)
+        #expect(writer.completedWriteCount == 6)
+        #expect(writer.lastErrorDescription == nil)
+
+        let events = completionOrder.withLock { $0 }
+        #expect(events.map(\.0) == [1, 2, 3, 4, 5, 6], "AsyncCheckpointWriter must commit in strict FIFO order")
+        #expect(events.map(\.1) == ["ring.a", "ring.b", "ring.a", "ring.b", "ring.a", "ring.b"])
+
+        let onDisk = try #require(store.loadManifest(jobID: jobID))
+        #expect(onDisk.completedTiles == 6)
+        #expect(onDisk.activeRingFilename == "ring.b")
+        #expect(onDisk.activeRingRowStart == 512)
+        #expect(onDisk.activeRingRowCount == 256)
+    }
+
+    // MARK: - 6. Phase 0A (R2d): Strip-Wise vImageConverter convertRGBColorSpace Parity
+
+    @Test("Strip-wise vImageConverter convertRGBColorSpace matches CoreGraphics reference (< 1e-4) across multi-strip Display P3, sRGB, and Adobe RGB conversions")
+    func stripWiseConvertRGBColorSpaceParity() throws {
+        // Non-multiple-of-64 height (197 rows = 64 + 64 + 64 + 5) exercises multi-strip boundaries + tail strip!
+        let w = 192
+        let h = 197
+        let pixelCount = w * h
+        var srcRGB = [Float](repeating: 0, count: pixelCount * 3)
+        for y in 0..<h {
+            for x in 0..<w {
+                let p = (y * w + x) * 3
+                let u = Float(x) / Float(w - 1)
+                let v = Float(y) / Float(h - 1)
+                // Mix smooth ramps, saturated primaries, skin tones, and dark/bright extremes
+                switch y % 5 {
+                case 0:
+                    srcRGB[p + 0] = u
+                    srcRGB[p + 1] = v
+                    srcRGB[p + 2] = 1.0 - 0.5 * u
+                case 1:
+                    srcRGB[p + 0] = 0.95 * u
+                    srcRGB[p + 1] = 0.08 * v
+                    srcRGB[p + 2] = 0.05
+                case 2:
+                    srcRGB[p + 0] = 0.05
+                    srcRGB[p + 1] = 0.92 * u
+                    srcRGB[p + 2] = 0.12 * v
+                case 3:
+                    srcRGB[p + 0] = 0.10 * v
+                    srcRGB[p + 1] = 0.15 * u
+                    srcRGB[p + 2] = 0.96 * u
+                default:
+                    let gray = 0.5 * (u + v)
+                    srcRGB[p + 0] = gray
+                    srcRGB[p + 1] = gray
+                    srcRGB[p + 2] = gray
+                }
+            }
+        }
+
+        func referenceCGConvert(_ rgb: [Float], from srcCS: CGColorSpace, to dstCS: CGColorSpace) throws -> [Float] {
+            var srcRGBA = [Float](repeating: 1.0, count: pixelCount * 4)
+            for i in 0..<pixelCount {
+                srcRGBA[i * 4 + 0] = rgb[i * 3 + 0]
+                srcRGBA[i * 4 + 1] = rgb[i * 3 + 1]
+                srcRGBA[i * 4 + 2] = rgb[i * 3 + 2]
+            }
+            let srcData = srcRGBA.withUnsafeBytes { unsafe Data($0) }
+            let floatBitmap = CGBitmapInfo(
+                rawValue: CGBitmapInfo.floatComponents.rawValue
+                    | CGBitmapInfo.byteOrder32Little.rawValue
+                    | CGImageAlphaInfo.noneSkipLast.rawValue
+            )
+            let provider = try #require(CGDataProvider(data: srcData as CFData))
+            let srcCG = try #require(unsafe CGImage(
+                width: w,
+                height: h,
+                bitsPerComponent: 32,
+                bitsPerPixel: 128,
+                bytesPerRow: w * 4 * MemoryLayout<Float>.stride,
+                space: srcCS,
+                bitmapInfo: floatBitmap,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .perceptual
+            ))
+            var dstRGBA = [Float](repeating: 0, count: pixelCount * 4)
+            let drew: Bool = dstRGBA.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress,
+                      let ctx = unsafe CGContext(
+                          data: base,
+                          width: w,
+                          height: h,
+                          bitsPerComponent: 32,
+                          bytesPerRow: w * 4 * MemoryLayout<Float>.stride,
+                          space: dstCS,
+                          bitmapInfo: floatBitmap.rawValue
+                      ) else {
+                    return false
+                }
+                ctx.interpolationQuality = .none
+                ctx.draw(srcCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            #expect(drew)
+            var out = [Float](repeating: 0, count: pixelCount * 3)
+            for i in 0..<pixelCount {
+                out[i * 3 + 0] = min(max(dstRGBA[i * 4 + 0], 0.0), 1.0)
+                out[i * 3 + 1] = min(max(dstRGBA[i * 4 + 1], 0.0), 1.0)
+                out[i * 3 + 2] = min(max(dstRGBA[i * 4 + 2], 0.0), 1.0)
+            }
+            return out
+        }
+
+        let displayP3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+        let sRGB = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let adobeRGB = try #require(CGColorSpace(name: CGColorSpace.adobeRGB1998))
+
+        let pairs: [(String, CGColorSpace, CGColorSpace)] = [
+            ("DisplayP3 -> sRGB", displayP3, sRGB),
+            ("sRGB -> DisplayP3", sRGB, displayP3),
+            ("AdobeRGB -> sRGB", adobeRGB, sRGB),
+        ]
+
+        for (label, fromCS, toCS) in pairs {
+            let actual = try #require(
+                UpcelloImageIO.convertRGBColorSpace(rgbHWC: srcRGB, width: w, height: h, from: fromCS, to: toCS),
+                "\(label) returned nil"
+            )
+            let expected = try referenceCGConvert(srcRGB, from: fromCS, to: toCS)
+            #expect(actual.count == expected.count)
+
+            var maxAbsErr: Float = 0
+            for i in 0..<actual.count {
+                #expect(actual[i].isFinite && actual[i] >= 0.0 && actual[i] <= 1.0)
+                let diff = abs(actual[i] - expected[i])
+                if diff > maxAbsErr { maxAbsErr = diff }
+            }
+            #expect(maxAbsErr < 1e-4, "\(label) maxAbsErr = \(maxAbsErr) exceeded 1e-4 tolerance")
+        }
     }
 }

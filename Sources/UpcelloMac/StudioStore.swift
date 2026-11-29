@@ -959,6 +959,12 @@ final class StudioStore {
             return
         }
         do {
+            if let loaded = await UpcelloInferenceEngine.shared.currentLoadStats() {
+                let loadedTierID = Self.catalogTierID(for: loaded.tierID, fallback: id)
+                if loadedTierID == id || id == selectedTierID {
+                    await UpcelloInferenceEngine.shared.unloadModel()
+                }
+            }
             try await ModelStore.shared.removeModel(id: id)
             statusBanner = "Removed \(ModelCatalog.entry(id: id)?.displayName ?? id) from local storage."
             await refreshModelStatuses()
