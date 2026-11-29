@@ -7,7 +7,7 @@
 
 <br><br>
 
-<a href="https://github.com/PowerBeef/Upcello/releases/download/v1.0.0/Upcello-1.0.0-macos27.dmg"><img src="docs/readme/download-mac.svg" height="56" alt="Download Upcello 1.0.0 for macOS 27 or newer"></a>&nbsp;&nbsp;<a href="https://github.com/PowerBeef/Upcello/releases/download/v1.0.0/Upcello-1.0.0-macos27-cli.dmg"><img src="docs/readme/install-cli.svg" height="56" alt="Install the upcello 1.0.0 command line and MCP server for macOS 27 or newer"></a>
+<a href="https://github.com/PowerBeef/Upcello/releases/download/v1.0.1/Upcello-1.0.1-macos27.dmg"><img src="docs/readme/download-mac.svg" height="56" alt="Download Upcello 1.0.1 for macOS 27 or newer"></a>&nbsp;&nbsp;<a href="https://github.com/PowerBeef/Upcello/releases/download/v1.0.1/Upcello-1.0.1-macos27-cli.dmg"><img src="docs/readme/install-cli.svg" height="56" alt="Install the upcello 1.0.1 command line and MCP server for macOS 27 or newer"></a>
 
 <br>
 
@@ -110,9 +110,9 @@ In CIE colorimetry, a CIEDE2000 color difference below `1.0` is imperceptible to
 
 ## Install and requirements
 
-**On a Mac.** [Download Upcello 1.0.0](https://github.com/PowerBeef/Upcello/releases/download/v1.0.0/Upcello-1.0.0-macos27.dmg), drag **Upcello** to **Applications** and open it. Then open **Settings > Models & Storage** and click **Download** next to **Studio (`4.20 GB`)**.
+**On a Mac.** [Download Upcello 1.0.1](https://github.com/PowerBeef/Upcello/releases/download/v1.0.1/Upcello-1.0.1-macos27.dmg), drag **Upcello** to **Applications** and open it. Then open **Settings > Models & Storage** and click **Download** next to **Studio (`4.20 GB`)**.
 
-**In Terminal.** Open **Settings > CLI & MCP** inside the Mac app and click **Install CLI**, or install the signed standalone [command-line disk image](https://github.com/PowerBeef/Upcello/releases/download/v1.0.0/Upcello-1.0.0-macos27-cli.dmg). From a new Terminal window, verify your hardware, download the Studio model and upscale a photo:
+**In Terminal.** Open **Settings > CLI & MCP** inside the Mac app and click **Install CLI**, or install the signed standalone [command-line disk image](https://github.com/PowerBeef/Upcello/releases/download/v1.0.1/Upcello-1.0.1-macos27-cli.dmg). From a new Terminal window, verify your hardware, download the Studio model and upscale a photo:
 
 ```sh
 upcello doctor
