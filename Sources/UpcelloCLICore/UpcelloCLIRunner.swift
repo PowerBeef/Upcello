@@ -21,7 +21,7 @@ public struct CLIDoctorPayload: Codable, Sendable {
 }
 
 public enum UpcelloCLIRunner {
-    public static let productVersion = "1.0.0"
+    public static let productVersion = "1.0.1"
 
     public static func doctorPayload(hardware: HardwareProfile = HardwareProfile.current()) -> CLIDoctorPayload {
         let eligibility = DeviceProfilePolicy.evaluate(
