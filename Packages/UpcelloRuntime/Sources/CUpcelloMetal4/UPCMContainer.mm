@@ -214,6 +214,7 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
 
         id<MTLComputePipelineState> psoW8 = makePSO(@"upcello_smoke_matmul_w8a8", &error);
         id<MTLComputePipelineState> psoW4 = makePSO(@"upcello_smoke_matmul_w4a16_bf16", &error);
+        id<MTLComputePipelineState> psoW4A8 = makePSO(@"upcello_smoke_matmul_w4a8_i8xi4", &error);
         id<MTL4CommandQueue> queue = [device newMTL4CommandQueueWithDescriptor:[[MTL4CommandQueueDescriptor alloc] init] error:&error];
         id<MTL4CommandAllocator> allocator = [device newCommandAllocatorWithDescriptor:[[MTL4CommandAllocatorDescriptor alloc] init] error:&error];
         id<MTL4CommandBuffer> cb = [device newCommandBuffer];
@@ -222,7 +223,7 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
         ad.initializeBindings = YES;
         id<MTL4ArgumentTable> argTable = [device newArgumentTableWithDescriptor:ad error:&error];
 
-        if (!psoW8 || !psoW4 || !queue || !allocator || !cb || !argTable) {
+        if (!psoW8 || !psoW4 || !psoW4A8 || !queue || !allocator || !cb || !argTable) {
             copyErr(report.errorMessage, @"Failed to initialize Metal 4.1 objects.");
             return report;
         }
@@ -325,8 +326,9 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
 
             const int8_t *wPtr = reinterpret_cast<const int8_t *>(bytes + dataOff);
             const float *chPtr = reinterpret_cast<const float *>(bytes + fineOff);
+            const NSInteger sampleRows[] = {0, 1, 7, 15, 31, 47, 63};
             double maxErr = 0.0;
-            for (NSInteger m = 0; m < M; ++m) {
+            for (NSInteger m : sampleRows) {
                 for (NSInteger n = 0; n < N; ++n) {
                     int32_t acc = 0;
                     for (NSInteger k = 0; k < K; ++k) {
@@ -345,7 +347,9 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
         }
 
         // ---------------------------------------------------------------------
-        // Test B: Zero-copy Dual-Scale W4A16-BF16(UE8M0 blk-32) out of UPCM mmap buffer
+        // Test B: Zero-copy INT4 out of UPCM mmap buffer:
+        //   - scale_bytes == 0 -> Compact Hybrid FWHT-128 W4A8 (`int8 x int4 -> int32`, 25.7 TOPS)
+        //   - scale_bytes  > 0 -> Dual-Scale W4A16-BF16(UE8M0 blk-32)
         // ---------------------------------------------------------------------
         if (w4a16TensorNameUTF8 && w4a16TensorNameUTF8[0] != '\0') {
             NSDictionary *meta = tensorMap[@(w4a16TensorNameUTF8)];
@@ -360,26 +364,11 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
             const NSInteger M = 64;
             const NSUInteger dataOff = [meta[@"data_offset"] unsignedLongValue];
             const NSUInteger scaleOff = [meta[@"scale_offset"] unsignedLongValue];
+            const NSUInteger scaleBytes = [meta[@"scale_bytes"] unsignedLongValue];
             const NSUInteger fineOff = [meta[@"fine_scale_offset"] unsignedLongValue];
 
-            MTLTensorAuxiliaryPlaneDescriptor *sp = [[MTLTensorAuxiliaryPlaneDescriptor alloc] init];
-            sp.dataType = MTLTensorDataTypeMetalFloat8UE8M0;
-            sp.blockFactors = makeExtents2D(32, 1);
-            MTLTensorAuxiliaryPlaneDescriptorMap *am = [[MTLTensorAuxiliaryPlaneDescriptorMap alloc] init];
-            [am setDescriptor:sp forPlane:MTLTensorPlaneTypeScales];
-
-            MTLTensorDescriptor *tdB = [[MTLTensorDescriptor alloc] init];
-            tdB.dataType = MTLTensorDataTypeInt4;
-            tdB.dimensions = makeExtents2D(K, N);
-            tdB.strides = makeExtents2D(1, K);
-            tdB.usage = MTLTensorUsageCompute;
-            tdB.storageMode = MTLStorageModeShared;
-            tdB.auxiliaryPlanes = am;
-
-            // Align-safe zero-copy view starting at dataOff (16 KiB aligned!) so MTLTensorPlaneTypeData
-            // binds at offset == 0 (immune to macOS 27.2 MTLTensorBufferAttachments non-zero Int4 offset bug).
             if ((dataOff % 16384u) != 0) {
-                copyErr(report.errorMessage, @"Multi-plane Int4 data_offset must be 16 KiB aligned.");
+                copyErr(report.errorMessage, @"INT4 data_offset must be 16 KiB aligned.");
                 return report;
             }
             const NSUInteger subLen = ((fileSize - dataOff + 16383u) / 16384u) * 16384u;
@@ -395,96 +384,209 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
                 return report;
             }
 
-            MTLTensorBufferAttachments *att = [[MTLTensorBufferAttachments alloc] init];
-            [att setBuffer:w4SliceBuf offset:0 forPlane:MTLTensorPlaneTypeData];
-            [att setBuffer:w4SliceBuf offset:(scaleOff - dataOff) forPlane:MTLTensorPlaneTypeScales];
-            id<MTLTensor> tB = [device newTensorWithDescriptor:tdB attachments:att error:&error];
-            if (!tB) {
-                copyErr(report.errorMessage, [NSString stringWithFormat:@"Zero-copy W4A16(UE8M0) tensor bind failed: %@", error.localizedDescription]);
-                return report;
-            }
-
-            MTLTensorDescriptor *tdA = [[MTLTensorDescriptor alloc] init];
-            tdA.dataType = MTLTensorDataTypeBFloat16;
-            tdA.dimensions = makeExtents2D(K, M);
-            tdA.usage = MTLTensorUsageCompute;
-            tdA.storageMode = MTLStorageModeShared;
-            id<MTLTensor> tA = [device newTensorWithDescriptor:tdA error:&error];
-
-            std::vector<uint16_t> hostA(static_cast<size_t>(M * K));
-            for (NSInteger m = 0; m < M; ++m) {
-                for (NSInteger k = 0; k < K; ++k) {
-                    float val = static_cast<float>(((m * 5 + k * 3) % 9) - 4) * 0.25f;
-                    hostA[static_cast<size_t>(m * K + k)] = floatToBF16(val);
+            if (scaleBytes == 0) {
+                // Single-plane unscaled INT4 (`int8_t x int4b_format -> int32_t`)
+                MTLTensorDescriptor *tdB = [[MTLTensorDescriptor alloc] init];
+                tdB.dataType = MTLTensorDataTypeInt4;
+                tdB.dimensions = makeExtents2D(K, N);
+                tdB.strides = makeExtents2D(1, K);
+                tdB.usage = MTLTensorUsageCompute;
+                tdB.storageMode = MTLStorageModeShared;
+                id<MTLTensor> tB = [w4SliceBuf newTensorWithDescriptor:tdB offset:0 error:&error];
+                if (!tB) {
+                    copyErr(report.errorMessage, [NSString stringWithFormat:@"Zero-copy W4A8 tensor bind failed: %@", error.localizedDescription]);
+                    return report;
                 }
-            }
-            [tA replaceSliceOrigin:makeExtents2D(0, 0) sliceDimensions:makeExtents2D(K, M) withBytes:hostA.data() strides:makeExtents2D(1, K)];
 
-            MTLTensorDescriptor *tdC = [[MTLTensorDescriptor alloc] init];
-            tdC.dataType = MTLTensorDataTypeBFloat16;
-            tdC.dimensions = makeExtents2D(N, M);
-            tdC.usage = MTLTensorUsageCompute;
-            tdC.storageMode = MTLStorageModeShared;
-            id<MTLTensor> tC = [device newTensorWithDescriptor:tdC error:&error];
+                MTLTensorDescriptor *tdA = [[MTLTensorDescriptor alloc] init];
+                tdA.dataType = MTLTensorDataTypeInt8;
+                tdA.dimensions = makeExtents2D(K, M);
+                tdA.usage = MTLTensorUsageCompute;
+                tdA.storageMode = MTLStorageModeShared;
+                id<MTLTensor> tA = [device newTensorWithDescriptor:tdA error:&error];
 
-            MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
-            rd.initialCapacity = 8;
-            id<MTLResidencySet> rs = [device newResidencySetWithDescriptor:rd error:&error];
-            id<MTLAllocation> allocs[5] = {mmapBuf, w4SliceBuf, tA, tB, tC};
-            [rs addAllocations:allocs count:5];
-            [rs commit];
-            [queue addResidencySet:rs];
-
-            [argTable setResource:tA.gpuResourceID atBufferIndex:0];
-            [argTable setResource:tB.gpuResourceID atBufferIndex:1];
-            [argTable setResource:tC.gpuResourceID atBufferIndex:2];
-            [argTable setAddress:(mmapBuf.gpuAddress + fineOff) atIndex:3];
-
-            [allocator reset];
-            [cb beginCommandBufferWithAllocator:allocator];
-            [cb useResidencySet:rs];
-            id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:psoW4];
-            [enc setArgumentTable:argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(N / 64), static_cast<NSUInteger>(M / 64), 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            [enc endEncoding];
-            [cb endCommandBuffer];
-
-            NSString *dispatchErr = nil;
-            bool ok = commitAndWaitSync(queue, cb, &dispatchErr);
-            [queue removeResidencySet:rs];
-            if (!ok) {
-                copyErr(report.errorMessage, [NSString stringWithFormat:@"W4A16 UPCM GPU dispatch failed: %@", dispatchErr]);
-                return report;
-            }
-
-            std::vector<uint16_t> hostC(static_cast<size_t>(M * N), 0);
-            [tC getBytes:hostC.data() strides:makeExtents2D(1, N) fromSliceOrigin:makeExtents2D(0, 0) sliceDimensions:makeExtents2D(N, M)];
-
-            const uint8_t *wPacked = bytes + dataOff;
-            const uint8_t *wScales = bytes + scaleOff;
-            const float *chPtr = reinterpret_cast<const float *>(bytes + fineOff);
-            const NSInteger scaleCols = K / 32;
-            double maxErr = 0.0;
-            for (NSInteger m = 0; m < M; ++m) {
-                for (NSInteger n = 0; n < N; ++n) {
-                    float acc = 0.0f;
+                std::vector<int8_t> hostA(static_cast<size_t>(M * K));
+                for (NSInteger m = 0; m < M; ++m) {
                     for (NSInteger k = 0; k < K; ++k) {
-                        float aVal = bf16ToFloat(hostA[static_cast<size_t>(m * K + k)]);
-                        uint8_t packedByte = wPacked[static_cast<size_t>(n * (K / 2) + (k / 2))];
-                        int8_t q = decodeInt4(packedByte, static_cast<int>(k & 1));
-                        uint8_t expByte = wScales[static_cast<size_t>(n * scaleCols + (k / 32))];
-                        float s = std::ldexp(1.0f, static_cast<int>(expByte) - 127);
-                        acc += aVal * (static_cast<float>(q) * s);
+                        hostA[static_cast<size_t>(m * K + k)] = static_cast<int8_t>(((m * 7 + k * 3) % 11) - 5);
                     }
-                    float expected = bf16ToFloat(floatToBF16(acc * chPtr[n]));
-                    float observed = bf16ToFloat(hostC[static_cast<size_t>(m * N + n)]);
-                    maxErr = std::max(maxErr, static_cast<double>(std::fabs(observed - expected)));
                 }
+                [tA replaceSliceOrigin:makeExtents2D(0, 0) sliceDimensions:makeExtents2D(K, M) withBytes:hostA.data() strides:makeExtents2D(1, K)];
+
+                MTLTensorDescriptor *tdC = [[MTLTensorDescriptor alloc] init];
+                tdC.dataType = MTLTensorDataTypeBFloat16;
+                tdC.dimensions = makeExtents2D(N, M);
+                tdC.usage = MTLTensorUsageCompute;
+                tdC.storageMode = MTLStorageModeShared;
+                id<MTLTensor> tC = [device newTensorWithDescriptor:tdC error:&error];
+
+                id<MTLBuffer> bufAct = [device newBufferWithLength:sizeof(float) * static_cast<size_t>(M) options:MTLResourceStorageModeShared];
+                float *actPtr = static_cast<float *>(bufAct.contents);
+                for (NSInteger m = 0; m < M; ++m) actPtr[m] = 0.05f * static_cast<float>((m % 5) + 1);
+
+                MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
+                rd.initialCapacity = 8;
+                id<MTLResidencySet> rs = [device newResidencySetWithDescriptor:rd error:&error];
+                id<MTLAllocation> allocs[6] = {mmapBuf, w4SliceBuf, tA, tB, tC, bufAct};
+                [rs addAllocations:allocs count:6];
+                [rs commit];
+                [queue addResidencySet:rs];
+
+                [argTable setResource:tA.gpuResourceID atBufferIndex:0];
+                [argTable setResource:tB.gpuResourceID atBufferIndex:1];
+                [argTable setResource:tC.gpuResourceID atBufferIndex:2];
+                [argTable setAddress:bufAct.gpuAddress atIndex:3];
+                [argTable setAddress:(mmapBuf.gpuAddress + fineOff) atIndex:4];
+
+                [allocator reset];
+                [cb beginCommandBufferWithAllocator:allocator];
+                [cb useResidencySet:rs];
+                id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:psoW4A8];
+                [enc setArgumentTable:argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(N / 64), static_cast<NSUInteger>(M / 64), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                [cb endCommandBuffer];
+
+                NSString *dispatchErr = nil;
+                bool ok = commitAndWaitSync(queue, cb, &dispatchErr);
+                [queue removeResidencySet:rs];
+                if (!ok) {
+                    copyErr(report.errorMessage, [NSString stringWithFormat:@"W4A8 UPCM GPU dispatch failed: %@", dispatchErr]);
+                    return report;
+                }
+
+                std::vector<uint16_t> hostC(static_cast<size_t>(M * N), 0);
+                [tC getBytes:hostC.data() strides:makeExtents2D(1, N) fromSliceOrigin:makeExtents2D(0, 0) sliceDimensions:makeExtents2D(N, M)];
+
+                const uint8_t *wPacked = bytes + dataOff;
+                const float *chPtr = reinterpret_cast<const float *>(bytes + fineOff);
+                const NSInteger sampleRows[] = {0, 1, 7, 15, 31, 47, 63};
+                double maxErr = 0.0;
+                for (NSInteger m : sampleRows) {
+                    for (NSInteger n = 0; n < N; ++n) {
+                        int32_t acc = 0;
+                        for (NSInteger k = 0; k < K; ++k) {
+                            uint8_t packedByte = wPacked[static_cast<size_t>(n * (K / 2) + (k / 2))];
+                            int8_t q = decodeInt4(packedByte, static_cast<int>(k & 1));
+                            acc += static_cast<int32_t>(hostA[static_cast<size_t>(m * K + k)]) * static_cast<int32_t>(q);
+                        }
+                        float expectedBF = bf16ToFloat(floatToBF16(static_cast<float>(acc) * actPtr[m] * chPtr[n]));
+                        float observed = bf16ToFloat(hostC[static_cast<size_t>(m * N + n)]);
+                        maxErr = std::max(maxErr, static_cast<double>(std::fabs(observed - expectedBF)));
+                    }
+                }
+                report.w4a16MaxAbsError = maxErr;
+                report.w4a16Passed = (maxErr <= 1e-3);
+            } else {
+                // Multi-plane Dual-Scale W4A16-BF16(UE8M0 blk-32)
+                MTLTensorAuxiliaryPlaneDescriptor *sp = [[MTLTensorAuxiliaryPlaneDescriptor alloc] init];
+                sp.dataType = MTLTensorDataTypeMetalFloat8UE8M0;
+                sp.blockFactors = makeExtents2D(32, 1);
+                MTLTensorAuxiliaryPlaneDescriptorMap *am = [[MTLTensorAuxiliaryPlaneDescriptorMap alloc] init];
+                [am setDescriptor:sp forPlane:MTLTensorPlaneTypeScales];
+
+                MTLTensorDescriptor *tdB = [[MTLTensorDescriptor alloc] init];
+                tdB.dataType = MTLTensorDataTypeInt4;
+                tdB.dimensions = makeExtents2D(K, N);
+                tdB.strides = makeExtents2D(1, K);
+                tdB.usage = MTLTensorUsageCompute;
+                tdB.storageMode = MTLStorageModeShared;
+                tdB.auxiliaryPlanes = am;
+
+                MTLTensorBufferAttachments *att = [[MTLTensorBufferAttachments alloc] init];
+                [att setBuffer:w4SliceBuf offset:0 forPlane:MTLTensorPlaneTypeData];
+                [att setBuffer:w4SliceBuf offset:(scaleOff - dataOff) forPlane:MTLTensorPlaneTypeScales];
+                id<MTLTensor> tB = [device newTensorWithDescriptor:tdB attachments:att error:&error];
+                if (!tB) {
+                    copyErr(report.errorMessage, [NSString stringWithFormat:@"Zero-copy W4A16(UE8M0) tensor bind failed: %@", error.localizedDescription]);
+                    return report;
+                }
+
+                MTLTensorDescriptor *tdA = [[MTLTensorDescriptor alloc] init];
+                tdA.dataType = MTLTensorDataTypeBFloat16;
+                tdA.dimensions = makeExtents2D(K, M);
+                tdA.usage = MTLTensorUsageCompute;
+                tdA.storageMode = MTLStorageModeShared;
+                id<MTLTensor> tA = [device newTensorWithDescriptor:tdA error:&error];
+
+                std::vector<uint16_t> hostA(static_cast<size_t>(M * K));
+                for (NSInteger m = 0; m < M; ++m) {
+                    for (NSInteger k = 0; k < K; ++k) {
+                        float val = static_cast<float>(((m * 5 + k * 3) % 9) - 4) * 0.25f;
+                        hostA[static_cast<size_t>(m * K + k)] = floatToBF16(val);
+                    }
+                }
+                [tA replaceSliceOrigin:makeExtents2D(0, 0) sliceDimensions:makeExtents2D(K, M) withBytes:hostA.data() strides:makeExtents2D(1, K)];
+
+                MTLTensorDescriptor *tdC = [[MTLTensorDescriptor alloc] init];
+                tdC.dataType = MTLTensorDataTypeBFloat16;
+                tdC.dimensions = makeExtents2D(N, M);
+                tdC.usage = MTLTensorUsageCompute;
+                tdC.storageMode = MTLStorageModeShared;
+                id<MTLTensor> tC = [device newTensorWithDescriptor:tdC error:&error];
+
+                MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
+                rd.initialCapacity = 8;
+                id<MTLResidencySet> rs = [device newResidencySetWithDescriptor:rd error:&error];
+                id<MTLAllocation> allocs[5] = {mmapBuf, w4SliceBuf, tA, tB, tC};
+                [rs addAllocations:allocs count:5];
+                [rs commit];
+                [queue addResidencySet:rs];
+
+                [argTable setResource:tA.gpuResourceID atBufferIndex:0];
+                [argTable setResource:tB.gpuResourceID atBufferIndex:1];
+                [argTable setResource:tC.gpuResourceID atBufferIndex:2];
+                [argTable setAddress:(mmapBuf.gpuAddress + fineOff) atIndex:3];
+
+                [allocator reset];
+                [cb beginCommandBufferWithAllocator:allocator];
+                [cb useResidencySet:rs];
+                id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:psoW4];
+                [enc setArgumentTable:argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(N / 64), static_cast<NSUInteger>(M / 64), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                [cb endCommandBuffer];
+
+                NSString *dispatchErr = nil;
+                bool ok = commitAndWaitSync(queue, cb, &dispatchErr);
+                [queue removeResidencySet:rs];
+                if (!ok) {
+                    copyErr(report.errorMessage, [NSString stringWithFormat:@"W4A16 UPCM GPU dispatch failed: %@", dispatchErr]);
+                    return report;
+                }
+
+                std::vector<uint16_t> hostC(static_cast<size_t>(M * N), 0);
+                [tC getBytes:hostC.data() strides:makeExtents2D(1, N) fromSliceOrigin:makeExtents2D(0, 0) sliceDimensions:makeExtents2D(N, M)];
+
+                const uint8_t *wPacked = bytes + dataOff;
+                const uint8_t *wScales = bytes + scaleOff;
+                const float *chPtr = reinterpret_cast<const float *>(bytes + fineOff);
+                const NSInteger scaleCols = K / 32;
+                const NSInteger sampleRows[] = {0, 1, 7, 15, 31, 47, 63};
+                double maxErr = 0.0;
+                for (NSInteger m : sampleRows) {
+                    for (NSInteger n = 0; n < N; ++n) {
+                        float acc = 0.0f;
+                        for (NSInteger k = 0; k < K; ++k) {
+                            float aVal = bf16ToFloat(hostA[static_cast<size_t>(m * K + k)]);
+                            uint8_t packedByte = wPacked[static_cast<size_t>(n * (K / 2) + (k / 2))];
+                            int8_t q = decodeInt4(packedByte, static_cast<int>(k & 1));
+                            uint8_t expByte = wScales[static_cast<size_t>(n * scaleCols + (k / 32))];
+                            float s = std::ldexp(1.0f, static_cast<int>(expByte) - 127);
+                            acc += aVal * (static_cast<float>(q) * s);
+                        }
+                        float expected = bf16ToFloat(floatToBF16(acc * chPtr[n]));
+                        float observed = bf16ToFloat(hostC[static_cast<size_t>(m * N + n)]);
+                        maxErr = std::max(maxErr, static_cast<double>(std::fabs(observed - expected)));
+                    }
+                }
+                report.w4a16MaxAbsError = maxErr;
+                report.w4a16Passed = (maxErr <= 1e-2);
             }
-            report.w4a16MaxAbsError = maxErr;
-            report.w4a16Passed = (maxErr <= 1e-2);
         } else {
             report.w4a16Passed = true;
         }

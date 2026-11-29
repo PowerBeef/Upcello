@@ -137,10 +137,12 @@ public struct UPCMModelContainer: Sendable {
             guard tensor.dataOffset % tensorAlignment == 0 else {
                 throw UPCMContainerError.alignmentViolation("Tensor \(tensor.name) dataOffset not 128 B aligned.")
             }
-            if tensor.scaleBytes > 0 {
+            if tensor.dtype == 143 || tensor.scaleBytes > 0 {
                 guard tensor.dataOffset % pageAlignment == 0 else {
-                    throw UPCMContainerError.alignmentViolation("Multi-plane tensor \(tensor.name) dataOffset not 16 KiB aligned.")
+                    throw UPCMContainerError.alignmentViolation("INT4 tensor \(tensor.name) dataOffset not 16 KiB aligned.")
                 }
+            }
+            if tensor.scaleBytes > 0 {
                 guard tensor.scaleOffset % tensorAlignment == 0 else {
                     throw UPCMContainerError.alignmentViolation("Tensor \(tensor.name) scaleOffset not 128 B aligned.")
                 }

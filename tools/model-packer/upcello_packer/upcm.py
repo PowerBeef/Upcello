@@ -41,11 +41,13 @@ from .prebake import (
     conv_oihw_to_hwio,
     fuse_qkv,
     prebake_block_conditioning,
+    prebake_block_conditioning_from_table,
     prebake_out_conditioning,
     prune_vae_encoder_conv_out,
 )
 from .quantize import (
     quantize_w4_dual_scale_ue8m0,
+    quantize_w4_hadamard_per_channel,
     quantize_w8a8_per_channel,
     tensor_to_bf16_bytes,
 )
@@ -123,12 +125,14 @@ class UPCMWriter:
         tier: TierID,
         upstream_revision: str = "main",
         num_blocks: int = NUM_VISUAL_BLOCKS,
+        baked_timesteps: list[float] | tuple[float, ...] = BAKED_TIMESTEPS,
         extra_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.output_path = Path(output_path)
         self.tier = tier
         self.upstream_revision = upstream_revision
         self.num_blocks = num_blocks
+        self.baked_timesteps = [float(t) for t in baked_timesteps]
         self.extra_metadata = extra_metadata or {}
 
         self._tmp_payload_path = self.output_path.with_suffix(".upcello.payload.tmp")
@@ -146,10 +150,10 @@ class UPCMWriter:
             self._payload_cursor = slab_start
 
         for item in tensors:
-            # Multi-plane Int4(UE8M0) tensors align data_offset to 16 KiB (vm.pagesize) so
-            # Metal 4.1 can bind a zero-copy `bytesNoCopy` buffer with data plane offset == 0
-            # (working around the macOS 27.2 MTLTensorBufferAttachments non-zero Int4 data offset bug).
-            data_align = PAGE_ALIGN if len(item.scale_data) > 0 else TENSOR_ALIGN
+            # All INT4 tensors align data_offset to 16 KiB (vm.pagesize) so Metal 4.1 can
+            # bind a zero-copy `bytesNoCopy` buffer with data plane offset == 0 (immune to the
+            # macOS 27.2 MTLTensorBufferAttachments / Int4 non-zero offset bug).
+            data_align = PAGE_ALIGN if (item.dtype == MTLTensorDataType.INT4 or len(item.scale_data) > 0) else TENSOR_ALIGN
             data_off = align_up(self._payload_cursor, data_align)
             if data_off > self._payload_cursor:
                 self._payload_fh.write(b"\x00" * (data_off - self._payload_cursor))
@@ -244,7 +248,7 @@ class UPCMWriter:
                 "upstream_revision": self.upstream_revision,
                 "hosted_repo": HOSTED_MODELS_REPO,
                 "num_blocks": self.num_blocks,
-                "baked_timesteps": list(BAKED_TIMESTEPS),
+                "baked_timesteps": list(self.baked_timesteps),
                 "metadata": self.extra_metadata,
                 "slabs": [asdict(s) for s in abs_slabs],
                 "tensors": [asdict(t) for t in abs_tensors],
@@ -380,9 +384,10 @@ def verify_upcm_file(path: Path) -> dict[str, Any]:
         for tensor in manifest["tensors"]:
             if tensor["data_offset"] % TENSOR_ALIGN != 0:
                 raise ValueError(f"Tensor {tensor['name']} data_offset not 128 B aligned")
-            if tensor["scale_bytes"] > 0:
+            if tensor["dtype"] == int(MTLTensorDataType.INT4) or tensor["scale_bytes"] > 0:
                 if tensor["data_offset"] % PAGE_ALIGN != 0:
-                    raise ValueError(f"Multi-plane tensor {tensor['name']} data_offset not 16 KiB aligned")
+                    raise ValueError(f"INT4 tensor {tensor['name']} data_offset not 16 KiB aligned")
+            if tensor["scale_bytes"] > 0:
                 if tensor["scale_offset"] % TENSOR_ALIGN != 0:
                     raise ValueError(f"Tensor {tensor['name']} scale_offset not 128 B aligned")
             if tensor["fine_scale_bytes"] > 0 and tensor["fine_scale_offset"] % TENSOR_ALIGN != 0:
@@ -447,14 +452,24 @@ def _pending_linear_weight(
     tier: TierID,
     block_idx: int,
     act_absmax: torch.Tensor | None = None,
+    device: str | torch.device = "cpu",
+    is_attention: bool = False,
 ) -> list[_PendingTensor]:
-    """Pack a DiT 2D linear weight `[N, K]` (Metal shape `[K, N]`, `transpose_right=true`)."""
+    """Pack a DiT 2D linear weight `[N, K]` (Metal shape `[K, N]`, `transpose_right=true`).
+
+    Verified tier recipes:
+      - `REFERENCE`: Lossless BF16.
+      - `STUDIO`: All 50 blocks SmoothQuant `W8A8` (`int8 x int8 -> int32`).
+      - `COMPACT`: All 50 Attention projections (`qkv`, `out`) + boundary FFNs (`0..2, 47..49`)
+        in SmoothQuant `W8A8`; bulk FFNs (`3..46`) in Clip-Optimized `FWHT-128` `W4A8`
+        (`int8 x int4 -> int32`, 25.7 TOPS, 37.20 dB PSNR / 0.9793 SSIM, 2.88 GB).
+    """
     n, k = int(weight.shape[0]), int(weight.shape[1])
 
     if tier == TierID.REFERENCE:
         return [_pending_bf16(name, weight, group_id=block_idx)]
 
-    use_w8a8 = (tier == TierID.STUDIO) or (block_idx in COMPACT_BOUNDARY_BLOCKS)
+    use_w8a8 = (tier == TierID.STUDIO) or is_attention or (block_idx in COMPACT_BOUNDARY_BLOCKS)
     if use_w8a8:
         q8 = quantize_w8a8_per_channel(weight, act_absmax=act_absmax)
         items = [
@@ -471,8 +486,9 @@ def _pending_linear_weight(
         ]
         return items
 
-    # Compact bulk block (3..46): Dual-Scale W4A16-BF16(UE8M0 blk-32)
-    q4 = quantize_w4_dual_scale_ue8m0(weight)
+    # Compact bulk FFN block (3..46): Clip-Optimized FWHT-128 W4A8 (`int8 x int4 -> int32`, zero UE8M0)
+    fwht_blk = 128 if (k % 128 == 0) else 64
+    packed_i4, ch_scale = quantize_w4_hadamard_per_channel(weight, block_size=fwht_blk, device=device)
     return [
         _PendingTensor(
             name=name,
@@ -480,10 +496,10 @@ def _pending_linear_weight(
             shape=[k, n],
             strides=[1, k],
             group_id=block_idx,
-            data=q4.packed_i4.tobytes(),
-            scale_data=q4.ue8m0_scales.tobytes(),
-            scale_block_k=32,
-            fine_scale_data=q4.fine_ch_scale.tobytes(),
+            data=packed_i4.tobytes(),
+            scale_data=b"",
+            scale_block_k=0,
+            fine_scale_data=ch_scale.tobytes(),
         )
     ]
 
@@ -518,6 +534,9 @@ class _ShardedSafetensorsReader:
     def keys(self) -> list[str]:
         return sorted(self._key_to_file.keys())
 
+    def has(self, key: str) -> bool:
+        return key in self._key_to_file
+
     def get(self, key: str) -> torch.Tensor:
         shard_path = self._key_to_file[key]
         return self._handles[shard_path].get_tensor(key)
@@ -532,11 +551,13 @@ def pack_kandinsky_checkpoint(
     tier: TierID,
     upstream_revision: str = "main",
     calibration_absmax: dict[str, torch.Tensor] | None = None,
+    device: str | torch.device = "cpu",
 ) -> dict[str, Any]:
     """Streamingly pre-bake, quantize, and pack a Kandinsky-ImageSR-2.0 directory into UPCM v1."""
     source_dir = Path(source_dir)
     tr_config = json.loads((source_dir / "transformer" / "config.json").read_text(encoding="utf-8"))
     num_blocks = int(tr_config["num_visual_blocks"])
+    baked_timesteps = [float(t) for t in tr_config.get("baked_timesteps", BAKED_TIMESTEPS)]
 
     tr_reader = _ShardedSafetensorsReader(source_dir / "transformer")
     vae_reader = _ShardedSafetensorsReader(source_dir / "vae")
@@ -548,11 +569,16 @@ def pack_kandinsky_checkpoint(
             tier=tier,
             upstream_revision=upstream_revision,
             num_blocks=num_blocks,
+            baked_timesteps=baked_timesteps,
             extra_metadata={
                 "model_dim": int(tr_config["model_dim"]),
                 "ff_dim": int(tr_config["ff_dim"]),
                 "axes_dims": list(tr_config["axes_dims"]),
                 "baked_latent_size": int(tr_config.get("baked_latent_size", 128)),
+                "baked_visual_modulation": bool(tr_config.get("baked_visual_modulation", False)),
+                "calibrated_smoothquant": bool(len(cal) > 0),
+                "compact_quant_scheme": "hybrid_attn8_ffn4_fwht128_w4a8",
+                "fwht_block_size": 128 if int(tr_config["model_dim"]) % 128 == 0 else 64,
                 "vae_scaling_factor": 0.3611,
                 "vae_ignore_shift_factor": True,
             },
@@ -566,7 +592,7 @@ def pack_kandinsky_checkpoint(
             tr_reader.get("out_layer.modulation.out_layer.bias"),
         )
         shared_tensors: list[_PendingTensor] = [
-            _pending_fp32("baked_timesteps", np.asarray(BAKED_TIMESTEPS, dtype=np.float32), BLOCK_GROUP_SHARED),
+            _pending_fp32("baked_timesteps", np.asarray(baked_timesteps, dtype=np.float32), BLOCK_GROUP_SHARED),
             _pending_fp32("out_cond_table", out_cond.numpy(), BLOCK_GROUP_SHARED),
             _pending_bf16("visual_embeddings.in_layer.weight", tr_reader.get("visual_embeddings.in_layer.weight"), BLOCK_GROUP_SHARED),
             _pending_bf16("visual_embeddings.in_layer.bias", tr_reader.get("visual_embeddings.in_layer.bias"), BLOCK_GROUP_SHARED),
@@ -576,18 +602,24 @@ def pack_kandinsky_checkpoint(
         for rope_name, rope_arr in build_static_rope_tables().items():
             shared_tensors.append(_pending_fp32(rope_name, rope_arr, BLOCK_GROUP_SHARED))
 
-        # Pre-bake all block conditioning tables into the shared region (64.94 MiB FP32)
+        # Pre-bake all block conditioning tables into the shared region (`[num_blocks, T, 7, D]` FP32)
         all_block_cond = []
         for i in range(num_blocks):
             p = f"visual_transformer_blocks.{i}"
-            bc = prebake_block_conditioning(
-                time_embed_table,
-                tr_reader.get(f"{p}.visual_modulation.out_layer.weight"),
-                tr_reader.get(f"{p}.visual_modulation.out_layer.bias"),
-                tr_reader.get(f"{p}.xattn_bias_table"),
-            )
+            if tr_reader.has(f"{p}.visual_modulation_table"):
+                bc = prebake_block_conditioning_from_table(
+                    tr_reader.get(f"{p}.visual_modulation_table"),
+                    tr_reader.get(f"{p}.xattn_bias_table"),
+                )
+            else:
+                bc = prebake_block_conditioning(
+                    time_embed_table,
+                    tr_reader.get(f"{p}.visual_modulation.out_layer.weight"),
+                    tr_reader.get(f"{p}.visual_modulation.out_layer.bias"),
+                    tr_reader.get(f"{p}.xattn_bias_table"),
+                )
             all_block_cond.append(bc)
-        block_cond_stack = torch.stack(all_block_cond, dim=0)  # [num_blocks, 19, 7, D]
+        block_cond_stack = torch.stack(all_block_cond, dim=0)  # [num_blocks, T, 7, D]
         shared_tensors.append(_pending_fp32("block_cond_table", block_cond_stack.numpy(), BLOCK_GROUP_SHARED))
         del all_block_cond, block_cond_stack
         writer.add_slab(BLOCK_GROUP_SHARED, shared_tensors)
@@ -652,20 +684,20 @@ def pack_kandinsky_checkpoint(
                 tr_reader.get(f"{p}.self_attention.to_key.bias"),
                 tr_reader.get(f"{p}.self_attention.to_value.bias"),
             )
-            block_tensors.extend(_pending_linear_weight(f"blk.{i}.attn.qkv.weight", w_qkv, tier, i, cal.get(f"blk.{i}.attn.in")))
+            block_tensors.extend(_pending_linear_weight(f"blk.{i}.attn.qkv.weight", w_qkv, tier, i, cal.get(f"blk.{i}.attn.in"), device=device, is_attention=True))
             block_tensors.append(_pending_bf16(f"blk.{i}.attn.qkv.bias", b_qkv, i))
             block_tensors.append(_pending_bf16(f"blk.{i}.attn.query_norm.weight", tr_reader.get(f"{p}.self_attention.query_norm.weight"), i))
             block_tensors.append(_pending_bf16(f"blk.{i}.attn.key_norm.weight", tr_reader.get(f"{p}.self_attention.key_norm.weight"), i))
 
             w_o = tr_reader.get(f"{p}.self_attention.out_layer.weight")
             b_o = tr_reader.get(f"{p}.self_attention.out_layer.bias")
-            block_tensors.extend(_pending_linear_weight(f"blk.{i}.attn.out.weight", w_o, tier, i, cal.get(f"blk.{i}.attn.out_in")))
+            block_tensors.extend(_pending_linear_weight(f"blk.{i}.attn.out.weight", w_o, tier, i, cal.get(f"blk.{i}.attn.out_in"), device=device, is_attention=True))
             block_tensors.append(_pending_bf16(f"blk.{i}.attn.out.bias", b_o, i))
 
             w_ff_in = tr_reader.get(f"{p}.feed_forward.in_layer.weight")
             w_ff_out = tr_reader.get(f"{p}.feed_forward.out_layer.weight")
-            block_tensors.extend(_pending_linear_weight(f"blk.{i}.ff.in.weight", w_ff_in, tier, i, cal.get(f"blk.{i}.ff.in")))
-            block_tensors.extend(_pending_linear_weight(f"blk.{i}.ff.out.weight", w_ff_out, tier, i, cal.get(f"blk.{i}.ff.out_in")))
+            block_tensors.extend(_pending_linear_weight(f"blk.{i}.ff.in.weight", w_ff_in, tier, i, cal.get(f"blk.{i}.ff.in"), device=device, is_attention=False))
+            block_tensors.extend(_pending_linear_weight(f"blk.{i}.ff.out.weight", w_ff_out, tier, i, cal.get(f"blk.{i}.ff.out_in"), device=device, is_attention=False))
 
             writer.add_slab(i, block_tensors)
             del block_tensors, w_qkv, b_qkv, w_o, b_o, w_ff_in, w_ff_out

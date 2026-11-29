@@ -134,9 +134,28 @@ def test_asymmetric_patchify_unpatchify_and_hann() -> None:
     assert np.all(w_tl[:512, :512] == 1.0)
     assert w_tl[1023, 0] < 0.01
 
-    assert len(BAKED_TIMESTEPS) == 19
-    assert timestep_for(2, 4) == (0.1500, 5)
-    assert timestep_for(4, 4) == (0.2440, 12)
+    assert len(BAKED_TIMESTEPS) == 26
+    assert timestep_for(1, 4) == (0.0500, 6)
+    assert timestep_for(2, 4) == (0.1500, 12)
+    assert timestep_for(4, 4) == (0.2440, 19)
+
+
+def test_prebake_from_upstream_baked_table() -> None:
+    from upcello_packer.prebake import prebake_block_conditioning_from_table
+
+    torch.manual_seed(11)
+    vmt = torch.randn(26, 6 * 64, dtype=torch.bfloat16)
+    xb = torch.randn(26, 64, dtype=torch.float32)
+    cond = prebake_block_conditioning_from_table(vmt, xb)
+    assert cond.shape == (26, 7, 64) and cond.dtype == torch.float32
+    sa_s, sa_sc, sa_g, ff_s, ff_sc, ff_g = vmt.float().chunk(6, dim=-1)
+    assert torch.equal(cond[:, 0], sa_s)
+    assert torch.equal(cond[:, 1], sa_sc + 1.0)
+    assert torch.equal(cond[:, 2], sa_g)
+    assert torch.equal(cond[:, 3], xb)
+    assert torch.equal(cond[:, 4], ff_s)
+    assert torch.equal(cond[:, 5], ff_sc + 1.0)
+    assert torch.equal(cond[:, 6], ff_g)
 
 
 def _create_mini_kandinsky_dir(root: Path, num_blocks: int = 4, dim: int = 64, ff_dim: int = 128) -> Path:
@@ -228,17 +247,20 @@ def test_upcm_streaming_pack_and_verify_all_tiers(tmp_path: Path, tier: TierID) 
     # Dead logvar channels 16..31 pruned: HWIO shape [3, 3, 16, 16] -> Metal reversed [16, 16, 3, 3]
     assert tensors_by_name["vae.encoder.conv_out.weight_hwio"]["shape"] == [16, 16, 3, 3]
 
-    # Check exact Compact boundary vs bulk dtypes
+    # Check exact Compact hybrid (Attn W8A8 + Boundary FFN W8A8 + Bulk FFN FWHT-W4A8) dtypes
     blk0_ff = tensors_by_name["blk.0.ff.in.weight"]
+    blk3_attn = tensors_by_name["blk.3.attn.qkv.weight"]
     blk3_ff = tensors_by_name["blk.3.ff.in.weight"]
-    for t in (blk0_ff, blk3_ff):
+    for t in (blk0_ff, blk3_attn, blk3_ff):
         assert t["data_offset"] % TENSOR_ALIGN == 0
     if tier == TierID.COMPACT:
         assert blk0_ff["dtype"] == int(MTLTensorDataType.INT8)
+        assert blk3_attn["dtype"] == int(MTLTensorDataType.INT8)  # All 50 Attention projections W8A8!
         assert blk3_ff["dtype"] == int(MTLTensorDataType.INT4)
-        assert blk3_ff["scale_block_k"] == 32
-        assert blk3_ff["scale_bytes"] == 128 * (64 // 32)
-        assert blk3_ff["scale_offset"] % TENSOR_ALIGN == 0
+        assert blk3_ff["data_offset"] % PAGE_ALIGN == 0           # 16 KiB aligned for offset==0 binding!
+        assert blk3_ff["scale_block_k"] == 0                      # Unscaled FWHT-128 W4A8 (25.7 TOPS!)
+        assert blk3_ff["scale_bytes"] == 0
+        assert blk3_ff["fine_scale_bytes"] == 128 * 4
     elif tier == TierID.STUDIO:
         assert blk0_ff["dtype"] == int(MTLTensorDataType.INT8)
         assert blk3_ff["dtype"] == int(MTLTensorDataType.INT8)

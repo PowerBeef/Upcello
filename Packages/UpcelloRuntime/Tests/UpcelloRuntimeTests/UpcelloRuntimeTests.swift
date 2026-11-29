@@ -46,17 +46,21 @@ struct UpcelloRuntimeTests {
         #expect(m5Base.defaultTier(isMacOS: true) == .studio)
     }
 
-    @Test("Kandinsky-ImageSR-2.0 exact 19 baked timesteps and creativity map")
+    @Test("Kandinsky-ImageSR-2.0 exact 26 baked timesteps and creativity map")
     func bakedTimestepsParity() {
-        #expect(CreativityLevel.bakedTimesteps.count == 19)
+        #expect(CreativityLevel.bakedTimesteps.count == 26)
+        #expect(CreativityLevel.minimum.timestep(for: .x1) == 0.0050)
+        #expect(CreativityLevel.balanced.timestep(for: .x1) == 0.0500)
+        #expect(CreativityLevel.maximum.timestep(for: .x1) == 0.1180)
         #expect(CreativityLevel.minimum.timestep(for: .x2) == 0.0700)
         #expect(CreativityLevel.balanced.timestep(for: .x2) == 0.1500)
         #expect(CreativityLevel.maximum.timestep(for: .x2) == 0.3000)
         #expect(CreativityLevel.minimum.timestep(for: .x4) == 0.1700)
         #expect(CreativityLevel.balanced.timestep(for: .x4) == 0.2440)
         #expect(CreativityLevel.maximum.timestep(for: .x4) == 0.3800)
-        #expect(CreativityLevel.balanced.bakedIndex(for: .x2) == 5)
-        #expect(CreativityLevel.balanced.bakedIndex(for: .x4) == 12)
+        #expect(CreativityLevel.balanced.bakedIndex(for: .x1) == 6)
+        #expect(CreativityLevel.balanced.bakedIndex(for: .x2) == 12)
+        #expect(CreativityLevel.balanced.bakedIndex(for: .x4) == 19)
         #expect(CreativityLevel(rawValue: -1) == nil)
         #expect(CreativityLevel(rawValue: 9) == nil)
     }

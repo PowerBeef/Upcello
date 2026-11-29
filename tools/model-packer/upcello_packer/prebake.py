@@ -64,6 +64,32 @@ def prebake_block_conditioning(
     ).contiguous()
 
 
+def prebake_block_conditioning_from_table(
+    visual_modulation_table: torch.Tensor,
+    xattn_bias_table: torch.Tensor,
+) -> torch.Tensor:
+    """Convert an upstream pre-baked `visual_modulation_table` (`[T, 6*D]`) + `xattn_bias_table` (`[T, D]`)
+    into Upcello's canonical `[T, 7, D]` FP32 `block_cond_table` layout (`scale + 1.0` folded).
+    """
+    mod = visual_modulation_table.to(torch.float32)
+    xb = xattn_bias_table.to(torch.float32)
+    sa_params, ff_params = mod.chunk(2, dim=-1)
+    sa_shift, sa_scale, sa_gate = sa_params.chunk(3, dim=-1)
+    ff_shift, ff_scale, ff_gate = ff_params.chunk(3, dim=-1)
+    return torch.stack(
+        [
+            sa_shift,
+            sa_scale + 1.0,
+            sa_gate,
+            xb,
+            ff_shift,
+            ff_scale + 1.0,
+            ff_gate,
+        ],
+        dim=1,
+    ).contiguous()
+
+
 def prebake_out_conditioning(
     time_embed_table: torch.Tensor,
     out_mod_weight: torch.Tensor,

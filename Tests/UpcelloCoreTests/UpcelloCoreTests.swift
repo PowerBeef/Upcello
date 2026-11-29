@@ -47,6 +47,11 @@ struct UpcelloCoreTests {
 
     @Test("TileGridPlanner matches Kandinsky-ImageSR-2.0 exact tile counts and 8192 cap")
     func tileGridParity() {
+        let p1x = TileGridPlanner.plan(inputSize: PixelSize(width: 2048, height: 2048), scale: 1)
+        #expect(p1x.rows == 3 && p1x.columns == 3 && p1x.totalTiles == 9)
+        #expect(p1x.outputSize == PixelSize(width: 2048, height: 2048))
+        #expect(!p1x.wasDownscaledForOutputCap)
+
         let p2k = TileGridPlanner.plan(inputSize: PixelSize(width: 1024, height: 1024), scale: 2)
         #expect(p2k.rows == 3 && p2k.columns == 3 && p2k.totalTiles == 9)
         #expect(p2k.outputSize == PixelSize(width: 2048, height: 2048))

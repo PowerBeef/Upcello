@@ -49,7 +49,7 @@
 | `visual_cond` | `false` | No channel concatenation or mask |
 | `attention_type` | `"regular"` | Dense bidirectional self-attention (`S = 64 × 64 = 4,096` tokens) |
 | `baked_latent_size` | `128` | Strict `128 × 128` latent (`1024 × 1024` pixel tile) |
-| `baked_timesteps` | 19 floats | `[0.07, 0.086, 0.1, 0.118, 0.134, 0.15, 0.17, 0.18, 0.1885, 0.207, 0.21, 0.2255, 0.244, 0.27, 0.278, 0.3, 0.312, 0.346, 0.38]` |
+| `baked_timesteps` | 26 floats | `[0.005, 0.01, 0.015, 0.02, 0.025, 0.035, 0.05, 0.07, 0.086, 0.1, 0.118, 0.134, 0.15, 0.17, 0.18, 0.1885, 0.207, 0.21, 0.2255, 0.244, 0.27, 0.278, 0.3, 0.312, 0.346, 0.38]` (upstream `baked_visual_modulation: true`, adding `×1` enhancement alongside `×2` and `×4`) |
 
 ### 2.2 Per-Block Tensor Inventory & Pre-Baked Tables
 
@@ -105,21 +105,21 @@
 
 ## 4. Creativity Dial, Timesteps & Tiling Specification
 
-### 4.1 Exact Creativity Lookup Table (`pipeline.py:20-24`)
+### 4.1 Exact Creativity Lookup Table (`pipeline.py:20-24`, 26 Baked Timesteps)
 
-| Creativity | Semantic Label | `×2` Timestep `t` | `×2` Index | `×4` Timestep `t` | `×4` Index |
-|:---:|---|---:|---:|---:|---:|
-| `0` | Faithful | `0.0700` | `0` | `0.1700` | `6` |
-| `1` | Crisp | `0.0860` | `1` | `0.1885` | `8` |
-| `2` | Clean | `0.1180` | `3` | `0.2070` | `9` |
-| `3` | Natural | `0.1340` | `4` | `0.2255` | `11` |
-| **`4`** | **Balanced (Default)** | **`0.1500`** | **`5`** | **`0.2440`** | **`12`** |
-| `5` | Detailed | `0.1800` | `7` | `0.2780` | `14` |
-| `6` | Rich | `0.2100` | `10` | `0.3120` | `16` |
-| `7` | Textured | `0.2700` | `13` | `0.3460` | `17` |
-| `8` | Reimagined | `0.3000` | `15` | `0.3800` | `18` |
+| Creativity | Semantic Label | `×1` Timestep `t` | `×1` Index | `×2` Timestep `t` | `×2` Index | `×4` Timestep `t` | `×4` Index |
+|:---:|---|---:|---:|---:|---:|---:|---:|
+| `0` | Faithful | `0.0050` | `0` | `0.0700` | `7` | `0.1700` | `13` |
+| `1` | Crisp | `0.0150` | `2` | `0.0860` | `8` | `0.1885` | `15` |
+| `2` | Clean | `0.0250` | `4` | `0.1180` | `10` | `0.2070` | `16` |
+| `3` | Natural | `0.0350` | `5` | `0.1340` | `11` | `0.2255` | `18` |
+| **`4`** | **Balanced (Default)** | **`0.0500`** | **`6`** | **`0.1500`** | **`12`** | **`0.2440`** | **`19`** |
+| `5` | Detailed | `0.0700` | `7` | `0.1800` | `14` | `0.2780` | `21` |
+| `6` | Rich | `0.0860` | `8` | `0.2100` | `17` | `0.3120` | `23` |
+| `7` | Textured | `0.1000` | `9` | `0.2700` | `20` | `0.3460` | `24` |
+| `8` | Reimagined | `0.1180` | `10` | `0.3000` | `22` | `0.3800` | `25` |
 
-*(Extra unmapped baked timestep `0.1000` resides at index `2`.)*
+*(Extra legacy `×1` baked timesteps `0.0100` and `0.0200` reside at indices `1` and `3`; runtime matches timesteps dynamically against the `.upcello` manifest's `baked_timesteps` array.)*
 
 ### 4.2 Tiling & Boundary-Aware Periodic Hann Blending
 

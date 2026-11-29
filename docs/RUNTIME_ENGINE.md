@@ -25,9 +25,9 @@ Compiled with `MTLCompileOptions.languageVersion = .version4_1`, lowered via `MT
 
 | Left (`A`) | Right (`B`, `transpose_right=true`) | Acc (`cT`) | `UE8M0` blk-32 Applied? | Live M6 Runtime Behavior | Measured M6 Latency & Throughput | Upcello Verdict |
 |---|---|---|---|---|---:|---|
-| **`int8_t`** | **`int8_t` (unscaled)** | **`int32_t`** | No *(per-tok/ch FP32 epilogue)* | **BIT-EXACT** | **`2.16 ms` · `24.82 TOPS`** (**2.10× BF16!**) | **PRIMARY Desktop `Studio` (50 blks) & Mobile boundary (`0..2, 47..49`)** |
-| **`int8_t`** | **`int4b_format` (unscaled)** | **`int32_t`** | No *(Hadamard per-ch)* | **BIT-EXACT** | **`2.06 ms` · `26.00 TOPS`** (**2.20× BF16!**) | **Optional Mobile bulk fast path ONLY IF PSNR ≥ 44 dB** |
-| **`bfloat`** | **`int4b_format` + `UE8M0`** | **`float`** | **YES — HARDWARE EXACT** | **BIT-EXACT** | **`5.26 ms` · `10.21 TFLOPS`** | **PRIMARY Mobile `Compact` bulk (`3..46`) — Dual-Scale, zero FP16 overflow!** |
+| **`int8_t`** | **`int8_t` (unscaled)** | **`int32_t`** | No *(per-tok/ch FP32 epilogue)* | **BIT-EXACT** | **`2.16 ms` · `24.82 TOPS`** (**2.10× BF16!**) | **PRIMARY Desktop `Studio` (50 blks, `46.19 dB` / `0.9965` SSIM) & Mobile Attn (`50` blks) + boundary FFNs (`0..2, 47..49`)** |
+| **`int8_t`** | **`int4b_format` (unscaled)** | **`int32_t`** | No *(FWHT-128 Clip per-ch)* | **BIT-EXACT** | **`2.06 ms` · `26.00 TOPS`** (**2.20× BF16!**) | **PRIMARY Mobile `Compact` bulk FFNs (`3..46`): `37.20 dB` / `0.9793` SSIM (`3.05 GB`, `2.5×` faster than `UE8M0`, zero scale plane!)** |
+| **`bfloat`** | **`int4b_format` + `UE8M0`** | **`float`** | **YES — HARDWARE EXACT** | **BIT-EXACT** | **`5.26 ms` · `10.21 TFLOPS`** | **Secondary / legacy Dual-Scale option (`33.37 dB` unrotated / `35.51 dB` FWHT; superseded by faster, higher-PSNR Hybrid FWHT `W4A8`)** |
 | **`bfloat`** | **`bfloat`** | **`float`** | N/A | **BIT-EXACT** | **`4.55 ms` · `11.80 TFLOPS`** | **`Reference` lossless tier + FlashAttn + VAE** |
 | `half` | `metal_fp8_e4m3_format` + `UE8M0` | `float` | YES | Exact | `5.04 ms` · `10.65 TFLOPS` | **Rejected** (`2.33×` slower than `i8×i8`, FP16 overflow risk) |
 | `fp8_e4m3`+`UE8M0` | `fp8_e4m3` + `UE8M0` | `float` | YES | Exact | `6.21 ms` · `8.65 TFLOPS` | **Rejected** (`2.87×` slower than `i8×i8` even on M6 Apple11!) |

@@ -121,21 +121,40 @@ def _quantize_w4_given_alpha(
     w_groups: torch.Tensor,
     alpha: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize `[N, G, 32]` weight given per-row fine mantissa scale `alpha [N]`."""
+    """Quantize `[N, G, 32]` weight given per-row fine mantissa scale `alpha [N]`.
+
+    Searches MSE-optimal UE8M0 exponents `{e_ceil, e_ceil - 1, e_ceil - 2}` per group
+    with full two's complement `[-8, 7]` range (+5.6 dB over naive `ceil`).
+    """
     scaled = w_groups / alpha[:, None, None]
     g_max = scaled.abs().amax(dim=-1).clamp(min=2.0 ** -126)  # [N, G]
-    # Exact power-of-2 scale s = 2^e >= g_max / 7.0 so every element maps into [-7, 7]
-    exp_unbiased = torch.ceil(torch.log2(g_max / 7.0)).clamp(-126.0, 127.0)
-    ue8m0 = (exp_unbiased + 127.0).to(torch.uint8)
-    pow2 = torch.ldexp(torch.ones_like(exp_unbiased), exp_unbiased.to(torch.int32))
-    q = torch.round(scaled / pow2[:, :, None]).clamp(-7.0, 7.0).to(torch.int8)
-    recon = (q.to(torch.float32) * pow2[:, :, None]) * alpha[:, None, None]
-    return q, ue8m0, recon
+    e_ceil = torch.ceil(torch.log2(g_max / 7.0)).clamp(-126.0, 127.0)
+
+    best_err = torch.full_like(e_ceil, float("inf"))
+    best_e = e_ceil
+    best_q = torch.zeros_like(w_groups, dtype=torch.int8)
+    best_recon = torch.zeros_like(w_groups)
+
+    for delta in (0.0, -1.0, -2.0):
+        e = (e_ceil + delta).clamp(-126.0, 127.0)
+        pow2 = torch.ldexp(torch.ones_like(e), e.to(torch.int32))
+        q = torch.round(scaled / pow2[:, :, None]).clamp(-8.0, 7.0)
+        recon = (q * pow2[:, :, None]) * alpha[:, None, None]
+        err = (w_groups - recon).pow(2).mean(dim=-1)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        best_e = torch.where(better, e, best_e)
+        best_q = torch.where(better[:, :, None], q.to(torch.int8), best_q)
+        best_recon = torch.where(better[:, :, None], recon, best_recon)
+
+    ue8m0 = (best_e + 127.0).to(torch.uint8)
+    return best_q, ue8m0, best_recon
 
 
 def quantize_w4_dual_scale_ue8m0(
     weight: torch.Tensor,
     alpha_grid_steps: int = 16,
+    device: str | torch.device = "cpu",
 ) -> QuantizedW4DualScale:
     """Dual-Scale MX-INT4 (block-32 UE8M0 + per-channel FP32 fine mantissa scale in `[1, 2)`).
 
@@ -143,7 +162,8 @@ def quantize_w4_dual_scale_ue8m0(
     at zero inner-loop cost: hardware `mpp::tensor_ops::matmul2d` applies `UE8M0`
     across `K`, and the register epilogue multiplies once by `fine_ch_scale[n]`.
     """
-    w = weight.detach().to(dtype=torch.float32, device="cpu").contiguous()
+    dev = torch.device(device)
+    w = weight.detach().to(dtype=torch.float32, device=dev).contiguous()
     if w.ndim != 2 or (w.shape[1] % 32) != 0:
         raise ValueError(f"Dual-Scale W4 requires 2D weight with K % 32 == 0, got {tuple(w.shape)}")
 
@@ -152,15 +172,12 @@ def quantize_w4_dual_scale_ue8m0(
     w_groups = w.view(n, g, 32)
 
     # Search 16 log-spaced mantissa factors in [1.0, 2.0) per output channel in parallel
-    candidates = torch.tensor(
-        [2.0 ** (i / float(alpha_grid_steps)) for i in range(alpha_grid_steps)],
-        dtype=torch.float32,
-    )
-    best_mse = torch.full((n,), float("inf"), dtype=torch.float32)
-    best_alpha = torch.ones((n,), dtype=torch.float32)
+    candidates = [2.0 ** (i / float(alpha_grid_steps)) for i in range(alpha_grid_steps)]
+    best_mse = torch.full((n,), float("inf"), dtype=torch.float32, device=dev)
+    best_alpha = torch.ones((n,), dtype=torch.float32, device=dev)
 
     for cand in candidates:
-        alpha_vec = torch.full((n,), float(cand.item()), dtype=torch.float32)
+        alpha_vec = torch.full((n,), float(cand), dtype=torch.float32, device=dev)
         _, _, recon = _quantize_w4_given_alpha(w_groups, alpha_vec)
         mse = (w_groups - recon).pow(2).mean(dim=(1, 2))
         better = mse < best_mse
@@ -168,13 +185,13 @@ def quantize_w4_dual_scale_ue8m0(
         best_alpha = torch.where(better, alpha_vec, best_alpha)
 
     q, ue8m0, _ = _quantize_w4_given_alpha(w_groups, best_alpha)
-    q_2d = q.view(n, k).numpy()
+    q_2d = q.view(n, k).cpu().numpy()
     packed = pack_int4_signed(q_2d)
 
     return QuantizedW4DualScale(
         packed_i4=np.ascontiguousarray(packed),
-        ue8m0_scales=np.ascontiguousarray(ue8m0.numpy()),
-        fine_ch_scale=np.ascontiguousarray(best_alpha.numpy().astype(np.float32)),
+        ue8m0_scales=np.ascontiguousarray(ue8m0.cpu().numpy()),
+        fine_ch_scale=np.ascontiguousarray(best_alpha.cpu().numpy().astype(np.float32)),
     )
 
 
@@ -209,11 +226,28 @@ def fwht_block(x: torch.Tensor, block_size: int = 128) -> torch.Tensor:
 def quantize_w4_hadamard_per_channel(
     weight: torch.Tensor,
     block_size: int = 128,
+    device: str | torch.device = "cpu",
+    clip_ratios: tuple[float, ...] = (0.55, 0.62, 0.70, 0.78, 0.85, 0.92, 1.0),
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Experimental unscaled per-channel W4 after block Walsh-Hadamard rotation (for 26 TOPS i8xi4 eval)."""
-    w_rot = fwht_block(weight.detach().to(dtype=torch.float32, device="cpu"), block_size=block_size)
+    """Clip-optimized unscaled per-channel W4 after block-128 Walsh-Hadamard rotation.
+
+    Executes at 25.7 TOPS via Apple10/11 unscaled `int8_t x int4b_format -> int32_t`
+    (zero UE8M0 scale plane; 2.5x faster than W4A16-BF16(UE8M0)).
+    """
+    dev = torch.device(device)
+    w_rot = fwht_block(weight.detach().to(dtype=torch.float32, device=dev), block_size=block_size)
     row_max = w_rot.abs().amax(dim=1).clamp(min=1e-8)
-    ch_scale = row_max / 7.0
-    q = torch.round(w_rot / ch_scale[:, None]).clamp(-7.0, 7.0).to(torch.int8)
-    packed = pack_int4_signed(q.numpy())
-    return np.ascontiguousarray(packed), np.ascontiguousarray(ch_scale.numpy().astype(np.float32))
+
+    best_mse = torch.full((w_rot.shape[0],), float("inf"), dtype=torch.float32, device=dev)
+    best_scale = row_max / 7.0
+    for ratio in clip_ratios:
+        sc = (row_max * ratio) / 7.0
+        q_cand = torch.round(w_rot / sc[:, None]).clamp(-8.0, 7.0)
+        mse = (w_rot - q_cand * sc[:, None]).pow(2).mean(dim=1)
+        better = mse < best_mse
+        best_mse = torch.where(better, mse, best_mse)
+        best_scale = torch.where(better, sc, best_scale)
+
+    q = torch.round(w_rot / best_scale[:, None]).clamp(-8.0, 7.0).to(torch.int8)
+    packed = pack_int4_signed(q.cpu().numpy())
+    return np.ascontiguousarray(packed), np.ascontiguousarray(best_scale.cpu().numpy().astype(np.float32))

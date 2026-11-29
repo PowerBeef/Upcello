@@ -162,7 +162,7 @@ public enum UpcelloCLIRunner {
                         print("UPCM v1 GPU Roundtrip: \(report.succeeded ? "PASS" : "FAIL")")
                         print("  Catalog: \(container.manifest.catalogID) · \(container.manifest.tensors.count) tensors · \(container.manifest.slabs.count) slabs")
                         print("  W8A8 zero-copy mmap: \(report.w8a8Passed) (maxErr=\(report.w8a8MaxAbsError))")
-                        print("  W4A16(UE8M0) zero-copy mmap: \(report.w4a16Passed) (maxErr=\(report.w4a16MaxAbsError))")
+                        print("  W4 zero-copy mmap: \(report.w4a16Passed) (maxErr=\(report.w4a16MaxAbsError))")
                         if let err = report.errorMessage { print("  Error: \(err)") }
                     }
                     return report.succeeded ? 0 : 1

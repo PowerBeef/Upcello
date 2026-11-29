@@ -1,11 +1,13 @@
 import Foundation
 
 public enum UpscaleFactor: Int, Codable, Sendable, CaseIterable {
+    case x1 = 1
     case x2 = 2
     case x4 = 4
 
     public var lqTileSize: Int {
         switch self {
+        case .x1: 1024
         case .x2: 512
         case .x4: 256
         }
@@ -13,6 +15,7 @@ public enum UpscaleFactor: Int, Codable, Sendable, CaseIterable {
 
     public var lqTileStride: Int {
         switch self {
+        case .x1: 768
         case .x2: 384
         case .x4: 192
         }
@@ -34,9 +37,9 @@ public enum ComputeTier: String, Codable, Sendable, CaseIterable {
 
     public var downloadSizeGB: Double {
         switch self {
-        case .compact: 2.56
-        case .studio: 4.18
-        case .reference: 8.10
+        case .compact: 3.05
+        case .studio: 4.20
+        case .reference: 8.13
         }
     }
 
@@ -55,14 +58,23 @@ public struct CreativityLevel: RawRepresentable, Hashable, Codable, Sendable {
     public static let balanced = CreativityLevel(clamping: 4)
     public static let maximum = CreativityLevel(clamping: 8)
 
-    /// All 19 fixed timesteps baked into `kandinskylab/Kandinsky-ImageSR-2.0`.
+    /// All 26 fixed timesteps baked into `kandinskylab/Kandinsky-ImageSR-2.0` (`×1`, `×2`, `×4`).
     public static let bakedTimesteps: [Float] = [
-        0.0700, 0.0860, 0.1000, 0.1180, 0.1340, 0.1500, 0.1700, 0.1800, 0.1885, 0.2070,
-        0.2100, 0.2255, 0.2440, 0.2700, 0.2780, 0.3000, 0.3120, 0.3460, 0.3800,
+        0.0050, 0.0100, 0.0150, 0.0200, 0.0250, 0.0350, 0.0500,
+        0.0700, 0.0860, 0.1000, 0.1180, 0.1340, 0.1500, 0.1700,
+        0.1800, 0.1885, 0.2070, 0.2100, 0.2255, 0.2440, 0.2700,
+        0.2780, 0.3000, 0.3120, 0.3460, 0.3800,
     ]
 
-    private static let x2BakedIndices = [0, 1, 3, 4, 5, 7, 10, 13, 15]
-    private static let x4BakedIndices = [6, 8, 9, 11, 12, 14, 16, 17, 18]
+    private static let x1Timesteps: [Float] = [
+        0.0050, 0.0150, 0.0250, 0.0350, 0.0500, 0.0700, 0.0860, 0.1000, 0.1180,
+    ]
+    private static let x2Timesteps: [Float] = [
+        0.0700, 0.0860, 0.1180, 0.1340, 0.1500, 0.1800, 0.2100, 0.2700, 0.3000,
+    ]
+    private static let x4Timesteps: [Float] = [
+        0.1700, 0.1885, 0.2070, 0.2255, 0.2440, 0.2780, 0.3120, 0.3460, 0.3800,
+    ]
 
     public init?(rawValue: Int) {
         guard (0...8).contains(rawValue) else { return nil }
@@ -87,14 +99,25 @@ public struct CreativityLevel: RawRepresentable, Hashable, Codable, Sendable {
         }
     }
 
-    public func bakedIndex(for scale: UpscaleFactor) -> Int {
+    public func timestep(for scale: UpscaleFactor) -> Float {
         switch scale {
-        case .x2: Self.x2BakedIndices[rawValue]
-        case .x4: Self.x4BakedIndices[rawValue]
+        case .x1: Self.x1Timesteps[rawValue]
+        case .x2: Self.x2Timesteps[rawValue]
+        case .x4: Self.x4Timesteps[rawValue]
         }
     }
 
-    public func timestep(for scale: UpscaleFactor) -> Float {
-        Self.bakedTimesteps[bakedIndex(for: scale)]
+    public func bakedIndex(for scale: UpscaleFactor, in table: [Float] = Self.bakedTimesteps) -> Int {
+        let target = timestep(for: scale)
+        var bestIdx = 0
+        var bestDist = Float.greatestFiniteMagnitude
+        for (idx, val) in table.enumerated() {
+            let d = abs(val - target)
+            if d < bestDist {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        return bestIdx
     }
 }

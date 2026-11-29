@@ -68,7 +68,12 @@ public enum TileGridPlanner {
         scale: Int,
         maxOutputSide: Int = defaultMaxOutputSide
     ) -> TileGridPlan {
-        let clampedScale = (scale == 2) ? 2 : 4
+        let clampedScale: Int
+        switch scale {
+        case 1: clampedScale = 1
+        case 2: clampedScale = 2
+        default: clampedScale = 4
+        }
         let maxInputSide = max(1, maxOutputSide / clampedScale)
         let longestSide = max(inputSize.width, inputSize.height)
 
