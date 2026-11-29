@@ -729,7 +729,8 @@ kernel void dit_flash_attention_d128(
         for (uint16_t i = 0; i < sT.get_capacity(); ++i) {
             if (sT.is_valid_element(i)) {
                 auto sidx = sT.get_multidimensional_index(i);
-                float p = exp2(sT[i] * kScaleLog2E - tgRowMax[sg][sidx[1]]);
+                float rowMax = tgRowMax[sg][sidx[1]];
+                float p = (rowMax == -INFINITY) ? 0.0f : exp2(sT[i] * kScaleLog2E - rowMax);
                 sT[i] = p;
                 tgP[sg][uint32_t(sidx[1]) * 32u + uint32_t(sidx[0])] = bfloat(p);
             }

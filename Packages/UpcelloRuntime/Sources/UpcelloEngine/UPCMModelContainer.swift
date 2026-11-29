@@ -1,3 +1,4 @@
+import CryptoKit
 import CUpcelloMetal4
 import Foundation
 import UpcelloKernels
@@ -95,9 +96,18 @@ public struct UPCMModelContainer: Sendable {
     public let chunkCount: UInt32
     public let manifest: UPCMManifest
 
-    public static func inspect(at url: URL) throws -> UPCMModelContainer {
+    public static let maxManifestBytes: UInt64 = 64 * 1_048_576
+    public static let maxChunkSizeBytes: UInt32 = 64 * 1_048_576
+
+    public static func inspect(at url: URL, verifyChunkChecksums: Bool = true) throws -> UPCMModelContainer {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+
+        let actualFileBytes = try handle.seekToEnd()
+        guard actualFileBytes >= 64 else {
+            throw UPCMContainerError.invalidHeader("File shorter than 64-byte UPCM header.")
+        }
+        try handle.seek(toOffset: 0)
 
         guard let headerData = try handle.read(upToCount: 64), headerData.count == 64 else {
             throw UPCMContainerError.invalidHeader("File shorter than 64-byte UPCM header.")
@@ -111,13 +121,30 @@ public struct UPCMModelContainer: Sendable {
             throw UPCMContainerError.invalidHeader("Unsupported UPCM version \(formatVersion).")
         }
         let totalFileBytes = readUInt64LE(headerData, at: 16)
+        guard totalFileBytes == actualFileBytes else {
+            throw UPCMContainerError.invalidHeader("UPCM header totalFileBytes (\(totalFileBytes)) != actual file size (\(actualFileBytes)).")
+        }
         let manifestOffset = readUInt64LE(headerData, at: 24)
         let manifestLength = readUInt64LE(headerData, at: 32)
+        let chunkTableOffset = readUInt64LE(headerData, at: 40)
         let chunkCount = readUInt32LE(headerData, at: 48)
+        let chunkSize = readUInt32LE(headerData, at: 52)
         let payloadStart = readUInt64LE(headerData, at: 56)
 
-        guard payloadStart % pageAlignment == 0 else {
-            throw UPCMContainerError.alignmentViolation("payloadStartOffset \(payloadStart) not 16 KiB aligned.")
+        guard payloadStart >= 64, payloadStart <= totalFileBytes, payloadStart % pageAlignment == 0 else {
+            throw UPCMContainerError.alignmentViolation("payloadStartOffset \(payloadStart) invalid or not 16 KiB aligned.")
+        }
+        guard chunkSize > 0, chunkSize <= maxChunkSizeBytes, chunkCount > 0 else {
+            throw UPCMContainerError.invalidHeader("Invalid UPCM chunkSize (\(chunkSize)) or chunkCount (\(chunkCount)).")
+        }
+        let chunkTableBytes = UInt64(chunkCount) * 32
+        guard Self.checkSpan(offset: chunkTableOffset, length: chunkTableBytes, limit: payloadStart) else {
+            throw UPCMContainerError.invalidHeader("UPCM chunk table exceeds header/manifest region.")
+        }
+        guard manifestLength > 0, manifestLength <= maxManifestBytes,
+              Self.checkSpan(offset: manifestOffset, length: manifestLength, limit: payloadStart)
+        else {
+            throw UPCMContainerError.invalidHeader("UPCM JSON manifest offset/length (\(manifestOffset), \(manifestLength)) invalid or out of bounds.")
         }
 
         try handle.seek(toOffset: manifestOffset)
@@ -132,10 +159,18 @@ public struct UPCMModelContainer: Sendable {
             guard slab.offset % pageAlignment == 0, slab.length % pageAlignment == 0 else {
                 throw UPCMContainerError.alignmentViolation("Slab \(slab.groupID) not 16 KiB aligned.")
             }
+            guard slab.offset >= payloadStart, Self.checkSpan(offset: slab.offset, length: slab.length, limit: totalFileBytes) else {
+                throw UPCMContainerError.invalidHeader("Slab \(slab.groupID) exceeds UPCM file bounds.")
+            }
         }
         for tensor in manifest.tensors {
             guard tensor.dataOffset % tensorAlignment == 0 else {
                 throw UPCMContainerError.alignmentViolation("Tensor \(tensor.name) dataOffset not 128 B aligned.")
+            }
+            guard tensor.dataOffset >= payloadStart,
+                  Self.checkSpan(offset: tensor.dataOffset, length: tensor.dataBytes, limit: totalFileBytes)
+            else {
+                throw UPCMContainerError.invalidHeader("Tensor \(tensor.name) data span exceeds UPCM file bounds.")
             }
             if tensor.dtype == 143 || tensor.scaleBytes > 0 {
                 guard tensor.dataOffset % pageAlignment == 0 else {
@@ -143,9 +178,59 @@ public struct UPCMModelContainer: Sendable {
                 }
             }
             if tensor.scaleBytes > 0 {
-                guard tensor.scaleOffset % tensorAlignment == 0 else {
-                    throw UPCMContainerError.alignmentViolation("Tensor \(tensor.name) scaleOffset not 128 B aligned.")
+                guard tensor.scaleOffset % tensorAlignment == 0,
+                      Self.checkSpan(offset: tensor.scaleOffset, length: tensor.scaleBytes, limit: totalFileBytes)
+                else {
+                    throw UPCMContainerError.alignmentViolation("Tensor \(tensor.name) scale span invalid or unaligned.")
                 }
+            }
+            if tensor.fineScaleBytes > 0 {
+                guard tensor.fineScaleOffset % tensorAlignment == 0,
+                      Self.checkSpan(offset: tensor.fineScaleOffset, length: tensor.fineScaleBytes, limit: totalFileBytes)
+                else {
+                    throw UPCMContainerError.alignmentViolation("Tensor \(tensor.name) fineScale span invalid or unaligned.")
+                }
+            }
+        }
+
+        let payloadBytes = totalFileBytes - payloadStart
+        let expectedChunks: UInt64 = (payloadBytes == 0)
+            ? 1
+            : ((payloadBytes + UInt64(chunkSize) - 1) / UInt64(chunkSize))
+        guard UInt64(chunkCount) == expectedChunks else {
+            throw UPCMContainerError.invalidHeader("UPCM chunkCount (\(chunkCount)) != expected (\(expectedChunks)).")
+        }
+
+        if verifyChunkChecksums {
+            try handle.seek(toOffset: chunkTableOffset)
+            guard let hashTable = try handle.read(upToCount: Int(chunkTableBytes)),
+                  hashTable.count == Int(chunkTableBytes)
+            else {
+                throw UPCMContainerError.invalidHeader("Truncated UPCM chunk SHA-256 table.")
+            }
+            try handle.seek(toOffset: payloadStart)
+            var remaining = payloadBytes
+            let readBufSize = 4 * 1_048_576
+            for idx in 0..<Int(chunkCount) {
+                var chunkRem = min(UInt64(chunkSize), remaining)
+                var hasher = SHA256()
+                while chunkRem > 0 {
+                    let step = Int(min(UInt64(readBufSize), chunkRem))
+                    guard let piece = try handle.read(upToCount: step), piece.count == step else {
+                        throw UPCMContainerError.invalidHeader("Unexpected EOF verifying UPCM chunk \(idx).")
+                    }
+                    hasher.update(data: piece)
+                    chunkRem -= UInt64(step)
+                    remaining -= UInt64(step)
+                }
+                let digest = Data(hasher.finalize())
+                let expected = hashTable[(idx * 32)..<((idx + 1) * 32)]
+                guard digest == expected else {
+                    throw UPCMContainerError.invalidHeader("UPCM chunk \(idx) SHA-256 mismatch.")
+                }
+            }
+            guard remaining == 0 else {
+                throw UPCMContainerError.invalidHeader("Trailing unverified payload bytes in UPCM container.")
             }
         }
 
@@ -158,6 +243,10 @@ public struct UPCMModelContainer: Sendable {
         )
     }
 
+    private static func checkSpan(offset: UInt64, length: UInt64, limit: UInt64) -> Bool {
+        offset <= limit && length <= (limit - offset)
+    }
+
     public static func verifyGPURoundtrip(
         fileURL: URL,
         w8a8TensorName: String?,
@@ -168,14 +257,14 @@ public struct UPCMModelContainer: Sendable {
             msl.withCString { mslC in
                 (w8a8TensorName ?? "").withCString { w8C in
                     (w4a16TensorName ?? "").withCString { w4C in
-                        upcello_verify_upcm_gpu_roundtrip(pathC, mslC, w8C, w4C)
+                        unsafe upcello_verify_upcm_gpu_roundtrip(pathC, mslC, w8C, w4C)
                     }
                 }
             }
         }
         let err: String? = withUnsafePointer(to: raw.errorMessage) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: 512) { cstr in
-                let text = String(cString: cstr)
+            unsafe ptr.withMemoryRebound(to: CChar.self, capacity: 512) { cstr in
+                let text = unsafe String(cString: cstr)
                 return text.isEmpty ? nil : text
             }
         }

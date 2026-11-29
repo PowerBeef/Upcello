@@ -237,9 +237,13 @@ targets:
         COMBINE_HIDPI_IMAGES: YES
     dependencies:
       - target: UpcelloUI
+        embed: false
       - target: UpcelloCore
+        embed: false
       - target: UpcelloDesktopCore
+        embed: false
       - target: UpcelloPolicies
+        embed: false
       - package: UpcelloRuntime
         product: UpcelloEngine
 
@@ -267,7 +271,7 @@ targets:
         IPHONEOS_DEPLOYMENT_TARGET: "27.0"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Sources/UpcelloiOS/Info.plist
-        UPCELLO_IOS_APP_ENTITLEMENTS: Sources/UpcelloiOS/UpcelloiOS.entitlements
+        UPCELLO_IOS_APP_ENTITLEMENTS: Sources/UpcelloiOS/UpcelloiOSRelease.entitlements
         CODE_SIGN_ENTITLEMENTS: $(UPCELLO_IOS_APP_ENTITLEMENTS)
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: $(UPCELLO_DEVELOPMENT_TEAM)
@@ -276,8 +280,11 @@ targets:
         OTHER_SWIFT_FLAGS: "$(inherited) $(UPCELLO_INTERNAL_DIAGNOSTICS_SWIFT_FLAG)"
     dependencies:
       - target: UpcelloUI
+        embed: false
       - target: UpcelloCore
+        embed: false
       - target: UpcelloPolicies
+        embed: false
       - package: UpcelloRuntime
         product: UpcelloEngine
 
@@ -297,9 +304,14 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - target: UpcelloPolicies
+        embed: false
       - target: UpcelloCore
+        embed: false
       - target: UpcelloUI
+        embed: false
       - target: UpcelloDesktopCore
+        embed: false
       - target: UpcelloCLICore
+        embed: false
       - package: UpcelloRuntime
         product: UpcelloEngine

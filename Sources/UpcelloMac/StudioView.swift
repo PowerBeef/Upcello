@@ -10,6 +10,8 @@ struct StudioView: View {
     @Bindable var store: StudioStore
     @State private var isDropTargeted = false
     @State private var keyMonitor: Any?
+    @State private var resignKeyObserver: NSObjectProtocol?
+    @State private var resignAppObserver: NSObjectProtocol?
 
     var body: some View {
         ZStack {
@@ -267,12 +269,13 @@ struct StudioView: View {
                     Button {
                         store.presentExportPanel()
                     } label: {
-                        Label("Export…", systemImage: "square.and.arrow.up")
+                        Label(store.isExporting ? "Exporting…" : "Export…", systemImage: "square.and.arrow.up")
                             .font(.system(size: 12.5, weight: .semibold))
                             .padding(.horizontal, 13)
                             .padding(.vertical, 8)
                     }
                     .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.glacier, prominence: .subtle))
+                    .disabled(store.isExporting)
                     .help("Export upscaled image (⌘E)")
                 }
             }
@@ -302,23 +305,89 @@ struct StudioView: View {
 
     private func installDarkroomKeyMonitor() {
         guard keyMonitor == nil else { return }
+
+        // Always release Space hold if window/app loses focus mid-press
+        resignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                store.viewport.isHoldingOriginal = false
+            }
+        }
+        resignAppObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                store.viewport.isHoldingOriginal = false
+            }
+        }
+
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
-            // Do not hijack typing inside any NSTextView/field editor
-            if NSApp.keyWindow?.firstResponder is NSTextView {
+            // Always release Space hold on keyUp regardless of current modifiers or tab
+            if event.type == .keyUp && event.keyCode == 49 {
+                if store.viewport.isHoldingOriginal {
+                    store.viewport.isHoldingOriginal = false
+                    return nil
+                }
+                return event
+            }
+
+            // Never intercept typing inside text views or modal save/open panels
+            if NSApp.keyWindow is NSPanel || NSApp.keyWindow?.firstResponder is NSTextView {
                 return event
             }
             guard store.selectedDestination == .studio, store.sourceCGImage != nil else {
                 return event
             }
-            // Hold Space to compare Original baseline
-            if event.keyCode == 49 && event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+
+            let primaryMods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+            // Hold Space (ignore Caps Lock & key repeat) to compare Original baseline
+            if event.keyCode == 49 && primaryMods.isEmpty {
                 guard store.resultCGImage != nil else { return event }
-                store.viewport.isHoldingOriginal = (event.type == .keyDown)
+                if !event.isARepeat {
+                    store.viewport.isHoldingOriginal = true
+                }
                 return nil
             }
-            // Arrow keys nudge zoomed pan (10% normal, 50% Shift)
-            if event.type == .keyDown, store.viewport.zoomScale > 1.001 {
-                let step: CGFloat = event.modifierFlags.contains(.shift) ? 0.50 : 0.10
+
+            guard event.type == .keyDown else { return event }
+
+            // Single-key darkroom shortcuts handled only inside active Studio canvas (never hijacking Save dialogs)
+            if primaryMods.isEmpty, let chars = event.charactersIgnoringModifiers?.lowercased() {
+                switch chars {
+                case "p":
+                    guard !event.isARepeat, !store.isAnyGPUWorkActive, store.hasReadyModel else { return nil }
+                    store.runPreviewCrop()
+                    return nil
+                case "[":
+                    guard !store.isProcessing else { return nil }
+                    store.stepCreativity(delta: -1)
+                    return nil
+                case "]":
+                    guard !store.isProcessing else { return nil }
+                    store.stepCreativity(delta: 1)
+                    return nil
+                case "\\":
+                    guard !event.isARepeat, store.resultCGImage != nil else { return nil }
+                    store.viewport.isFlickerShowingOriginal.toggle()
+                    return nil
+                case "g":
+                    guard !event.isARepeat else { return nil }
+                    store.viewport.showTileGrid.toggle()
+                    return nil
+                default:
+                    break
+                }
+            }
+
+            // Arrow keys nudge zoomed pan (10% normal, 50% Shift) — never swallow ⌘/⌥/⌃ + Arrow
+            if primaryMods.subtracting(.shift).isEmpty, store.viewport.zoomScale > 1.001 {
+                let step: CGFloat = primaryMods.contains(.shift) ? 0.50 : 0.10
                 switch event.keyCode {
                 case 123: store.viewport.nudgePan(dxFraction: step, dyFraction: 0); return nil  // Left
                 case 124: store.viewport.nudgePan(dxFraction: -step, dyFraction: 0); return nil // Right
@@ -335,6 +404,14 @@ struct StudioView: View {
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
+        }
+        if let obs = resignKeyObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignKeyObserver = nil
+        }
+        if let obs = resignAppObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignAppObserver = nil
         }
         store.viewport.isHoldingOriginal = false
     }

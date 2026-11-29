@@ -82,8 +82,8 @@ public enum TileGridPlanner {
         if longestSide > maxInputSide {
             let ratio = Double(maxInputSide) / Double(longestSide)
             workingSize = PixelSize(
-                width: max(1, Int((Double(inputSize.width) * ratio).rounded())),
-                height: max(1, Int((Double(inputSize.height) * ratio).rounded()))
+                width: min(maxInputSide, max(1, Int((Double(inputSize.width) * ratio).rounded()))),
+                height: min(maxInputSide, max(1, Int((Double(inputSize.height) * ratio).rounded())))
             )
             downscaled = true
         } else {

@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
@@ -35,6 +35,7 @@ let package = Package(
                 "UpcelloKernels",
             ],
             swiftSettings: [
+                .strictMemorySafety(),
                 .enableUpcomingFeature("MemberImportVisibility"),
                 .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
                 .enableUpcomingFeature("InferIsolatedConformances"),
@@ -44,6 +45,7 @@ let package = Package(
             name: "UpcelloRuntimeTests",
             dependencies: ["UpcelloEngine"],
             swiftSettings: [
+                .strictMemorySafety(),
                 .enableUpcomingFeature("MemberImportVisibility"),
                 .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
                 .enableUpcomingFeature("InferIsolatedConformances"),

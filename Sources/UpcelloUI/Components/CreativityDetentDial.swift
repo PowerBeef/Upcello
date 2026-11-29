@@ -32,9 +32,11 @@ public struct CreativityDetentDial: View {
 
                 Spacer(minLength: 8)
 
+                #if os(macOS)
                 Text("[ / ]")
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(UpcelloTheme.Text.tertiary)
+                #endif
             }
 
             GeometryReader { geo in

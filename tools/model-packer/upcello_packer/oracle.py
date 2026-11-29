@@ -39,6 +39,8 @@ from .quantize import (
     _quantize_w4_given_alpha,
     compute_smoothquant_scale,
     fwht_block,
+    quantize_w4_hadamard_per_channel,
+    unpack_int4_signed,
 )
 from .spec import (
     BAKED_TIMESTEPS,
@@ -371,6 +373,7 @@ def _sim_linear(
     mode: str,
     block_idx: int,
     smooth_absmax: torch.Tensor | None = None,
+    is_attention: bool = False,
 ) -> torch.Tensor:
     """Execute one linear layer in exact reference or hardware-faithful quantized simulation."""
     if mode == "reference":
@@ -379,7 +382,7 @@ def _sim_linear(
     is_boundary = block_idx in COMPACT_BOUNDARY_BLOCKS
     use_w8a8 = (
         mode in ("studio_w8a8", "studio_w8a8_uncal")
-        or (mode in ("compact_w4_dual", "compact_w4_hadamard") and is_boundary)
+        or (mode in ("compact_w4_dual", "compact_w4_hadamard") and (is_boundary or is_attention))
     )
 
     if use_w8a8:
@@ -429,12 +432,14 @@ def _sim_linear(
         return y.to(torch.bfloat16)
 
     if mode == "compact_w4_hadamard":
-        # Experimental unscaled FWHT-128 rotated W4A8 (`int8 x int4 -> int32`)
-        w_rot = fwht_block(w.float(), block_size=128)
-        w_scale = w_rot.abs().amax(dim=1).clamp(min=1e-8) / 7.0
-        w_q = torch.round(w_rot / w_scale[:, None]).clamp(-7.0, 7.0)
+        # Hardware-faithful Clip-Optimized FWHT-128 W4A8 (`int8 x int4 -> int32`, matching UPCM packer)
+        dev = x.device
+        fwht_blk = 128 if (w.shape[1] % 128 == 0) else 64
+        packed_i4, ch_scale_np = quantize_w4_hadamard_per_channel(w, block_size=fwht_blk, device=dev)
+        w_q = torch.from_numpy(unpack_int4_signed(packed_i4).astype(np.float32)).to(dev)
+        w_scale = torch.from_numpy(ch_scale_np).to(dev)
 
-        x_rot = fwht_block(x.float(), block_size=128)
+        x_rot = fwht_block(x.float(), block_size=fwht_blk)
         a_scale = x_rot.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
         x_q = torch.round(x_rot / a_scale).clamp(-127.0, 127.0)
 
@@ -582,6 +587,7 @@ class StreamingKandinskySR2Oracle:
                 quant_mode,
                 i,
                 cal.get(f"blk.{i}.attn.in"),
+                is_attention=True,
             )
             del w_qkv, b_qkv, h_sa
 
@@ -605,7 +611,7 @@ class StreamingKandinskySR2Oracle:
 
             w_o = self.tr_reader.get(f"{p}.self_attention.out_layer.weight").to(device=dev, dtype=torch.bfloat16)
             b_o = self.tr_reader.get(f"{p}.self_attention.out_layer.bias").to(device=dev, dtype=torch.bfloat16)
-            attn_out = _sim_linear(attn, w_o, b_o, quant_mode, i, cal.get(f"blk.{i}.attn.out_in"))
+            attn_out = _sim_linear(attn, w_o, b_o, quant_mode, i, cal.get(f"blk.{i}.attn.out_in"), is_attention=True)
             del attn, w_o, b_o
 
             x = (x.float() + sa_gate * attn_out.float()).to(torch.bfloat16)
@@ -617,12 +623,12 @@ class StreamingKandinskySR2Oracle:
             _record_absmax(f"blk.{i}.ff.in", h_ff)
 
             w_ff_in = self.tr_reader.get(f"{p}.feed_forward.in_layer.weight").to(device=dev, dtype=torch.bfloat16)
-            ff_mid = F.gelu(_sim_linear(h_ff, w_ff_in, None, quant_mode, i, cal.get(f"blk.{i}.ff.in")), approximate="none")
+            ff_mid = F.gelu(_sim_linear(h_ff, w_ff_in, None, quant_mode, i, cal.get(f"blk.{i}.ff.in"), is_attention=False), approximate="none")
             del h_ff, w_ff_in
             _record_absmax(f"blk.{i}.ff.out_in", ff_mid)
 
             w_ff_out = self.tr_reader.get(f"{p}.feed_forward.out_layer.weight").to(device=dev, dtype=torch.bfloat16)
-            ff_out = _sim_linear(ff_mid, w_ff_out, None, quant_mode, i, cal.get(f"blk.{i}.ff.out_in"))
+            ff_out = _sim_linear(ff_mid, w_ff_out, None, quant_mode, i, cal.get(f"blk.{i}.ff.out_in"), is_attention=False)
             del ff_mid, w_ff_out
 
             x = (x.float() + ff_gate * ff_out.float()).to(torch.bfloat16)
@@ -690,8 +696,8 @@ def prepare_bicubic_tile(image_path: Path, scale: int, crop_origin: tuple[int, i
             (0, max(0, t_lq - tensor_img.shape[-1]), 0, max(0, t_lq - tensor_img.shape[-2])),
             mode="replicate",
         )
-    top = min(crop_origin[0], tensor_img.shape[-2] - t_lq)
-    left = min(crop_origin[1], tensor_img.shape[-1] - t_lq)
+    top = max(0, min(crop_origin[0], tensor_img.shape[-2] - t_lq))
+    left = max(0, min(crop_origin[1], tensor_img.shape[-1] - t_lq))
     crop = tensor_img[:, :, top : top + t_lq, left : left + t_lq].contiguous()
     if scale == 1:
         bicubic = crop.clamp(0.0, 1.0)

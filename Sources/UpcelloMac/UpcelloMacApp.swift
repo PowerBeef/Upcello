@@ -80,10 +80,9 @@ struct UpcelloMacApp: App {
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(studioStore.decodedImage == nil || studioStore.isAnyGPUWorkActive || !studioStore.hasReadyModel)
 
-                Button("Preview 1-Tile Crop") {
+                Button("Preview 1-Tile Crop (P)") {
                     studioStore.runPreviewCrop()
                 }
-                .keyboardShortcut("p", modifiers: [])
                 .disabled(studioStore.decodedImage == nil || studioStore.isAnyGPUWorkActive || !studioStore.hasReadyModel)
 
                 Button("Cancel Processing") {
@@ -94,30 +93,26 @@ struct UpcelloMacApp: App {
 
                 Divider()
 
-                Button("Decrease Creativity") {
+                Button("Decrease Creativity ([)") {
                     studioStore.stepCreativity(delta: -1)
                 }
-                .keyboardShortcut("[", modifiers: [])
                 .disabled(studioStore.isProcessing)
 
-                Button("Increase Creativity") {
+                Button("Increase Creativity (])") {
                     studioStore.stepCreativity(delta: 1)
                 }
-                .keyboardShortcut("]", modifiers: [])
                 .disabled(studioStore.isProcessing)
 
                 Divider()
 
-                Button("Flicker A/B Compare") {
+                Button("Flicker A/B Compare (\\)") {
                     studioStore.viewport.isFlickerShowingOriginal.toggle()
                 }
-                .keyboardShortcut("\\", modifiers: [])
                 .disabled(studioStore.resultCGImage == nil)
 
-                Button("Toggle Tile Grid") {
+                Button("Toggle Tile Grid (G)") {
                     studioStore.viewport.showTileGrid.toggle()
                 }
-                .keyboardShortcut("g", modifiers: [])
                 .disabled(studioStore.decodedImage == nil)
 
                 Button("Zoom to Fit") {
@@ -127,16 +122,7 @@ struct UpcelloMacApp: App {
                 .disabled(studioStore.decodedImage == nil)
 
                 Button("Zoom to 1:1 Physical Pixels") {
-                    let size = CGSize(
-                        width: CGFloat(studioStore.resultCGImage?.width ?? studioStore.sourceCGImage?.width ?? 0),
-                        height: CGFloat(studioStore.resultCGImage?.height ?? studioStore.sourceCGImage?.height ?? 0)
-                    )
-                    studioStore.viewport.applyZoomPreset(
-                        .oneToOne,
-                        imagePixelSize: size,
-                        viewportPointSize: CGSize(width: 960, height: 640),
-                        backingScaleFactor: NSScreen.main?.backingScaleFactor ?? 2.0
-                    )
+                    studioStore.zoomToOneToOne()
                 }
                 .keyboardShortcut("1", modifiers: .command)
                 .disabled(studioStore.decodedImage == nil)

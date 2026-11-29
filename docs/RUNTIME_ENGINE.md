@@ -161,20 +161,19 @@ Every stage of the FLUX.1-schnell VAE Encoder (`down_blocks.0` peaks at `512 MiB
 ### 5.1 Container Layout (`16 KiB` Block Slabs, `128 B` Tensor Alignment)
 
 - **Header (`0x0000`, `16 KiB` aligned):** Magic `"UPCM\0\0\0\1"`, format version, tier ID, total bytes, `ChunkSHA256Table` (`16 MiB` chunks for resumable verification), JSON/FlatBuffer tensor directory (`MTLTensorDataType`, dims, strides, 128 B-aligned `data_offset` / `scale_offset` / `fine_scale_offset`, `block_group_id`).
-- **Region 1 (`16 KiB` aligned, `~69 MB`):** `baked_timesteps[19]`, `12 KiB` static RoPE tables, `block_cond_table[50][19,7,2560]` FP32, `out_cond_table[19,2,2560]` FP32, `in_layer` & `out_layer` BF16.
+- **Region 1 (`16 KiB` aligned, `~94 MB`):** `baked_timesteps[26]`, `12 KiB` static RoPE tables, `block_cond_table[50][26,7,2560]` FP32, `out_cond_table[26,2,2560]` FP32, `in_layer` & `out_layer` BF16.
 - **Region 2 (`16 KiB` aligned, `167.5 MB`):** Pre-transposed `HWIO` FLUX.1 VAE weights (dead `logvar` `16..31` pruned, fused mid-block QKV).
-- **Region 3 (`50` independent `16 KiB`-aligned DiT block slabs):** Each block's fused `[7680, 2560]` QKV, `attn_out`, `ff_in`, `ff_out` (`K` innermost, `transpose_right = true`) + optional `UE8M0` scales + FP32 fine/SmoothQuant scales. Enables either 1 whole-file `mmap` → `makeBuffer(bytesNoCopy:)` OR a 4-block sliding `MTLResidencySet` + `madvise` emergency mode (`< 1.6 GiB` wired/dirty) if `os_proc_available_memory() < 3.5 GiB` on iPhone.
+- **Region 3 (`50` independent `16 KiB`-aligned DiT block slabs):** Each block's fused `[7680, 2560]` QKV, `attn_out`, `ff_in`, `ff_out` (`K` innermost, `transpose_right = true`) + FP32 fine/SmoothQuant scales (with `INT4` data planes aligned to `16 KiB` for zero-copy `bytesNoCopy` at `offset = 0`). Enables either 1 whole-file `mmap` → `makeBuffer(bytesNoCopy:)` OR a 4-block sliding `MTLResidencySet` + `madvise` emergency mode (`< 1.6 GiB` wired/dirty) if `os_proc_available_memory() < 3.5 GiB` on iPhone.
 
-### 5.2 Peak Memory & Honest Latency Projections
+### 5.2 Canonical Memory Budgets & Measured Apple M6 Baselines
 
-| Target Device & Tier | Weights (`mmap`) | Activation Heap | 8K Ring + Overhead | **Total Peak RAM (8K)** | **1-Tile Preview (`1024²`)** | `2K (9 tiles)` | `4K (25 tiles)` | `8K (121 tiles)` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **A19 Pro 12 GB (`Compact` W4A16-BF16)** | `2.38 GiB` | `512 MiB` | `448 MiB` | **`3.31 GiB`** | `~9.5–11.5 s` burst (`~12.5 s` sust.) | `~1.8–2.0 min` | `~5.0–5.5 min` | `~25 min` |
-| **A19 Pro 12 GB *(if Hadamard W4A8 ≥44 dB)*** | `2.38 GiB` | `512 MiB` | `448 MiB` | **`3.31 GiB`** | `~7.0–8.5 s` burst (`~9.0 s` sust.) | `~1.3–1.4 min` | `~3.8–4.0 min` | `~19 min` |
-| **M5 Base 16 GB (`Studio` W8A8)** | `3.89 GiB` | `768 MiB` | `478 MiB` | **`5.10 GiB`** | `~3.8–4.2 s` | `~36 s` | `~100 s` | `~8.1 min` |
-| **M5 Pro 24+ GB (`Studio` W8A8)** | `3.89 GiB` | `768 MiB` | `478 MiB` | **`5.10 GiB`** | `~2.0–2.2 s` | `~19 s` | `~52 s` | `~4.2 min` |
-| **M5 Max 48+ GB (`Studio` W8A8)** | `3.89 GiB` | `768 MiB` | `478 MiB` | **`5.10 GiB`** | `~0.95–1.05 s` | `~9 s` | `~25 s` | `~2.0 min` |
-| **M5 Max 48+ GB (`Reference` BF16)** | `7.55 GiB` | `768 MiB` | `478 MiB` | **`8.78 GiB`** | `~1.3 s` | `~12 s` | `~32 s` | `~2.6 min` |
+See [`benchmarks/HISTORY.md`](../benchmarks/HISTORY.md) for full real-silicon receipts (`Apple M6 16 GB`, `macOS 27.2.1`, `Xcode 27.2`):
+
+| Tier (`UPCM` v1) | Weights (`mmap`) | Activation Heap | 8K Ring + Overhead | **Peak App RAM (8K)** | **Measured Apple M6 `1024²` Tile (Mean)** | E2E PSNR / SSIM vs. BF16 |
+|---|---:|---:|---:|---:|---:|---:|
+| **`kandinsky-sr2-compact`** (Hybrid Attn W8A8 + Bulk FFN FWHT-128 W4A8) | `2.84 GiB` (`3.05 GB`) | `512 MiB` (Strip) | `480 MiB` | **`3.82 GiB`** | **`5.66 s`** (`5,664.66 ms` · `9.94 TFLOPS`) | `36.13 dB` · `0.97371` |
+| **`kandinsky-sr2-studio`** (All 50 Blocks SmoothQuant W8A8) | `3.91 GiB` (`4.20 GB`) | `768 MiB` (Full) | `480 MiB` | **`5.12 GiB`** | **`5.60 s`** (`5,603.38 ms` · `10.04 TFLOPS`) | `44.08 dB` · `0.99449` |
+| **`kandinsky-sr2-reference`** (Lossless Pre-Baked BF16) | `7.57 GiB` (`8.13 GB`) | `768 MiB` (Full) | `480 MiB` | **`8.81 GiB`** | **`8.30 s`** (`8,303.55 ms` · `6.78 TFLOPS`) | `48.42 dB` · `0.99704` |
 
 ---
 

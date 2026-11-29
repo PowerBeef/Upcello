@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import UpcelloCore
 import UpcelloDesktopCore
@@ -59,7 +60,8 @@ public enum UpcelloCLIRunner {
     }
 
     public static func run(arguments: [String]) async -> Int32 {
-        let args = Array(arguments.dropFirst())
+        let rawArgs = Array(arguments.dropFirst())
+        let args = normalizeArguments(rawArgs)
         guard let command = args.first else {
             printUsage()
             return 0
@@ -68,6 +70,18 @@ public enum UpcelloCLIRunner {
         let wantJSON = args.contains("--json")
         let wantNDJSON = args.contains("--ndjson")
         let requestID = UUID().uuidString
+
+        func emitEarlyError(command cmd: String, code: UpcelloExitCode, message: String) -> Int32 {
+            if wantNDJSON {
+                emitNDJSON(CLINDJSONEvent(event: "error", requestID: requestID, command: cmd, message: message))
+            } else if wantJSON {
+                emitJSON(CLIEnvelope<String>(ok: false, command: cmd, requestID: requestID, result: nil, error: message))
+            } else {
+                writeStderr("\(message)\n")
+            }
+            return code.rawValue
+        }
+
         switch command {
         case "--version", "-v", "version":
             if wantJSON {
@@ -434,14 +448,18 @@ public enum UpcelloCLIRunner {
             }
 
         case "upscale":
-            guard args.count >= 2 else {
-                writeStderr("Usage: upcello upscale <input> -o <output> [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format png|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--srgb-reference] [--strip-512] [--json|--ndjson]\n")
-                return UpcelloExitCode.usageError.rawValue
+            let upscaleValueFlags: Set<String> = ["-o", "--out", "--output", "--model", "-m", "--scale", "-s", "--creativity", "-c", "--format", "--bit-depth"]
+            let positionals = extractPositionals(from: args, startingAt: 1, valueFlags: upscaleValueFlags)
+            guard let rawInputPath = positionals.first else {
+                return emitEarlyError(
+                    command: "upscale",
+                    code: .usageError,
+                    message: "Usage: upcello upscale <input> -o <output> [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format png|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--srgb-reference] [--strip-512] [--json|--ndjson]"
+                )
             }
-            let inputURL = URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath)
+            let inputURL = URL(fileURLWithPath: (rawInputPath as NSString).expandingTildeInPath)
             guard FileManager.default.fileExists(atPath: inputURL.path) else {
-                writeStderr("Input file not found: \(inputURL.path)\n")
-                return UpcelloExitCode.noInput.rawValue
+                return emitEarlyError(command: "upscale", code: .noInput, message: "Input file not found: \(inputURL.path)")
             }
             func uFlag(_ names: String...) -> String? {
                 for name in names {
@@ -452,14 +470,12 @@ public enum UpcelloCLIRunner {
                 return nil
             }
             guard let outputPath = uFlag("-o", "--out", "--output") else {
-                writeStderr("Missing required output path: -o <output-image>\n")
-                return UpcelloExitCode.usageError.rawValue
+                return emitEarlyError(command: "upscale", code: .usageError, message: "Missing required output path: -o <output-image>")
             }
             let modelSpec = uFlag("--model", "-m")
             let scaleInt = uFlag("--scale", "-s").flatMap(Int.init) ?? 4
             guard let scale = UpscaleFactor(rawValue: scaleInt) else {
-                writeStderr("Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.\n")
-                return UpcelloExitCode.usageError.rawValue
+                return emitEarlyError(command: "upscale", code: .usageError, message: "Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.")
             }
             let creativityInt = uFlag("--creativity", "-c").flatMap(Int.init) ?? 4
             let creativity = CreativityLevel(clamping: creativityInt)
@@ -475,7 +491,7 @@ public enum UpcelloCLIRunner {
 
             do {
                 let modelURL = try await ModelStore.shared.resolveModelURL(specifier: modelSpec)
-                let lease = try EngineHostLease.acquire(hostKind: "upcello-cli")
+                let lease = try await EngineHostLease.acquireAsync(hostKind: "upcello-cli")
                 defer { lease.release() }
 
                 if wantNDJSON {
@@ -520,7 +536,7 @@ public enum UpcelloCLIRunner {
                 )
                 if wantNDJSON {
                     emitNDJSON(CLINDJSONEvent(event: "output_published", requestID: requestID, command: "upscale", inputPath: summary.inputPath, outputPath: summary.outputPath))
-                    emitJSONCompactLine(CLIEnvelope(ok: true, command: "upscale", requestID: requestID, result: summary))
+                    emitJSONCompactLine(CLINDJSONResultEnvelope(ok: true, command: "upscale", requestID: requestID, result: summary))
                 } else if wantJSON {
                     emitJSON(CLIEnvelope(ok: true, command: "upscale", requestID: requestID, result: summary))
                 } else {
@@ -544,14 +560,18 @@ public enum UpcelloCLIRunner {
             }
 
         case "preview":
-            guard args.count >= 2 else {
-                writeStderr("Usage: upcello preview <input> -o <output> [--crop <x,y>] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--json]\n")
-                return UpcelloExitCode.usageError.rawValue
+            let previewValueFlags: Set<String> = ["-o", "--out", "--output", "--crop", "--model", "-m", "--scale", "-s", "--creativity", "-c", "--format", "--bit-depth"]
+            let previewPositionals = extractPositionals(from: args, startingAt: 1, valueFlags: previewValueFlags)
+            guard let rawPreviewInput = previewPositionals.first else {
+                return emitEarlyError(
+                    command: "preview",
+                    code: .usageError,
+                    message: "Usage: upcello preview <input> -o <output> [--crop <x,y>] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--strip-gps] [--srgb-reference] [--json]"
+                )
             }
-            let inputURL = URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath)
+            let inputURL = URL(fileURLWithPath: (rawPreviewInput as NSString).expandingTildeInPath)
             guard FileManager.default.fileExists(atPath: inputURL.path) else {
-                writeStderr("Input file not found: \(inputURL.path)\n")
-                return UpcelloExitCode.noInput.rawValue
+                return emitEarlyError(command: "preview", code: .noInput, message: "Input file not found: \(inputURL.path)")
             }
             func pFlag(_ names: String...) -> String? {
                 for name in names {
@@ -560,13 +580,11 @@ public enum UpcelloCLIRunner {
                 return nil
             }
             guard let outPath = pFlag("-o", "--out", "--output") else {
-                writeStderr("Missing required output path: -o <output-preview>\n")
-                return UpcelloExitCode.usageError.rawValue
+                return emitEarlyError(command: "preview", code: .usageError, message: "Missing required output path: -o <output-preview>")
             }
             let scaleInt = pFlag("--scale", "-s").flatMap(Int.init) ?? 4
             guard let scale = UpscaleFactor(rawValue: scaleInt) else {
-                writeStderr("Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.\n")
-                return UpcelloExitCode.usageError.rawValue
+                return emitEarlyError(command: "preview", code: .usageError, message: "Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.")
             }
             let creativity = CreativityLevel(clamping: pFlag("--creativity", "-c").flatMap(Int.init) ?? 4)
             var cropX: Int?
@@ -574,19 +592,23 @@ public enum UpcelloCLIRunner {
             if let cropStr = pFlag("--crop") {
                 let parts = cropStr.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
                 guard parts.count == 2 else {
-                    writeStderr("Invalid --crop '\(cropStr)'. Expected <x,y> integer pixel coordinates.\n")
-                    return UpcelloExitCode.usageError.rawValue
+                    return emitEarlyError(command: "preview", code: .usageError, message: "Invalid --crop '\(cropStr)'. Expected <x,y> integer pixel coordinates.")
                 }
                 cropX = parts[0]
                 cropY = parts[1]
             }
             let (format, formatImpliedBits) = parseFormatFlag(pFlag("--format"))
             let bitDepth = pFlag("--bit-depth").flatMap(Int.init) ?? formatImpliedBits
+            let metadataPolicy = MetadataExportPolicy(
+                stripGPS: args.contains("--strip-gps"),
+                includeIPTCDigitalSourceType: !args.contains("--no-iptc-ai-tag"),
+                colorManagement: args.contains("--srgb-reference") ? .sRGBReference : .wideGamutPreserve
+            )
             let outputURL = URL(fileURLWithPath: (outPath as NSString).expandingTildeInPath)
 
             do {
                 let modelURL = try await ModelStore.shared.resolveModelURL(specifier: pFlag("--model", "-m"))
-                let lease = try EngineHostLease.acquire(hostKind: "upcello-cli")
+                let lease = try await EngineHostLease.acquireAsync(hostKind: "upcello-cli")
                 defer { lease.release() }
                 let summary = try await UpcelloImagePipeline.previewCrop(
                     inputURL: inputURL,
@@ -598,6 +620,7 @@ public enum UpcelloCLIRunner {
                     cropOriginY: cropY,
                     requestedBitDepth: bitDepth,
                     requestedFormat: format,
+                    metadataPolicy: metadataPolicy,
                     forceStrip512MiB: args.contains("--strip-512")
                 )
                 if wantJSON {
@@ -626,36 +649,29 @@ public enum UpcelloCLIRunner {
                 return nil
             }
             guard let outDirPath = batchFlag("--out-dir", "-o") else {
-                writeStderr("Usage: upcello batch <input-dir-or-files...> --out-dir <dir> [--recursive] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format ...] [--json|--ndjson]\n")
-                return UpcelloExitCode.usageError.rawValue
+                return emitEarlyError(
+                    command: "batch",
+                    code: .usageError,
+                    message: "Usage: upcello batch <input-dir-or-files...> --out-dir <dir> [--recursive] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format ...] [--json|--ndjson]"
+                )
             }
-            // Collect positional inputs before/around flags
             let valueFlags: Set<String> = ["--out-dir", "-o", "--model", "-m", "--scale", "-s", "--creativity", "-c", "--format", "--bit-depth"]
-            var rawInputs: [URL] = []
-            var i = 1
-            while i < args.count {
-                let tok = args[i]
-                if valueFlags.contains(tok) {
-                    i += 2
-                    continue
-                }
-                if tok.hasPrefix("-") {
-                    i += 1
-                    continue
-                }
-                rawInputs.append(URL(fileURLWithPath: (tok as NSString).expandingTildeInPath))
-                i += 1
+            let rawInputs = extractPositionals(from: args, startingAt: 1, valueFlags: valueFlags).map {
+                URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath)
             }
+            let outDirURL = URL(fileURLWithPath: (outDirPath as NSString).expandingTildeInPath, isDirectory: true)
             let recursive = args.contains("--recursive") || args.contains("-r")
-            let images = BatchQueueCoordinator.discoverImages(from: rawInputs, recursive: recursive)
+            let images = BatchQueueCoordinator.discoverImages(
+                from: rawInputs,
+                recursive: recursive,
+                excludingDirectory: outDirURL
+            )
             guard !images.isEmpty else {
-                writeStderr("No supported image files found in inputs.\n")
-                return UpcelloExitCode.noInput.rawValue
+                return emitEarlyError(command: "batch", code: .noInput, message: "No supported image files found in inputs.")
             }
             let scaleInt = batchFlag("--scale", "-s").flatMap(Int.init) ?? 4
             guard let scale = UpscaleFactor(rawValue: scaleInt) else {
-                writeStderr("Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.\n")
-                return UpcelloExitCode.usageError.rawValue
+                return emitEarlyError(command: "batch", code: .usageError, message: "Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.")
             }
             let creativity = CreativityLevel(clamping: batchFlag("--creativity", "-c").flatMap(Int.init) ?? 4)
             let (format, formatImpliedBits) = parseFormatFlag(batchFlag("--format"))
@@ -665,12 +681,16 @@ public enum UpcelloCLIRunner {
                 includeIPTCDigitalSourceType: !args.contains("--no-iptc-ai-tag"),
                 colorManagement: args.contains("--srgb-reference") ? .sRGBReference : .wideGamutPreserve
             )
+            let singleInputRoot: URL? = (rawInputs.count == 1 && ((try? rawInputs[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false))
+                ? rawInputs[0]
+                : nil
 
             do {
                 let modelURL = try await ModelStore.shared.resolveModelURL(specifier: batchFlag("--model", "-m"))
                 let cfg = BatchUpscaleConfiguration(
                     modelURL: modelURL,
-                    outputDirectory: URL(fileURLWithPath: (outDirPath as NSString).expandingTildeInPath, isDirectory: true),
+                    outputDirectory: outDirURL,
+                    inputRootDirectory: singleInputRoot,
                     scale: scale,
                     creativity: creativity,
                     format: format,
@@ -681,6 +701,7 @@ public enum UpcelloCLIRunner {
                 let streamNDJSON = wantNDJSON
                 let quiet = wantJSON || wantNDJSON
                 let reqID = requestID
+                let modelName = modelURL.lastPathComponent
                 let summary = try await BatchQueueCoordinator.run(
                     inputs: images,
                     config: cfg,
@@ -690,6 +711,7 @@ public enum UpcelloCLIRunner {
                         case .started(let total):
                             if streamNDJSON {
                                 Self.emitNDJSON(CLINDJSONEvent(event: "started", requestID: reqID, command: "batch", totalItems: total))
+                                Self.emitNDJSON(CLINDJSONEvent(event: "model_loading", requestID: reqID, command: "batch", message: modelName))
                             }
                         case .itemStarted(let idx, let total, let url):
                             if !quiet {
@@ -731,17 +753,22 @@ public enum UpcelloCLIRunner {
                     }
                 )
                 if wantNDJSON {
-                    emitJSONCompactLine(CLIEnvelope(ok: summary.failedCount == 0 && !summary.cancelled, command: "batch", requestID: requestID, result: summary))
+                    emitJSONCompactLine(CLINDJSONResultEnvelope(ok: summary.failedCount == 0 && !summary.cancelled, command: "batch", requestID: requestID, result: summary))
                 } else if wantJSON {
                     emitJSON(CLIEnvelope(ok: summary.failedCount == 0 && !summary.cancelled, command: "batch", requestID: requestID, result: summary))
                 } else {
                     print("Upcello Batch: \(summary.succeededCount)/\(summary.totalItems) succeeded (\(summary.failedCount) failed)")
                     print("  GPU: \(summary.totalGpuMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms · Wall: \(summary.totalWallMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms")
                 }
-                return (summary.failedCount == 0 && !summary.cancelled) ? UpcelloExitCode.ok.rawValue : UpcelloExitCode.generalError.rawValue
+                if summary.cancelled {
+                    return UpcelloExitCode.cancelled.rawValue
+                }
+                return (summary.failedCount == 0) ? UpcelloExitCode.ok.rawValue : UpcelloExitCode.generalError.rawValue
             } catch {
                 let code = mapExitCode(for: error)
-                if wantJSON || wantNDJSON {
+                if wantNDJSON {
+                    emitNDJSON(CLINDJSONEvent(event: "error", requestID: requestID, command: "batch", message: error.localizedDescription))
+                } else if wantJSON {
                     emitJSON(CLIEnvelope<BatchRunSummary>(ok: false, command: "batch", requestID: requestID, result: nil, error: error.localizedDescription))
                 } else {
                     writeStderr("upcello batch error: \(error.localizedDescription)\n")
@@ -904,10 +931,25 @@ public enum UpcelloCLIRunner {
                 }
                 return nil
             }
-            let positionalModel: String? = (args.count >= 2 && !args[1].hasPrefix("-")) ? args[1] : bFlag("--model", "-m")
+            let benchValueFlags: Set<String> = ["--model", "-m", "--runs", "--iterations", "--resolution", "--scale", "-s"]
+            let benchPositionals = extractPositionals(from: args, startingAt: 1, valueFlags: benchValueFlags)
+            let positionalModel: String? = benchPositionals.first ?? bFlag("--model", "-m")
             let runs = max(1, bFlag("--runs", "--iterations").flatMap(Int.init) ?? 2)
             let forceStrip = args.contains("--strip-512")
             let useCache = !args.contains("--no-pso-cache")
+            let scaleInt = bFlag("--scale", "-s").flatMap(Int.init) ?? 4
+            guard let benchScale = UpscaleFactor(rawValue: scaleInt) else {
+                return emitEarlyError(command: "bench", code: .usageError, message: "Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.")
+            }
+
+            var customRes: (w: Int, h: Int)?
+            if let resStr = bFlag("--resolution") {
+                let parts = resStr.lowercased().split(separator: "x").compactMap { Int($0) }
+                guard parts.count == 2, parts[0] > 0, parts[1] > 0, parts[0] <= 8192, parts[1] <= 8192 else {
+                    return emitEarlyError(command: "bench", code: .usageError, message: "Invalid --resolution '\(resStr)'. Expected WxH (e.g. 512x512).")
+                }
+                customRes = (parts[0], parts[1])
+            }
 
             struct BenchPayload: Codable, Sendable {
                 let modelPath: String
@@ -919,6 +961,7 @@ public enum UpcelloCLIRunner {
                 let psoCompileMilliseconds: Double
                 let totalInitMilliseconds: Double
                 let runs: Int
+                let tilesPerRun: Int
                 let meanVaeEncMs: Double
                 let meanDitMs: Double
                 let meanVaeDecMs: Double
@@ -929,42 +972,79 @@ public enum UpcelloCLIRunner {
 
             do {
                 let modelURL = try await ModelStore.shared.resolveModelURL(specifier: positionalModel)
-                let lease = try EngineHostLease.acquire(hostKind: "upcello-cli")
+                let lease = try await EngineHostLease.acquireAsync(hostKind: "upcello-cli")
                 defer { lease.release() }
                 let engine = UpcelloInferenceEngine()
                 let hw = await engine.probeHardware()
                 let stats = try await engine.loadModel(at: modelURL, usePSOArchiveCache: useCache)
-                var synthRGB = [Float](repeating: 0.5, count: 3 * 1024 * 1024)
-                for y in 0..<1024 {
-                    let yf = Float(y) / 1024.0
-                    for x in 0..<1024 {
-                        let pix = y * 1024 + x
-                        synthRGB[pix] = Float(x) / 1024.0
-                        synthRGB[1024 * 1024 + pix] = yf
-                        synthRGB[2 * 1024 * 1024 + pix] = 0.5
-                    }
-                }
 
                 var sumEnc = 0.0
                 var sumDit = 0.0
                 var sumDec = 0.0
                 var sumTot = 0.0
                 var bestTot = Double.greatestFiniteMagnitude
-                for _ in 0..<runs {
-                    let out = try await engine.runFullTile(
-                        rgbInNCHW: synthRGB,
-                        timestep: 0.244,
-                        bakedTimestepIndex: 19,
-                        forceStrip512MiB: forceStrip
-                    )
-                    sumEnc += out.vaeEncGpuMilliseconds
-                    sumDit += out.ditGpuMilliseconds
-                    sumDec += out.vaeDecGpuMilliseconds
-                    sumTot += out.totalGpuMilliseconds
-                    bestTot = min(bestTot, out.totalGpuMilliseconds)
+                var tilesPerRun = 1
+
+                if let res = customRes {
+                    let plan = TileGridPlanner.plan(inputSize: PixelSize(width: res.w, height: res.h), scale: benchScale.rawValue)
+                    let workW = plan.workingInputSize.width
+                    let workH = plan.workingInputSize.height
+                    var synthHWC = [Float](repeating: 0.5, count: workW * workH * 3)
+                    for y in 0..<workH {
+                        let yf = Float(y) / Float(max(1, workH))
+                        for x in 0..<workW {
+                            let d = (y * workW + x) * 3
+                            synthHWC[d + 0] = Float(x) / Float(max(1, workW))
+                            synthHWC[d + 1] = yf
+                            synthHWC[d + 2] = 0.5
+                        }
+                    }
+                    for _ in 0..<runs {
+                        try Task.checkCancellation()
+                        let out = try await engine.upscaleRGBImage(
+                            srcRGBHWC: synthHWC,
+                            srcWidth: workW,
+                            srcHeight: workH,
+                            scale: benchScale,
+                            creativity: .balanced,
+                            forceStrip512MiB: forceStrip,
+                            shouldCancel: { Task.isCancelled }
+                        )
+                        tilesPerRun = out.totalTiles
+                        sumEnc += out.vaeEncGpuMilliseconds
+                        sumDit += out.ditGpuMilliseconds
+                        sumDec += out.vaeDecGpuMilliseconds
+                        sumTot += out.totalGpuMilliseconds
+                        bestTot = min(bestTot, out.totalGpuMilliseconds)
+                    }
+                } else {
+                    var synthRGB = [Float](repeating: 0.5, count: 3 * 1024 * 1024)
+                    for y in 0..<1024 {
+                        let yf = Float(y) / 1024.0
+                        for x in 0..<1024 {
+                            let pix = y * 1024 + x
+                            synthRGB[pix] = Float(x) / 1024.0
+                            synthRGB[1024 * 1024 + pix] = yf
+                            synthRGB[2 * 1024 * 1024 + pix] = 0.5
+                        }
+                    }
+                    for _ in 0..<runs {
+                        try Task.checkCancellation()
+                        let out = try await engine.runFullTile(
+                            rgbInNCHW: synthRGB,
+                            timestep: 0.244,
+                            bakedTimestepIndex: 19,
+                            forceStrip512MiB: forceStrip
+                        )
+                        sumEnc += out.vaeEncGpuMilliseconds
+                        sumDit += out.ditGpuMilliseconds
+                        sumDec += out.vaeDecGpuMilliseconds
+                        sumTot += out.totalGpuMilliseconds
+                        bestTot = min(bestTot, out.totalGpuMilliseconds)
+                    }
                 }
                 let meanTot = sumTot / Double(runs)
-                let tflops = 56.279 / (meanTot / 1000.0)
+                let tflops = (56.279 * Double(tilesPerRun)) / (max(1e-6, meanTot) / 1000.0)
                 let payload = BenchPayload(
                     modelPath: modelURL.path,
                     deviceName: hw.deviceName,
@@ -975,6 +1055,7 @@ public enum UpcelloCLIRunner {
                     psoCompileMilliseconds: stats.psoCompileMilliseconds,
                     totalInitMilliseconds: stats.totalInitMilliseconds,
                     runs: runs,
+                    tilesPerRun: tilesPerRun,
                     meanVaeEncMs: sumEnc / Double(runs),
                     meanDitMs: sumDit / Double(runs),
                     meanVaeDecMs: sumDec / Double(runs),
@@ -986,9 +1067,9 @@ public enum UpcelloCLIRunner {
                     emitJSON(CLIEnvelope(ok: true, command: "bench", requestID: requestID, result: payload))
                 } else {
                     print("Upcello Metal 4.1 Benchmark (\(payload.deviceName)): PASS")
-                    print("  Tier: \(payload.tierID) · Heap: \(payload.heapMiB) MiB · Strip512: \(payload.strip512Mode)")
+                    print("  Tier: \(payload.tierID) · Heap: \(payload.heapMiB) MiB · Strip512: \(payload.strip512Mode) · Tiles/Run: \(payload.tilesPerRun)")
                     print("  Init: \(payload.totalInitMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms · PSOs: \(payload.psoCompileMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms (MTL4Archive: \(payload.psoArchiveHit ? "HIT" : "MISS"))")
-                    print("  Mean 1024x1024 Tile (\(runs) runs): \(payload.meanTotalMs.formatted(.number.precision(.fractionLength(2)))) ms (Enc \(payload.meanVaeEncMs.formatted(.number.precision(.fractionLength(2)))) + DiT \(payload.meanDitMs.formatted(.number.precision(.fractionLength(2)))) + Dec \(payload.meanVaeDecMs.formatted(.number.precision(.fractionLength(2))))) · Best: \(payload.bestTotalMs.formatted(.number.precision(.fractionLength(2)))) ms · \(payload.effectiveTFLOPS.formatted(.number.precision(.fractionLength(2)))) eff. TFLOPS")
+                    print("  Mean (\(runs) runs): \(payload.meanTotalMs.formatted(.number.precision(.fractionLength(2)))) ms (Enc \(payload.meanVaeEncMs.formatted(.number.precision(.fractionLength(2)))) + DiT \(payload.meanDitMs.formatted(.number.precision(.fractionLength(2)))) + Dec \(payload.meanVaeDecMs.formatted(.number.precision(.fractionLength(2))))) · Best: \(payload.bestTotalMs.formatted(.number.precision(.fractionLength(2)))) ms · \(payload.effectiveTFLOPS.formatted(.number.precision(.fractionLength(2)))) eff. TFLOPS")
                 }
                 return 0
             } catch {
@@ -1008,6 +1089,66 @@ public enum UpcelloCLIRunner {
             writeStderr("Unknown command '\(command)'. Run 'upcello --help' for usage.\n")
             return UpcelloExitCode.usageError.rawValue
         }
+    }
+
+    private static func normalizeArguments(_ rawArgs: [String]) -> [String] {
+        var out: [String] = []
+        out.reserveCapacity(rawArgs.count)
+        var afterTerminator = false
+        for tok in rawArgs {
+            if afterTerminator {
+                out.append(tok)
+                continue
+            }
+            if tok == "--" {
+                afterTerminator = true
+                out.append(tok)
+                continue
+            }
+            if tok.hasPrefix("--"), let eqIdx = tok.firstIndex(of: "=") {
+                let key = String(tok[..<eqIdx])
+                let val = String(tok[tok.index(after: eqIdx)...])
+                out.append(key)
+                out.append(val)
+            } else {
+                out.append(tok)
+            }
+        }
+        return out
+    }
+
+    private static func extractPositionals(
+        from args: [String],
+        startingAt start: Int,
+        valueFlags: Set<String>
+    ) -> [String] {
+        var out: [String] = []
+        var i = start
+        var afterTerminator = false
+        while i < args.count {
+            let tok = args[i]
+            if afterTerminator {
+                out.append(tok)
+                i += 1
+                continue
+            }
+            if tok == "--" {
+                afterTerminator = true
+                i += 1
+                continue
+            }
+            if valueFlags.contains(tok) {
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("-") {
+                i += 1
+                continue
+            }
+            out.append(tok)
+            i += 1
+        }
+        return out
     }
 
     private static func parseFormatFlag(_ raw: String?) -> (UpcelloImageFormat?, Int?) {
@@ -1037,6 +1178,7 @@ public enum UpcelloCLIRunner {
             switch imgErr {
             case .cannotOpenSource, .missingPrimaryImage: return .noInput
             case .encodeDestinationFailed, .encodeFinalizeFailed: return .cantCreate
+            case .thermalPauseRequired: return .tempFail
             default: return .ioError
             }
         }
@@ -1047,6 +1189,14 @@ public enum UpcelloCLIRunner {
             case .admissionDenied: return .cantCreate
             default: return .ioError
             }
+        }
+        let nsErr = error as NSError
+        if (nsErr.domain == NSPOSIXErrorDomain && (nsErr.code == Int(EACCES) || nsErr.code == Int(EPERM)))
+            || (nsErr.domain == NSCocoaErrorDomain && (nsErr.code == NSFileReadNoPermissionError || nsErr.code == NSFileWriteNoPermissionError)) {
+            return .noPerm
+        }
+        if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoSuchFileError {
+            return .noInput
         }
         return .generalError
     }

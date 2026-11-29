@@ -1,5 +1,6 @@
 import CryptoKit
 import CUpcelloMetal4
+import Dispatch
 import Foundation
 import UpcelloKernels
 
@@ -92,21 +93,22 @@ public enum UpcelloTensorIO {
         let count = data.count / MemoryLayout<Float>.stride
         var out = [Float](repeating: 0, count: count)
         _ = out.withUnsafeMutableBytes { dst in
-            data.copyBytes(to: dst, count: count * MemoryLayout<Float>.stride)
+            unsafe data.copyBytes(to: dst, count: count * MemoryLayout<Float>.stride)
         }
         return out
     }
 
     public static func writeFloat32File(_ values: [Float], to url: URL) throws {
-        let data = values.withUnsafeBytes { Data($0) }
+        let data = values.withUnsafeBytes { unsafe Data($0) }
         try data.write(to: url, options: .atomic)
     }
 }
 
+@safe
 private final class EngineHandleBox: @unchecked Sendable {
     let raw: UpcelloEngineRef
-    init(_ raw: UpcelloEngineRef) { self.raw = raw }
-    deinit { upcello_engine_destroy(raw) }
+    init(_ raw: UpcelloEngineRef) { unsafe self.raw = unsafe raw }
+    deinit { unsafe upcello_engine_destroy(raw) }
 }
 
 private final class UpscaleCallbackBridge: @unchecked Sendable {
@@ -122,11 +124,29 @@ private final class UpscaleCallbackBridge: @unchecked Sendable {
     }
 }
 
+private struct LoadedModelFingerprint: Equatable, Sendable {
+    let url: URL
+    let requestedHeapMiB: UInt64
+    let fileSize: UInt64
+    let modificationDate: Date?
+}
+
 public actor UpcelloInferenceEngine {
     public static let shared = UpcelloInferenceEngine()
 
+    /// Dedicated serial GCD executor so synchronous Metal 4.1 command-buffer waits
+    /// never block or starve Swift's cooperative thread pool (critical on 6-core A19 Pro).
+    private let executorQueue = DispatchSerialQueue(
+        label: "com.patricedery.upcello.metal4-engine",
+        qos: .userInitiated
+    )
+
+    public nonisolated var unownedExecutor: UnownedSerialExecutor {
+        unsafe executorQueue.asUnownedSerialExecutor()
+    }
+
     private var handleBox: EngineHandleBox?
-    private var loadedModelURL: URL?
+    private var loadedFingerprint: LoadedModelFingerprint?
     private var loadedArchivePath: String?
 
     public init() {}
@@ -137,7 +157,7 @@ public actor UpcelloInferenceEngine {
 
     public func unloadModel() {
         handleBox = nil
-        loadedModelURL = nil
+        loadedFingerprint = nil
         loadedArchivePath = nil
     }
 
@@ -182,8 +202,27 @@ public actor UpcelloInferenceEngine {
         hasher.update(data: Data("|".utf8))
         hasher.update(data: Data(tilingSource.utf8))
         let digest = hasher.finalize()
-        let hex = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        let hexChars: [Character] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+        var hex = String()
+        hex.reserveCapacity(24)
+        for byte in digest.prefix(12) {
+            hex.append(hexChars[Int(byte >> 4)])
+            hex.append(hexChars[Int(byte & 0x0F)])
+        }
         return dir.appendingPathComponent("upcello-pso-\(hex).mtl4archive", isDirectory: false)
+    }
+
+    private static func fingerprint(for url: URL, activationHeapMiB: UInt64) -> LoadedModelFingerprint {
+        let std = url.standardizedFileURL
+        let attrs = try? FileManager.default.attributesOfItem(atPath: std.path)
+        let size = (attrs?[.size] as? UInt64) ?? 0
+        let modDate = attrs?[.modificationDate] as? Date
+        return LoadedModelFingerprint(
+            url: std,
+            requestedHeapMiB: activationHeapMiB,
+            fileSize: size,
+            modificationDate: modDate
+        )
     }
 
     @discardableResult
@@ -193,8 +232,9 @@ public actor UpcelloInferenceEngine {
         psoArchiveDirectory: URL? = UpcelloInferenceEngine.defaultPSOArchiveDirectory(),
         usePSOArchiveCache: Bool = true
     ) throws -> EngineLoadStats {
-        if loadedModelURL == url, let existing = handleBox?.raw {
-            return Self.makeStats(from: existing, archivePath: loadedArchivePath)
+        let nextFP = Self.fingerprint(for: url, activationHeapMiB: activationHeapMiB)
+        if loadedFingerprint == nextFP, let existing = unsafe handleBox?.raw {
+            return unsafe Self.makeStats(from: existing, archivePath: loadedArchivePath)
         }
         unloadModel()
 
@@ -220,35 +260,35 @@ public actor UpcelloInferenceEngine {
                         errBuf.withUnsafeMutableBufferPointer { errPtr in
                             if let archivePath {
                                 return archivePath.withCString { archC in
-                                    upcello_engine_create(pathC, ditC, vaeC, tilingC, archC, activationHeapMiB, errPtr.baseAddress)
+                                    unsafe upcello_engine_create(pathC, ditC, vaeC, tilingC, archC, activationHeapMiB, errPtr.baseAddress)
                                 }
                             } else {
-                                return upcello_engine_create(pathC, ditC, vaeC, tilingC, nil, activationHeapMiB, errPtr.baseAddress)
+                                return unsafe upcello_engine_create(pathC, ditC, vaeC, tilingC, nil, activationHeapMiB, errPtr.baseAddress)
                             }
                         }
                     }
                 }
             }
         }
-        guard let validRef = ref else {
+        guard let validRef = unsafe ref else {
             let msg = errBuf.withUnsafeBufferPointer { ptr in
-                ptr.baseAddress.map { String(cString: $0) } ?? "Unknown error"
+                unsafe ptr.baseAddress.map { unsafe String(cString: $0) } ?? "Unknown error"
             }
             throw UpcelloEngineError.initializationFailed(msg)
         }
-        handleBox = EngineHandleBox(validRef)
-        loadedModelURL = url
+        handleBox = unsafe EngineHandleBox(validRef)
+        loadedFingerprint = nextFP
         loadedArchivePath = archivePath
-        return Self.makeStats(from: validRef, archivePath: archivePath)
+        return unsafe Self.makeStats(from: validRef, archivePath: archivePath)
     }
 
     public func currentLoadStats() -> EngineLoadStats? {
-        guard let raw = handleBox?.raw else { return nil }
-        return Self.makeStats(from: raw, archivePath: loadedArchivePath)
+        guard let raw = unsafe handleBox?.raw else { return nil }
+        return unsafe Self.makeStats(from: raw, archivePath: loadedArchivePath)
     }
 
     private static func makeStats(from raw: UpcelloEngineRef, archivePath: String?) -> EngineLoadStats {
-        let st = upcello_engine_get_stats(raw)
+        let st = unsafe upcello_engine_get_stats(raw)
         return EngineLoadStats(
             tierID: st.tierId,
             numBlocks: st.numBlocks,
@@ -270,8 +310,11 @@ public actor UpcelloInferenceEngine {
         dstHeight: Int,
         clamp01: Bool = true
     ) throws -> [Float] {
-        guard let h = handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
-        guard srcWidth > 0, srcHeight > 0, dstWidth > 0, dstHeight > 0, (1...4).contains(channels) else {
+        guard let h = unsafe handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
+        guard srcWidth > 0, srcHeight > 0, dstWidth > 0, dstHeight > 0,
+              srcWidth <= 32_768, srcHeight <= 32_768, dstWidth <= 32_768, dstHeight <= 32_768,
+              (1...4).contains(channels)
+        else {
             throw UpcelloEngineError.invalidInputShape("Invalid dimensions or channels for bicubic resize.")
         }
         let expectedIn = srcWidth * srcHeight * channels
@@ -283,7 +326,7 @@ public actor UpcelloInferenceEngine {
         let ok: Bool = srcHWC.withUnsafeBufferPointer { srcPtr in
             out.withUnsafeMutableBufferPointer { dstPtr in
                 errBuf.withUnsafeMutableBufferPointer { errPtr in
-                    upcello_engine_bicubic_resize_hwc(
+                    unsafe upcello_engine_bicubic_resize_hwc(
                         h,
                         srcPtr.baseAddress,
                         UInt32(srcWidth),
@@ -300,7 +343,10 @@ public actor UpcelloInferenceEngine {
         }
         if !ok {
             let msg = errBuf.withUnsafeBufferPointer { ptr in
-                ptr.baseAddress.map { String(cString: $0) } ?? "Unknown bicubic resize error"
+                unsafe ptr.baseAddress.map { unsafe String(cString: $0) } ?? "Unknown bicubic resize error"
+            }
+            if msg.localizedCaseInsensitiveContains("retired") {
+                unloadModel()
             }
             throw UpcelloEngineError.executionFailed(msg)
         }
@@ -317,40 +363,43 @@ public actor UpcelloInferenceEngine {
         onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> ImageUpscaleOutput {
-        guard let h = handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
+        guard let h = unsafe handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
         guard srcWidth > 0, srcHeight > 0 else {
             throw UpcelloEngineError.invalidInputShape("Source dimensions must be positive.")
+        }
+        let (outW, ovW) = srcWidth.multipliedReportingOverflow(by: scale.rawValue)
+        let (outH, ovH) = srcHeight.multipliedReportingOverflow(by: scale.rawValue)
+        guard !ovW, !ovH, outW <= 8192, outH <= 8192 else {
+            throw UpcelloEngineError.invalidInputShape("Output size \(outW)x\(outH) exceeds 8192 px cap (pre-downscale input first).")
         }
         let expectedIn = srcWidth * srcHeight * 3
         guard srcRGBHWC.count == expectedIn else {
             throw UpcelloEngineError.invalidInputShape("Expected \(expectedIn) FP32 RGB elements, got \(srcRGBHWC.count).")
         }
-        let outW = srcWidth * scale.rawValue
-        let outH = srcHeight * scale.rawValue
         var outRGB = [Float](repeating: 0, count: outW * outH * 3)
 
         let timestep = creativity.timestep(for: scale)
         let tIdx = UInt32(creativity.bakedIndex(for: scale))
 
         let bridge = UpscaleCallbackBridge(onProgress: onTileProgress, shouldCancel: shouldCancel)
-        let unmanaged = Unmanaged.passRetained(bridge)
-        defer { unmanaged.release() }
-        let userData = unmanaged.toOpaque()
+        let unmanaged = unsafe Unmanaged.passRetained(bridge)
+        defer { unsafe unmanaged.release() }
+        let userData = unsafe unmanaged.toOpaque()
 
         let progressFn: UpcelloTileProgressCallback = { completed, total, ms, ctx in
-            guard let ctx else { return }
-            let b = Unmanaged<UpscaleCallbackBridge>.fromOpaque(ctx).takeUnretainedValue()
+            guard let ctx = unsafe ctx else { return }
+            let b = unsafe Unmanaged<UpscaleCallbackBridge>.fromOpaque(ctx).takeUnretainedValue()
             b.onProgress?(Int(completed), Int(total), ms)
         }
         let cancelFn: UpcelloCancelCheckCallback = { ctx in
-            guard let ctx else { return false }
-            let b = Unmanaged<UpscaleCallbackBridge>.fromOpaque(ctx).takeUnretainedValue()
+            guard let ctx = unsafe ctx else { return false }
+            let b = unsafe Unmanaged<UpscaleCallbackBridge>.fromOpaque(ctx).takeUnretainedValue()
             return b.shouldCancel?() ?? false
         }
 
         let raw: UpcelloImageUpscaleReport = srcRGBHWC.withUnsafeBufferPointer { inPtr in
             outRGB.withUnsafeMutableBufferPointer { outPtr in
-                upcello_engine_upscale_rgb_image(
+                unsafe upcello_engine_upscale_rgb_image(
                     h,
                     inPtr.baseAddress,
                     UInt32(srcWidth),
@@ -371,7 +420,10 @@ public actor UpcelloInferenceEngine {
         }
         if !raw.succeeded {
             let err = withUnsafePointer(to: raw.errorMessage) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 512) { String(cString: $0) }
+                unsafe ptr.withMemoryRebound(to: CChar.self, capacity: 512) { unsafe String(cString: $0) }
+            }
+            if err.localizedCaseInsensitiveContains("retired") {
+                unloadModel()
             }
             throw UpcelloEngineError.executionFailed(err)
         }
@@ -392,12 +444,123 @@ public actor UpcelloInferenceEngine {
         )
     }
 
+    /// Runs model loading, optional pre-cap downscaling, super-resolution, and optional
+    /// alpha / HDR Gain Map resizing in a single atomic actor turn (preventing `.shared` interleaving).
+    public func runCompleteUpscaleTurn(
+        modelURL: URL,
+        activationHeapMiB: UInt64 = 0,
+        srcRGBHWC: [Float],
+        srcWidth: Int,
+        srcHeight: Int,
+        workingWidth: Int,
+        workingHeight: Int,
+        wasDownscaledForOutputCap: Bool,
+        alphaPlane: [Float]?,
+        gainMapPlane: [Float]?,
+        gainMapWidth: Int,
+        gainMapHeight: Int,
+        gainMapChannels: Int,
+        scale: UpscaleFactor,
+        creativity: CreativityLevel = .balanced,
+        forceStrip512MiB: Bool = false,
+        onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) throws -> (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?) {
+        let loadStats = try loadModel(at: modelURL, activationHeapMiB: activationHeapMiB)
+
+        let workingRGB: [Float]
+        let workingAlpha: [Float]?
+        if wasDownscaledForOutputCap {
+            workingRGB = try bicubicResizeHWC(
+                srcHWC: srcRGBHWC,
+                srcWidth: srcWidth,
+                srcHeight: srcHeight,
+                channels: 3,
+                dstWidth: workingWidth,
+                dstHeight: workingHeight,
+                clamp01: true
+            )
+            if let alpha = alphaPlane {
+                workingAlpha = try bicubicResizeHWC(
+                    srcHWC: alpha,
+                    srcWidth: srcWidth,
+                    srcHeight: srcHeight,
+                    channels: 1,
+                    dstWidth: workingWidth,
+                    dstHeight: workingHeight,
+                    clamp01: true
+                )
+            } else {
+                workingAlpha = nil
+            }
+        } else {
+            workingRGB = srcRGBHWC
+            workingAlpha = alphaPlane
+        }
+
+        let upscaled = try upscaleRGBImage(
+            srcRGBHWC: workingRGB,
+            srcWidth: workingWidth,
+            srcHeight: workingHeight,
+            scale: scale,
+            creativity: creativity,
+            forceStrip512MiB: forceStrip512MiB,
+            onTileProgress: onTileProgress,
+            shouldCancel: shouldCancel
+        )
+
+        if shouldCancel?() == true {
+            throw UpcelloEngineError.cancelled
+        }
+
+        let outputAlpha: [Float]?
+        if let alpha = workingAlpha {
+            if scale == .x1 {
+                outputAlpha = alpha
+            } else {
+                outputAlpha = try bicubicResizeHWC(
+                    srcHWC: alpha,
+                    srcWidth: workingWidth,
+                    srcHeight: workingHeight,
+                    channels: 1,
+                    dstWidth: upscaled.outputWidth,
+                    dstHeight: upscaled.outputHeight,
+                    clamp01: true
+                )
+            }
+        } else {
+            outputAlpha = nil
+        }
+
+        let outputGainMap: (plane: [Float], width: Int, height: Int)?
+        if let gmPlane = gainMapPlane, gainMapWidth > 0, gainMapHeight > 0, (1...4).contains(gainMapChannels) {
+            let ratioW = Double(upscaled.outputWidth) / Double(max(1, srcWidth))
+            let ratioH = Double(upscaled.outputHeight) / Double(max(1, srcHeight))
+            let gmOutW = max(1, Int((Double(gainMapWidth) * ratioW).rounded()))
+            let gmOutH = max(1, Int((Double(gainMapHeight) * ratioH).rounded()))
+            let resizedGM = try bicubicResizeHWC(
+                srcHWC: gmPlane,
+                srcWidth: gainMapWidth,
+                srcHeight: gainMapHeight,
+                channels: gainMapChannels,
+                dstWidth: gmOutW,
+                dstHeight: gmOutH,
+                clamp01: true
+            )
+            outputGainMap = (resizedGM, gmOutW, gmOutH)
+        } else {
+            outputGainMap = nil
+        }
+
+        return (loadStats, upscaled, outputAlpha, outputGainMap)
+    }
+
     public func runVAEEncodeTile(
         rgbInNCHW: [Float],
         forceStrip512MiB: Bool = false,
         captureMidAttn: Bool = false
     ) throws -> VAEEncodeOutput {
-        guard let h = handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
+        guard let h = unsafe handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
         let rgbCount = 3 * 1024 * 1024
         guard rgbInNCHW.count == rgbCount else {
             throw UpcelloEngineError.invalidInputShape("Expected \(rgbCount) FP32 elements for rgbInNCHW, got \(rgbInNCHW.count).")
@@ -409,17 +572,18 @@ public actor UpcelloInferenceEngine {
             zLq.withUnsafeMutableBufferPointer { zPtr in
                 if captureMidAttn {
                     return midDiag!.withUnsafeMutableBufferPointer { mPtr in
-                        upcello_engine_run_vae_encode_tile(h, rgbPtr.baseAddress, forceStrip512MiB, zPtr.baseAddress, mPtr.baseAddress)
+                        unsafe upcello_engine_run_vae_encode_tile(h, rgbPtr.baseAddress, forceStrip512MiB, zPtr.baseAddress, mPtr.baseAddress)
                     }
                 } else {
-                    return upcello_engine_run_vae_encode_tile(h, rgbPtr.baseAddress, forceStrip512MiB, zPtr.baseAddress, nil)
+                    return unsafe upcello_engine_run_vae_encode_tile(h, rgbPtr.baseAddress, forceStrip512MiB, zPtr.baseAddress, nil)
                 }
             }
         }
         if !raw.succeeded {
             let err = withUnsafePointer(to: raw.errorMessage) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 512) { String(cString: $0) }
+                unsafe ptr.withMemoryRebound(to: CChar.self, capacity: 512) { unsafe String(cString: $0) }
             }
+            if err.localizedCaseInsensitiveContains("retired") { unloadModel() }
             throw UpcelloEngineError.executionFailed(err)
         }
         return VAEEncodeOutput(
@@ -435,7 +599,7 @@ public actor UpcelloInferenceEngine {
         forceStrip512MiB: Bool = false,
         captureMidAttn: Bool = false
     ) throws -> VAEDecodeOutput {
-        guard let h = handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
+        guard let h = unsafe handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
         let latentCount = 16 * 128 * 128
         guard zHrInNCHW.count == latentCount else {
             throw UpcelloEngineError.invalidInputShape("Expected \(latentCount) FP32 elements for zHrInNCHW, got \(zHrInNCHW.count).")
@@ -447,17 +611,18 @@ public actor UpcelloInferenceEngine {
             rgbOut.withUnsafeMutableBufferPointer { rgbPtr in
                 if captureMidAttn {
                     return midDiag!.withUnsafeMutableBufferPointer { mPtr in
-                        upcello_engine_run_vae_decode_tile(h, zPtr.baseAddress, forceStrip512MiB, rgbPtr.baseAddress, mPtr.baseAddress)
+                        unsafe upcello_engine_run_vae_decode_tile(h, zPtr.baseAddress, forceStrip512MiB, rgbPtr.baseAddress, mPtr.baseAddress)
                     }
                 } else {
-                    return upcello_engine_run_vae_decode_tile(h, zPtr.baseAddress, forceStrip512MiB, rgbPtr.baseAddress, nil)
+                    return unsafe upcello_engine_run_vae_decode_tile(h, zPtr.baseAddress, forceStrip512MiB, rgbPtr.baseAddress, nil)
                 }
             }
         }
         if !raw.succeeded {
             let err = withUnsafePointer(to: raw.errorMessage) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 512) { String(cString: $0) }
+                unsafe ptr.withMemoryRebound(to: CChar.self, capacity: 512) { unsafe String(cString: $0) }
             }
+            if err.localizedCaseInsensitiveContains("retired") { unloadModel() }
             throw UpcelloEngineError.executionFailed(err)
         }
         return VAEDecodeOutput(
@@ -474,7 +639,7 @@ public actor UpcelloInferenceEngine {
         bakedTimestepIndex: UInt32,
         forceStrip512MiB: Bool = false
     ) throws -> FullTileOutput {
-        guard let h = handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
+        guard let h = unsafe handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
         let rgbCount = 3 * 1024 * 1024
         guard rgbInNCHW.count == rgbCount else {
             throw UpcelloEngineError.invalidInputShape("Expected \(rgbCount) FP32 elements for rgbInNCHW, got \(rgbInNCHW.count).")
@@ -482,13 +647,14 @@ public actor UpcelloInferenceEngine {
         var rgbOut = [Float](repeating: 0, count: rgbCount)
         let raw: UpcelloEngineRunReport = rgbInNCHW.withUnsafeBufferPointer { inPtr in
             rgbOut.withUnsafeMutableBufferPointer { outPtr in
-                upcello_engine_run_full_tile(h, inPtr.baseAddress, timestep, bakedTimestepIndex, forceStrip512MiB, outPtr.baseAddress)
+                unsafe upcello_engine_run_full_tile(h, inPtr.baseAddress, timestep, bakedTimestepIndex, forceStrip512MiB, outPtr.baseAddress)
             }
         }
         if !raw.succeeded {
             let err = withUnsafePointer(to: raw.errorMessage) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 512) { String(cString: $0) }
+                unsafe ptr.withMemoryRebound(to: CChar.self, capacity: 512) { unsafe String(cString: $0) }
             }
+            if err.localizedCaseInsensitiveContains("retired") { unloadModel() }
             throw UpcelloEngineError.executionFailed(err)
         }
         return FullTileOutput(
@@ -509,7 +675,7 @@ public actor UpcelloInferenceEngine {
         bakedTimestepIndex: UInt32,
         captureDiagnostics: Bool = false
     ) throws -> DiTTileOutput {
-        guard let h = handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
+        guard let h = unsafe handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
         let latentCount = 16 * 128 * 128
         guard zLqNCHW.count == latentCount else {
             throw UpcelloEngineError.invalidInputShape("Expected \(latentCount) FP32 elements for zLqNCHW, got \(zLqNCHW.count).")
@@ -531,7 +697,7 @@ public actor UpcelloInferenceEngine {
                             dBlk0!.withUnsafeMutableBufferPointer { p1 in
                                 dBlk25!.withUnsafeMutableBufferPointer { p2 in
                                     dBlk49!.withUnsafeMutableBufferPointer { p3 in
-                                        upcello_engine_run_dit_tile(
+                                        unsafe upcello_engine_run_dit_tile(
                                             h, zPtr.baseAddress, timestep, bakedTimestepIndex,
                                             predPtr.baseAddress, zHrPtr.baseAddress,
                                             p0.baseAddress, p1.baseAddress, p2.baseAddress, p3.baseAddress
@@ -541,7 +707,7 @@ public actor UpcelloInferenceEngine {
                             }
                         }
                     } else {
-                        return upcello_engine_run_dit_tile(
+                        return unsafe upcello_engine_run_dit_tile(
                             h, zPtr.baseAddress, timestep, bakedTimestepIndex,
                             predPtr.baseAddress, zHrPtr.baseAddress,
                             nil, nil, nil, nil
@@ -553,8 +719,9 @@ public actor UpcelloInferenceEngine {
 
         if !raw.succeeded {
             let err = withUnsafePointer(to: raw.errorMessage) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 512) { String(cString: $0) }
+                unsafe ptr.withMemoryRebound(to: CChar.self, capacity: 512) { unsafe String(cString: $0) }
             }
+            if err.localizedCaseInsensitiveContains("retired") { unloadModel() }
             throw UpcelloEngineError.executionFailed(err)
         }
 
@@ -575,11 +742,11 @@ public actor UpcelloInferenceEngine {
     public func runMetal4SmokeCheck(runBenchmarks: Bool = false) throws -> Metal4SmokeResult {
         let source = try UpcelloKernelLibrary.loadSmokeShaderSource()
         let raw = source.withCString { cstr in
-            upcello_run_metal4_smoke(cstr, runBenchmarks)
+            unsafe upcello_run_metal4_smoke(cstr, runBenchmarks)
         }
         let err: String? = withUnsafePointer(to: raw.errorMessage) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: 512) { cstr in
-                let text = String(cString: cstr)
+            unsafe ptr.withMemoryRebound(to: CChar.self, capacity: 512) { cstr in
+                let text = unsafe String(cString: cstr)
                 return text.isEmpty ? nil : text
             }
         }

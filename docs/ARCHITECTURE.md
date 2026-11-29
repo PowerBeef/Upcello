@@ -14,7 +14,7 @@ Upcello completes the local-first Apple Silicon `-ello` AI trilogy alongside [**
 Rather than wrapping a generic Python/PyTorch stack or carrying compatibility fallbacks for older GPU generations, Upcello locks its floor to **`MTLGPUFamilyApple10` (M5 / A19 Pro)** and **macOS 27 / iOS 27**, allowing a clean, single-process Swift 6 + **Metal 4.1 (`MTLLanguageVersion4_1`)** architecture:
 
 1. **In-Process Actor Runtime (Zero XPC, Zero Python):** One Swift 6 actor (`UpcelloInferenceEngine`) inside `Packages/UpcelloRuntime` powers `UpcelloMac`, `UpcelloiOS`, and the `upcello` CLI/MCP binary identically.
-2. **Pre-Baked, Page-Aligned `.upcello` (`UPCM` v1) Containers:** Offline pre-baking collapses 596M FP32 AdaLN modulation parameters across the model's 19 fixed timesteps into a `68.49 MB` FP32 table (**`-2.316 GB`** with **`0.000000` error**), prunes dead VAE `logvar` channels, pre-transposes weights for `MetalPerformancePrimitives`, and aligns every DiT block slab to `16 KiB` (`vm.pagesize`) for zero-copy `mmap` → `MTLDevice.makeBuffer(bytesNoCopy:)`.
+2. **Pre-Baked, Page-Aligned `.upcello` (`UPCM` v1) Containers:** Offline pre-baking collapses 596M FP32 AdaLN modulation parameters across the model's 26 fixed timesteps (`×1`, `×2`, `×4`) into a `93.7 MB` FP32 table (**`-2.29 GB`** with **`0.000000` error**), prunes dead VAE `logvar` channels, pre-transposes weights for `MetalPerformancePrimitives`, and aligns every DiT block slab and `INT4` tensor to `16 KiB` (`vm.pagesize`) for zero-copy `mmap` → `MTLDevice.makeBuffer(bytesNoCopy:)`.
 3. **Unified Metal 4.1 Compute Pipeline (v1) + Gated Hybrid ANE VAE Overlap (v1.1):** All 56.28 TFLOPs/tile execute on Apple10 GPU Neural Accelerators in overflow-free `W8A8` / `W4A16-BF16` / `BF16` with a single aliased placement `MTLHeap` (`512 MiB` on iOS 27 via exact 3-pass strip-tiling of `up_blocks.2.up + up_blocks.3.res0`, `768 MiB` full-res on macOS 27) and a `128 MiB` row-streaming FP32 Hanning ring buffer. Zero private `_ANEClient` APIs.
 4. **Zero-Copy 120 Hz Darkroom Viewport:** The Metal tile-flush kernel writes finalized rows directly into an `IOSurface`-backed `MTLTexture` consumed by SwiftUI's `CAMetalLayer` via `MTLSharedEvent` — zero CPU readback during progressive reveal, split-curtain wipe, or 1:1 physical-pixel loupe inspection.
 
@@ -106,9 +106,9 @@ Reproducible offline packaging via `tools/model-packer/` turns a pinned upstream
 
 | Catalog ID | UI Name | Auto-Selected On | Download Size | Activation Heap | Peak App RAM (8K) | Quality Gate |
 |---|---|---|---:|---:|---:|---|
-| `kandinsky-sr2-compact` | **Compact** | iOS/iPadOS 27 (`12 GB`) | **`2.56 GB`** (`2.38 GiB`) | `512 MiB` | **`3.31 GiB`** | `≥ 44 dB PSNR` |
-| `kandinsky-sr2-studio` | **Studio** | macOS 27 (`16 GB+`) & `16 GB` iPad Pro | **`4.18 GB`** (`3.89 GiB`) | `768 MiB` | **`5.10 GiB`** | `≥ 49 dB PSNR` |
-| `kandinsky-sr2-reference` | **Reference** | Optional Mac Pro (`≥ 24 GB` rec.) | **`8.10 GB`** (`7.55 GiB`) | `768 MiB` | **`8.78 GiB`** | **Bit-exact BF16** |
+| `kandinsky-sr2-compact` | **Compact** | iOS/iPadOS 27 (`12 GB`) | **`3.05 GB`** (`2.84 GiB`) | `512 MiB` | **`3.82 GiB`** | `36.13 dB PSNR` / `0.9737 SSIM` |
+| `kandinsky-sr2-studio` | **Studio** | macOS 27 (`16 GB+`) & `16 GB` iPad Pro | **`4.20 GB`** (`3.91 GiB`) | `768 MiB` | **`5.12 GiB`** | `44.08 dB PSNR` / `0.9945 SSIM` |
+| `kandinsky-sr2-reference` | **Reference** | Optional Mac Pro (`≥ 24 GB` rec.) | **`8.13 GB`** (`7.57 GiB`) | `768 MiB` | **`8.81 GiB`** | `48.42 dB PSNR` / `0.9970 SSIM` (BF16) |
 
 ---
 

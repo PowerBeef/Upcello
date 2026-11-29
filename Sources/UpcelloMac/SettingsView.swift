@@ -88,13 +88,16 @@ struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
                 Button {
+                    guard isInstalled else { return }
                     store.selectedTierID = entry.id
                 } label: {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    Image(systemName: (isSelected && isInstalled) ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(isSelected ? UpcelloTheme.Brand.prism : UpcelloTheme.Text.tertiary)
+                        .foregroundStyle((isSelected && isInstalled) ? UpcelloTheme.Brand.prism : UpcelloTheme.Text.tertiary.opacity(isInstalled ? 1.0 : 0.45))
                 }
                 .buttonStyle(.plain)
+                .disabled(!isInstalled)
+                .help(isInstalled ? "Select \(entry.displayName) model" : "Download \(entry.displayName) first to select it")
                 .accessibilityLabel("Select \(entry.displayName) model")
 
                 VStack(alignment: .leading, spacing: 3) {

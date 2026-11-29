@@ -27,6 +27,22 @@ struct BatchView: View {
                     Spacer(minLength: 8)
 
                     VStack(alignment: .trailing, spacing: 3) {
+                        Text("Format")
+                            .font(UpcelloTheme.Typography.micro)
+                            .foregroundStyle(UpcelloTheme.Text.tertiary)
+                        Picker("Batch Format", selection: $store.batchFormatOverride) {
+                            Text("Auto (Preserve / PNG)").tag(UpcelloImageFormat?.none)
+                            Text("PNG").tag(UpcelloImageFormat?.some(.png))
+                            Text("HEIC").tag(UpcelloImageFormat?.some(.heic))
+                            Text("JPEG").tag(UpcelloImageFormat?.some(.jpeg))
+                            Text("TIFF").tag(UpcelloImageFormat?.some(.tiff))
+                        }
+                        .labelsHidden()
+                        .frame(width: 155)
+                        .disabled(store.isRunningBatch)
+                    }
+
+                    VStack(alignment: .trailing, spacing: 3) {
                         Text("Output Folder")
                             .font(UpcelloTheme.Typography.micro)
                             .foregroundStyle(UpcelloTheme.Text.tertiary)
@@ -38,6 +54,7 @@ struct BatchView: View {
                                 .foregroundStyle(UpcelloTheme.Text.primary)
                         }
                         .buttonStyle(.plain)
+                        .disabled(store.isRunningBatch)
                     }
                 }
                 .padding(16)
@@ -56,11 +73,11 @@ struct BatchView: View {
             .padding(24)
         }
         .dropDestination(for: URL.self) { items, _ in
-            guard !items.isEmpty else { return false }
+            guard !store.isRunningBatch, !items.isEmpty else { return false }
             store.addBatchURLs(items)
             return true
         } isTargeted: { targeted in
-            isDropTargeted = targeted
+            isDropTargeted = !store.isRunningBatch && targeted
         }
     }
 

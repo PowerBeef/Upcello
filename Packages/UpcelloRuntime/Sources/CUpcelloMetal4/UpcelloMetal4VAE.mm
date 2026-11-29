@@ -4,13 +4,6 @@ using namespace upcello;
 
 namespace {
 
-uint64_t tensorCacheKey(id<MTLBuffer> buf, uint32_t rankTag, uint32_t d0, uint32_t d1, uint32_t d2) {
-    uint64_t addr = buf.gpuAddress;
-    uint64_t h = addr * 0x9E3779B97F4A7C15ull;
-    h ^= (static_cast<uint64_t>(rankTag) << 56) ^ (static_cast<uint64_t>(d0) << 32) ^ (static_cast<uint64_t>(d1) << 16) ^ static_cast<uint64_t>(d2);
-    return h;
-}
-
 id<MTLTensor> getOrRegisterTensor4D(
     UpcelloMetal4EngineOpaque *eng,
     id<MTLBuffer> buf,
@@ -19,7 +12,8 @@ id<MTLTensor> getOrRegisterTensor4D(
     uint32_t H,
     NSError **outError
 ) {
-    uint64_t key = tensorCacheKey(buf, 4u, C, W, H);
+    if (!buf) return nil;
+    VaeTensorKey key{(__bridge const void *)buf, 4u, C, W, H};
     auto it = eng->vaeTensorCache.find(key);
     if (it != eng->vaeTensorCache.end()) {
         return it->second;
@@ -35,6 +29,10 @@ id<MTLTensor> getOrRegisterTensor4D(
     if (!t) return nil;
     eng->vaeTensorCache[key] = t;
     [eng->vaeAuxAllocations addObject:t];
+    if (eng->arenaResidencySet != nil) {
+        [eng->arenaResidencySet addAllocation:t];
+        [eng->arenaResidencySet commit];
+    }
     return t;
 }
 
@@ -45,7 +43,8 @@ id<MTLTensor> getOrRegisterTensor2D(
     uint32_t d1,
     NSError **outError
 ) {
-    uint64_t key = tensorCacheKey(buf, 2u, d0, d1 & 0xFFFFu, d1 >> 16);
+    if (!buf) return nil;
+    VaeTensorKey key{(__bridge const void *)buf, 2u, d0, d1, 0u};
     auto it = eng->vaeTensorCache.find(key);
     if (it != eng->vaeTensorCache.end()) {
         return it->second;
@@ -61,10 +60,15 @@ id<MTLTensor> getOrRegisterTensor2D(
     if (!t) return nil;
     eng->vaeTensorCache[key] = t;
     [eng->vaeAuxAllocations addObject:t];
+    if (eng->arenaResidencySet != nil) {
+        [eng->arenaResidencySet addAllocation:t];
+        [eng->arenaResidencySet commit];
+    }
     return t;
 }
 
 bool bindNorm(
+    UpcelloMetal4EngineOpaque *eng,
     NSDictionary<NSString *, NSDictionary *> *map,
     NSString *prefix,
     VaeNormBinding &outNorm,
@@ -72,17 +76,35 @@ bool bindNorm(
 ) {
     NSDictionary *w = map[[prefix stringByAppendingString:@".weight"]];
     NSDictionary *b = map[[prefix stringByAppendingString:@".bias"]];
-    if (!w || !b) {
+    if (![w isKindOfClass:[NSDictionary class]] || ![b isKindOfClass:[NSDictionary class]]) {
         if (outError) {
             *outError = [NSError errorWithDomain:@"UpcelloVAE" code:1
                                         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing VAE GroupNorm '%@'.", prefix]}];
         }
         return false;
     }
-    outNorm.weightOffset = [w[@"data_offset"] unsignedLongLongValue];
-    outNorm.biasOffset = [b[@"data_offset"] unsignedLongLongValue];
-    NSArray<NSNumber *> *shape = w[@"shape"];
-    outNorm.channels = shape[0].unsignedIntValue;
+    id rawShape = w[@"shape"];
+    if (![rawShape isKindOfClass:[NSArray class]] || [(NSArray *)rawShape count] < 1) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloVAE" code:11
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Invalid shape for VAE GroupNorm '%@'.", prefix]}];
+        }
+        return false;
+    }
+    const uint32_t ch = [(NSArray<NSNumber *> *)rawShape objectAtIndex:0].unsignedIntValue;
+    const uint64_t wOff = [w[@"data_offset"] unsignedLongLongValue];
+    const uint64_t bOff = [b[@"data_offset"] unsignedLongLongValue];
+    const uint64_t paramBytes = static_cast<uint64_t>(ch) * sizeof(uint16_t);
+    if (ch == 0u || (ch % 32u) != 0u || !checkSpan(wOff, paramBytes, eng->fileSize) || !checkSpan(bOff, paramBytes, eng->fileSize)) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloVAE" code:12
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"VAE GroupNorm '%@' out of UPCM bounds.", prefix]}];
+        }
+        return false;
+    }
+    outNorm.weightOffset = wOff;
+    outNorm.biasOffset = bOff;
+    outNorm.channels = ch;
     return true;
 }
 
@@ -96,19 +118,39 @@ bool bindConv3x3(
 ) {
     NSDictionary *w = map[[prefix stringByAppendingString:@".weight_hwio"]];
     NSDictionary *b = map[[prefix stringByAppendingString:@".bias"]];
-    if (!w || !b) {
+    if (![w isKindOfClass:[NSDictionary class]] || ![b isKindOfClass:[NSDictionary class]]) {
         if (outError) {
             *outError = [NSError errorWithDomain:@"UpcelloVAE" code:2
                                         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing VAE Conv3x3 '%@'.", prefix]}];
         }
         return false;
     }
-    NSArray<NSNumber *> *shape = w[@"shape"]; // [O, C, 3, 3]
+    id rawShape = w[@"shape"]; // [O, C, 3, 3]
+    if (![rawShape isKindOfClass:[NSArray class]] || [(NSArray *)rawShape count] != 4) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloVAE" code:13
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Invalid shape rank for VAE Conv3x3 '%@'.", prefix]}];
+        }
+        return false;
+    }
+    NSArray<NSNumber *> *shape = rawShape;
     outConv.outCh = shape[0].unsignedIntValue;
     outConv.inCh  = shape[1].unsignedIntValue;
     outConv.weightOffset = [w[@"data_offset"] unsignedLongLongValue];
     outConv.biasOffset   = [b[@"data_offset"] unsignedLongLongValue];
     outConv.weightTensor = nil;
+
+    const uint64_t wBytes = static_cast<uint64_t>(outConv.outCh) * outConv.inCh * 9ull * sizeof(uint16_t);
+    const uint64_t bBytes = static_cast<uint64_t>(outConv.outCh) * sizeof(uint16_t);
+    if (outConv.outCh == 0u || outConv.inCh == 0u ||
+        !checkSpan(outConv.weightOffset, wBytes, eng->fileSize) ||
+        !checkSpan(outConv.biasOffset, bBytes, eng->fileSize)) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloVAE" code:14
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"VAE Conv3x3 '%@' exceeds UPCM bounds.", prefix]}];
+        }
+        return false;
+    }
 
     if (createMPPTensor) {
         MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
@@ -139,20 +181,39 @@ bool bindConv1x1(
         return true;
     }
     NSDictionary *b = map[[prefix stringByAppendingString:@".bias"]];
-    if (!b) {
+    if (![w isKindOfClass:[NSDictionary class]] || ![b isKindOfClass:[NSDictionary class]]) {
         if (outError) {
             *outError = [NSError errorWithDomain:@"UpcelloVAE" code:3
                                         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing VAE Conv1x1 bias '%@'.", prefix]}];
         }
         return false;
     }
-    NSArray<NSNumber *> *shape = w[@"shape"]; // [O, C, 1, 1]
+    id rawShape = w[@"shape"]; // [O, C, 1, 1]
+    if (![rawShape isKindOfClass:[NSArray class]] || [(NSArray *)rawShape count] < 2) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloVAE" code:15
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Invalid shape for VAE Conv1x1 '%@'.", prefix]}];
+        }
+        return false;
+    }
+    NSArray<NSNumber *> *shape = rawShape;
     outSC.outCh = shape[0].unsignedIntValue;
     outSC.inCh  = shape[1].unsignedIntValue;
     outSC.biasOffset = [b[@"data_offset"] unsignedLongLongValue];
     outSC.present = true;
 
     const uint64_t dataOff = [w[@"data_offset"] unsignedLongLongValue];
+    const uint64_t wBytes = static_cast<uint64_t>(outSC.outCh) * outSC.inCh * sizeof(uint16_t);
+    const uint64_t bBytes = static_cast<uint64_t>(outSC.outCh) * sizeof(uint16_t);
+    if (outSC.outCh == 0u || outSC.inCh == 0u ||
+        !checkSpan(dataOff, wBytes, eng->fileSize) ||
+        !checkSpan(outSC.biasOffset, bBytes, eng->fileSize)) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloVAE" code:16
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"VAE Conv1x1 '%@' exceeds UPCM bounds.", prefix]}];
+        }
+        return false;
+    }
     MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
     td.dataType = MTLTensorDataTypeBFloat16;
     td.dimensions = makeExtents2D(outSC.outCh, outSC.inCh);
@@ -172,9 +233,9 @@ bool bindResnet(
     VaeResnetBinding &outRes,
     NSError **outError
 ) {
-    return bindNorm(map, [prefix stringByAppendingString:@".norm1"], outRes.norm1, outError) &&
+    return bindNorm(eng, map, [prefix stringByAppendingString:@".norm1"], outRes.norm1, outError) &&
            bindConv3x3(eng, map, [prefix stringByAppendingString:@".conv1"], true, outRes.conv1, outError) &&
-           bindNorm(map, [prefix stringByAppendingString:@".norm2"], outRes.norm2, outError) &&
+           bindNorm(eng, map, [prefix stringByAppendingString:@".norm2"], outRes.norm2, outError) &&
            bindConv3x3(eng, map, [prefix stringByAppendingString:@".conv2"], true, outRes.conv2, outError) &&
            bindConv1x1(eng, map, [prefix stringByAppendingString:@".conv_shortcut"], outRes.shortcut, outError);
 }
@@ -186,24 +247,41 @@ bool bindMidAttn(
     VaeMidAttnBinding &outAttn,
     NSError **outError
 ) {
-    if (!bindNorm(map, [prefix stringByAppendingString:@".group_norm"], outAttn.groupNorm, outError)) {
+    if (!bindNorm(eng, map, [prefix stringByAppendingString:@".group_norm"], outAttn.groupNorm, outError)) {
         return false;
     }
     auto bindLin = [&](NSString *wKey, NSString *bKey, __strong id<MTLTensor> &outTen, uint64_t &outBias) -> bool {
         NSDictionary *w = map[wKey];
         NSDictionary *b = map[bKey];
-        if (!w || !b) {
+        if (![w isKindOfClass:[NSDictionary class]] || ![b isKindOfClass:[NSDictionary class]]) {
             if (outError) {
                 *outError = [NSError errorWithDomain:@"UpcelloVAE" code:4
                                             userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing VAE mid-attn tensor '%@'.", wKey]}];
             }
             return false;
         }
-        NSArray<NSNumber *> *shape = w[@"shape"]; // [K, N]
+        id rawShape = w[@"shape"]; // [K, N]
+        if (![rawShape isKindOfClass:[NSArray class]] || [(NSArray *)rawShape count] != 2) {
+            if (outError) {
+                *outError = [NSError errorWithDomain:@"UpcelloVAE" code:17
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Invalid shape for VAE mid-attn '%@'.", wKey]}];
+            }
+            return false;
+        }
+        NSArray<NSNumber *> *shape = rawShape;
         const uint32_t K = shape[0].unsignedIntValue;
         const uint32_t N = shape[1].unsignedIntValue;
         const uint64_t dataOff = [w[@"data_offset"] unsignedLongLongValue];
         outBias = [b[@"data_offset"] unsignedLongLongValue];
+        const uint64_t wBytes = static_cast<uint64_t>(K) * N * sizeof(uint16_t);
+        const uint64_t bBytes = static_cast<uint64_t>(N) * sizeof(uint16_t);
+        if (K == 0u || N == 0u || !checkSpan(dataOff, wBytes, eng->fileSize) || !checkSpan(outBias, bBytes, eng->fileSize)) {
+            if (outError) {
+                *outError = [NSError errorWithDomain:@"UpcelloVAE" code:18
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"VAE mid-attn '%@' exceeds UPCM bounds.", wKey]}];
+            }
+            return false;
+        }
         MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
         td.dataType = MTLTensorDataTypeBFloat16;
         td.dimensions = makeExtents2D(K, N);
@@ -223,10 +301,14 @@ bool bindMidAttn(
                    outAttn.outWeight, outAttn.outBiasOffset);
 }
 
-// Allocate an immutable 256-byte param slot in bufVAEParams for the active CB
+// Allocate an immutable 256-byte param slot in bufVAEParams for the active CB (bounds-checked!)
 template <typename T>
 uint64_t pushVaeParam(UpcelloMetal4EngineOpaque *eng, const T &val) {
+    static_assert(sizeof(T) <= 256u, "VAE param struct exceeds 256-byte slot");
     uint64_t off = eng->vaeParamCursor;
+    if (off + 256u > eng->bufVAEParams.length) {
+        __builtin_trap();
+    }
     eng->vaeParamCursor += 256u;
     std::memcpy(static_cast<uint8_t *>(eng->bufVAEParams.contents) + off, &val, sizeof(T));
     return eng->bufVAEParams.gpuAddress + off;
@@ -241,12 +323,14 @@ id<MTLComputePipelineState> conv3x3PSOFor(UpcelloMetal4EngineOpaque *eng, uint32
         if (srcW == 512u  && srcH == 130u)  return eng->psoVaeConvS1_512x130;
         if (srcW == 1024u && srcH == 68u)   return eng->psoVaeConvS1_1024x68;
         if (srcW == 1024u && srcH == 66u)   return eng->psoVaeConvS1_1024x66;
-        return eng->psoVaeConvS1_1024;
-    } else {
-        if (srcW == 256u)  return eng->psoVaeConvS2_256;
-        if (srcW == 512u)  return eng->psoVaeConvS2_512;
-        return eng->psoVaeConvS2_1024;
+        return nil;
+    } else if (stride == 2u) {
+        if (srcW == 256u  && srcH == 256u)  return eng->psoVaeConvS2_256;
+        if (srcW == 512u  && srcH == 512u)  return eng->psoVaeConvS2_512;
+        if (srcW == 1024u && srcH == 1024u) return eng->psoVaeConvS2_1024;
+        return nil;
     }
+    return nil;
 }
 
 void encodeGNStatsPartial(
@@ -372,7 +456,11 @@ void encodeConv3x3(
     [eng->argTable setAddress:(mmapGPU + conv.biasOffset) atIndex:3];
     [eng->argTable setAddress:(resBuf ? resBuf.gpuAddress : eng->bufDummy.gpuAddress) atIndex:4];
     [eng->argTable setAddress:pGPU atIndex:5];
-    [enc setComputePipelineState:conv3x3PSOFor(eng, srcW, srcH, stride)];
+    id<MTLComputePipelineState> convPSO = conv3x3PSOFor(eng, srcW, srcH, stride);
+    if (!convPSO) {
+        __builtin_trap();
+    }
+    [enc setComputePipelineState:convPSO];
     [enc setArgumentTable:eng->argTable];
     [enc dispatchThreadgroups:MTLSizeMake((conv.outCh + 31u) / 32u, (dstW + 7u) / 8u, (dstH + 7u) / 8u)
         threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
@@ -631,11 +719,16 @@ bool snapshotMid128x512NCHW(UpcelloMetal4EngineOpaque *eng, id<MTLBuffer> nhwcBu
     if (!dstNCHW) return true;
     const NSUInteger bytes = 128u * 128u * 512u * sizeof(uint16_t); // 16 MiB
     if (!eng->bufDiagShared || eng->bufDiagShared.length < bytes) {
-        eng->bufDiagShared = [eng->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if (!eng->bufDiagShared) {
+        id<MTLBuffer> oldDiag = eng->bufDiagShared;
+        id<MTLBuffer> nextDiag = [eng->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!nextDiag) {
             if (outErr) *outErr = @"Failed allocating VAE mid-block readback buffer.";
             return false;
         }
+        if (oldDiag) {
+            [eng->arenaResidencySet removeAllocation:oldDiag];
+        }
+        eng->bufDiagShared = nextDiag;
         [eng->arenaResidencySet addAllocation:eng->bufDiagShared];
         [eng->arenaResidencySet commit];
     }
@@ -646,7 +739,7 @@ bool snapshotMid128x512NCHW(UpcelloMetal4EngineOpaque *eng, id<MTLBuffer> nhwcBu
     [enc copyFromBuffer:nhwcBuf sourceOffset:0 toBuffer:eng->bufDiagShared destinationOffset:0 size:bytes];
     [enc endEncoding];
     [eng->cmdBuf endCommandBuffer];
-    if (!commitAndWaitSync(eng->queue, eng->cmdBuf, nullptr, outErr)) return false;
+    if (!commitAndWaitEngine(eng, nullptr, outErr)) return false;
 
     // Transpose NHWC [128, 128, 512] BF16 -> NCHW [512, 128, 128] FP32
     const uint16_t *src = static_cast<const uint16_t *>(eng->bufDiagShared.contents);
@@ -727,7 +820,7 @@ bool initVAE(
     if (!bindResnet(eng, tensorMap, @"vae.encoder.mid_block.resnets.0", eng->vaeEnc.midRes[0], outError) ||
         !bindMidAttn(eng, tensorMap, @"vae.encoder.mid_block.attentions.0", eng->vaeEnc.midAttn, outError) ||
         !bindResnet(eng, tensorMap, @"vae.encoder.mid_block.resnets.1", eng->vaeEnc.midRes[1], outError) ||
-        !bindNorm(tensorMap, @"vae.encoder.conv_norm_out", eng->vaeEnc.convNormOut, outError) ||
+        !bindNorm(eng, tensorMap, @"vae.encoder.conv_norm_out", eng->vaeEnc.convNormOut, outError) ||
         !bindConv3x3(eng, tensorMap, @"vae.encoder.conv_out", false, eng->vaeEnc.convOut, outError)) {
         return false;
     }
@@ -748,7 +841,7 @@ bool initVAE(
             if (!bindConv3x3(eng, tensorMap, up, true, eng->vaeDec.upSamplers[u], outError)) return false;
         }
     }
-    if (!bindNorm(tensorMap, @"vae.decoder.conv_norm_out", eng->vaeDec.convNormOut, outError) ||
+    if (!bindNorm(eng, tensorMap, @"vae.decoder.conv_norm_out", eng->vaeDec.convNormOut, outError) ||
         !bindConv3x3(eng, tensorMap, @"vae.decoder.conv_out", false, eng->vaeDec.convOut, outError)) {
         return false;
     }
@@ -757,7 +850,13 @@ bool initVAE(
     const MTLResourceOptions privOpts = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
     constexpr NSUInteger MiB = 1024u * 1024u;
     auto placeAt = [&](NSUInteger offsetMiB, NSUInteger lenMiB) -> id<MTLBuffer> {
-        id<MTLBuffer> b = [eng->activationHeap newBufferWithLength:(lenMiB * MiB) options:privOpts offset:(offsetMiB * MiB)];
+        const NSUInteger offBytes = offsetMiB * MiB;
+        const NSUInteger lenBytes = lenMiB * MiB;
+        MTLSizeAndAlign sa = [eng->device heapBufferSizeAndAlignWithLength:lenBytes options:privOpts];
+        if ((offBytes % sa.align) != 0u || offBytes > eng->heapSizeBytes || sa.size > (eng->heapSizeBytes - offBytes)) {
+            return nil;
+        }
+        id<MTLBuffer> b = [eng->activationHeap newBufferWithLength:lenBytes options:privOpts offset:offBytes];
         if (b) [eng->vaeAuxAllocations addObject:b];
         return b;
     };
@@ -807,22 +906,28 @@ bool initVAE(
     eng->vaeBufSave2Rows  = makePrivAux(2u * 1024u * 128u * sizeof(uint16_t));
     eng->vaeBufDecIn      = makePrivAux(128u * 128u * 16u * sizeof(uint16_t));
 
-    if (!eng->vaeBuf0_256M || !eng->vaeBuf1_256M || !eng->vaeBuf1_256M_off128 || !eng->vaeStrip476 ||
-        !eng->vaeBufGNPartials || !eng->vaeBufSave2Rows || !eng->vaeBufDecIn) {
+    if (!eng->vaeBuf0_256M || !eng->vaeBuf0_128M || !eng->vaeBuf0_64M || !eng->vaeBuf0_16M ||
+        !eng->vaeBuf1_256M || !eng->vaeBuf1_128M || !eng->vaeBuf1_256M_off128 ||
+        !eng->vaeBuf2_128M || !eng->vaeBuf2_64M || !eng->vaeBuf3_64M ||
+        !eng->vaeMidNorm || !eng->vaeMidQKV || !eng->vaeMidQ || !eng->vaeMidK || !eng->vaeMidV || !eng->vaeMidOut ||
+        !eng->vaeUp1Strip || !eng->vaeStrip384 || !eng->vaeStrip420 || !eng->vaeStrip456 || !eng->vaeStrip476 ||
+        !eng->vaeResStripA || !eng->vaeResStripB || !eng->vaeResStripC ||
+        !eng->vaeBufGNPartials || !eng->vaeBufGNMean || !eng->vaeBufGNInvStd ||
+        !eng->vaeBufGNMean2 || !eng->vaeBufGNInvStd2 || !eng->vaeBufSave2Rows || !eng->vaeBufDecIn) {
         if (outError) {
             *outError = [NSError errorWithDomain:@"UpcelloVAE" code:5
-                                        userInfo:@{NSLocalizedDescriptionKey: @"Failed sub-allocating VAE placement heap buffers."}];
+                                        userInfo:@{NSLocalizedDescriptionKey: @"Failed sub-allocating VAE placement heap or auxiliary buffers."}];
         }
         return false;
     }
 
     // 4. Pre-register EVERY MTLTensor view used by VAE Encoder & Decoder (immutable arenaResidencySet!)
     auto pre4D = [&](id<MTLBuffer> b, uint32_t C, uint32_t W, uint32_t H) -> bool {
-        if (!b) return true;
+        if (!b) return false;
         return getOrRegisterTensor4D(eng, b, C, W, H, outError) != nil;
     };
     auto pre2D = [&](id<MTLBuffer> b, uint32_t d0, uint32_t d1) -> bool {
-        if (!b) return true;
+        if (!b) return false;
         return getOrRegisterTensor2D(eng, b, d0, d1, outError) != nil;
     };
 
@@ -830,7 +935,7 @@ bool initVAE(
     if (!pre4D(eng->vaeBufDecIn, 16, 128, 128) ||
         !pre4D(eng->vaeBuf0_256M, 128, 1024, 1024) ||
         !pre4D(eng->vaeBuf1_256M, 128, 1024, 1024) ||
-        !pre4D(eng->vaeBuf2_256M_768, 128, 1024, 1024) ||
+        (eng->vaeBuf2_256M_768 != nil && !pre4D(eng->vaeBuf2_256M_768, 128, 1024, 1024)) ||
         !pre4D(eng->vaeBuf1_256M, 512, 512, 512) ||
         !pre4D(eng->vaeBuf0_128M, 256, 512, 512) ||
         !pre4D(eng->vaeBuf1_128M, 256, 512, 512) ||
@@ -889,6 +994,10 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
         copyErr(report.errorMessage, @"VAE not initialized.");
         return report;
     }
+    if (engine->poisonedByTimeout) {
+        copyErr(report.errorMessage, @"Metal 4.1 engine was retired after a GPU timeout; reload the model.");
+        return report;
+    }
 
     @autoreleasepool {
         report.tierId = engine->tierId;
@@ -905,6 +1014,10 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
         NSString *errText = nil;
 
         auto runCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
+            if (checkEngineCancelled(engine)) {
+                errText = @"Cancelled";
+                return false;
+            }
             engine->vaeParamCursor = 0u;
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
@@ -915,7 +1028,7 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
             [enc endEncoding];
             [engine->cmdBuf endCommandBuffer];
             double ms = 0.0;
-            if (!commitAndWaitSync(engine->queue, engine->cmdBuf, &ms, &errText)) return false;
+            if (!commitAndWaitEngine(engine, &ms, &errText)) return false;
             totalMs += ms;
             return true;
         };
@@ -980,6 +1093,7 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
             // down_blocks.1: 512x512x128 [256..320] -> 512x512x256 [0..128]
             encodeResnetShortcutFull(engine, enc, engine->vaeBuf2_128M, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeEnc.downRes[1][0], 512u, 512u);
             encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeEnc.downRes[1][1], 512u, 512u);
+            encodeBarrier(enc, true); // Aliasing transition: vaeBuf1_128M [128..256) -> vaeBuf3_64M [128..192)
 
             // down_blocks.1.downsamplers.0: 512x512x256 [0..128] -> 256x256x256 [128..160]
             encodeConv3x3(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf3_64M, nil, engine->vaeEnc.downSamplers[1],
@@ -1059,6 +1173,10 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
         copyErr(report.errorMessage, @"VAE not initialized.");
         return report;
     }
+    if (engine->poisonedByTimeout) {
+        copyErr(report.errorMessage, @"Metal 4.1 engine was retired after a GPU timeout; reload the model.");
+        return report;
+    }
 
     @autoreleasepool {
         report.tierId = engine->tierId;
@@ -1073,6 +1191,10 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
         if (zHrInNCHW != nullptr) {
             const NSUInteger decInBytes = 128u * 128u * 16u * sizeof(uint16_t);
             id<MTLBuffer> tmpStage = [engine->device newBufferWithLength:decInBytes options:MTLResourceStorageModeShared];
+            if (!tmpStage) {
+                copyErr(report.errorMessage, @"Failed allocating VAE Dec stage buffer.");
+                return report;
+            }
             uint16_t *dst = static_cast<uint16_t *>(tmpStage.contents);
             const float invScale = 1.0f / kVAEScalingFactor;
             for (uint32_t y = 0; y < 128u; ++y) {
@@ -1087,6 +1209,10 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             rd.initialCapacity = 2;
             NSError *rErr = nil;
             id<MTLResidencySet> tmpRS = [engine->device newResidencySetWithDescriptor:rd error:&rErr];
+            if (!tmpRS) {
+                copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec stage residency set failed: %@", rErr.localizedDescription]);
+                return report;
+            }
             [tmpRS addAllocation:tmpStage];
             [tmpRS commit];
             [engine->allocator reset];
@@ -1097,13 +1223,17 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             [enc copyFromBuffer:tmpStage sourceOffset:0 toBuffer:engine->vaeBufDecIn destinationOffset:0 size:decInBytes];
             [enc endEncoding];
             [engine->cmdBuf endCommandBuffer];
-            if (!commitAndWaitSync(engine->queue, engine->cmdBuf, nullptr, &errText)) {
+            if (!commitAndWaitEngine(engine, nullptr, &errText, tmpRS)) {
                 copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec stage upload failed: %@", errText]);
                 return report;
             }
         }
 
         auto runCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
+            if (checkEngineCancelled(engine)) {
+                errText = @"Cancelled";
+                return false;
+            }
             engine->vaeParamCursor = 0u;
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
@@ -1114,7 +1244,7 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             [enc endEncoding];
             [engine->cmdBuf endCommandBuffer];
             double ms = 0.0;
-            if (!commitAndWaitSync(engine->queue, engine->cmdBuf, &ms, &errText)) return false;
+            if (!commitAndWaitEngine(engine, &ms, &errText)) return false;
             totalMs += ms;
             return true;
         };
@@ -1168,6 +1298,7 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
 
             // up_blocks.2: res0 (512->256) [256..512] -> [0..128], then res1..2 (256->256) at [0..128]
             encodeResnetShortcutFull(engine, enc, engine->vaeBuf1_256M, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeDec.upRes[2][0], 512u, 512u);
+            encodeBarrier(enc, true); // Aliasing transition: vaeBuf1_256M [256..512) -> vaeBuf2_128M [256..384)
             encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeDec.upRes[2][1], 512u, 512u);
             encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeDec.upRes[2][2], 512u, 512u);
             encodeBarrier(enc, true);
@@ -1343,6 +1474,10 @@ UpcelloEngineRunReport upcello_engine_run_full_tile(
     UpcelloEngineRunReport report{};
     if (!engine || !engine->hasVAE) {
         copyErr(report.errorMessage, @"Engine/VAE not initialized.");
+        return report;
+    }
+    if (engine->poisonedByTimeout) {
+        copyErr(report.errorMessage, @"Metal 4.1 engine was retired after a GPU timeout; reload the model.");
         return report;
     }
 

@@ -49,7 +49,7 @@ Upcello preserves **100% of Vocello and Agello's byte-identical dark surface ram
 Because `Kandinsky-ImageSR-2.0` is a 1-step deterministic Rectified Flow model, Upcello omits fake sampling steps, CFG, and seed knobs:
 
 - **Scale (`2×` | `4×`):** Sliding matched-geometry capsule updating live output dimensions & tile count.
-- **Creativity Detent Dial (`0..8`):** Tactile ruler mapped 1-to-1 to the 19 baked timesteps (`0` Faithful → `4` Balanced default → `8` Reimagined) with Taptic Engine clicks on every stop and stronger detents at `0 / 4 / 8`.
+- **Creativity Detent Dial (`0..8`):** Tactile ruler mapped 1-to-1 to the 26 baked timesteps (`×1`, `×2`, `×4`; `0` Faithful → `4` Balanced default → `8` Reimagined) with Taptic Engine clicks on every stop and stronger detents at `0 / 4 / 8`.
 - **1-Tile Preview Crop (`P`):** Runs a single `1024 × 1024` output tile over a user-positioned reticle (`~1–4 s` on M5 Macs, `~8–12 s` on A19 Pro iPhone) to compare Creativity stops interactively before committing to a 25- or 121-tile run.
 - **Pre-Flight Dimension/Tile/ETA Ribbon:** Displays exact pixel geometry, tile count, hardware-calibrated ETA (e.g., `1024 × 1024 → 4096 × 4096 · 25 tiles · ~25 s` on M5 Max / `~1m 40s` on M5 Base), and non-blocking `MAX_OUTPUT_SIDE = 8192` guard banner.
 - **Zero-Copy 120 Hz `CAMetalLayer` Viewport (5 Inspection Modes):**

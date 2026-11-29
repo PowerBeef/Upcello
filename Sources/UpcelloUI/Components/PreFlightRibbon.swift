@@ -75,7 +75,8 @@ public struct PreFlightRibbon: View {
             }
             if hasGainMap {
                 badge("HDR Gain Map", tint: UpcelloTheme.Brand.gold)
-            } else if let cs = colorSpaceLabel, !cs.isEmpty {
+            }
+            if let cs = colorSpaceLabel, !cs.isEmpty {
                 badge(cs, tint: UpcelloTheme.Brand.silver)
             }
         }

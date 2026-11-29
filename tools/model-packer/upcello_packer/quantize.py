@@ -84,8 +84,12 @@ def compute_smoothquant_scale(
     When `act_absmax` is not provided, returns identity ones `[K]`.
     """
     k = weight.shape[1]
+    if not torch.isfinite(weight).all():
+        raise ValueError("Non-finite values in weight tensor passed to compute_smoothquant_scale")
     if act_absmax is None:
         return torch.ones(k, dtype=torch.float32)
+    if not torch.isfinite(act_absmax).all():
+        raise ValueError("Non-finite values in act_absmax passed to compute_smoothquant_scale")
     w_max = weight.detach().float().abs().amax(dim=0).clamp(min=1e-5)
     a_max = act_absmax.detach().float().abs().clamp(min=1e-5)
     s = (a_max.pow(alpha) / w_max.pow(1.0 - alpha)).clamp(min=1e-3, max=1e3)
@@ -99,6 +103,8 @@ def quantize_w8a8_per_channel(
 ) -> QuantizedW8A8:
     """Symmetric per-output-channel int8 quantization (`[-127, 127]`) for W8A8."""
     w = weight.detach().to(dtype=torch.float32, device="cpu")
+    if not torch.isfinite(w).all():
+        raise ValueError("Non-finite values in weight tensor passed to quantize_w8a8_per_channel")
     smooth = compute_smoothquant_scale(w, act_absmax, alpha=smooth_alpha)
     w_smooth = w * smooth[None, :]
     row_max = w_smooth.abs().amax(dim=1).clamp(min=1e-8)
@@ -128,26 +134,26 @@ def _quantize_w4_given_alpha(
     """
     scaled = w_groups / alpha[:, None, None]
     g_max = scaled.abs().amax(dim=-1).clamp(min=2.0 ** -126)  # [N, G]
-    e_ceil = torch.ceil(torch.log2(g_max / 7.0)).clamp(-126.0, 127.0)
+    e_ceil = torch.ceil(torch.log2(g_max / 7.0)).clamp(-126.0, 125.0)
 
-    best_err = torch.full_like(e_ceil, float("inf"))
+    best_err = torch.full(e_ceil.shape, float("inf"), dtype=torch.float64, device=e_ceil.device)
     best_e = e_ceil
     best_q = torch.zeros_like(w_groups, dtype=torch.int8)
     best_recon = torch.zeros_like(w_groups)
 
     for delta in (0.0, -1.0, -2.0):
-        e = (e_ceil + delta).clamp(-126.0, 127.0)
+        e = (e_ceil + delta).clamp(-126.0, 125.0)
         pow2 = torch.ldexp(torch.ones_like(e), e.to(torch.int32))
         q = torch.round(scaled / pow2[:, :, None]).clamp(-8.0, 7.0)
         recon = (q * pow2[:, :, None]) * alpha[:, None, None]
-        err = (w_groups - recon).pow(2).mean(dim=-1)
+        err = (w_groups.double() - recon.double()).pow(2).mean(dim=-1)
         better = err < best_err
         best_err = torch.where(better, err, best_err)
         best_e = torch.where(better, e, best_e)
         best_q = torch.where(better[:, :, None], q.to(torch.int8), best_q)
         best_recon = torch.where(better[:, :, None], recon, best_recon)
 
-    ue8m0 = (best_e + 127.0).to(torch.uint8)
+    ue8m0 = (best_e + 127.0).clamp(1.0, 254.0).to(torch.uint8)
     return best_q, ue8m0, best_recon
 
 
@@ -208,8 +214,8 @@ def dequantize_w4_dual_scale(q: QuantizedW4DualScale) -> torch.Tensor:
 
 def fwht_block(x: torch.Tensor, block_size: int = 128) -> torch.Tensor:
     """Normalized Walsh-Hadamard transform along last dim in blocks of `block_size` (power of 2)."""
-    if (block_size & (block_size - 1)) != 0 or x.shape[-1] % block_size != 0:
-        raise ValueError(f"FWHT requires power-of-2 block_size dividing last dim; got {block_size} vs {x.shape}")
+    if block_size <= 0 or (block_size & (block_size - 1)) != 0 or x.shape[-1] % block_size != 0:
+        raise ValueError(f"FWHT requires positive power-of-2 block_size dividing last dim; got {block_size} vs {x.shape}")
     orig_shape = x.shape
     h = x.to(torch.float32).reshape(-1, block_size)
     step = 1

@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import UpcelloEngine
 
@@ -78,5 +79,113 @@ struct UpcelloRuntimeTests {
         #expect(report.erfGeluExact)
         #expect(report.w8a8BenchTOPS > 10.0, "Expected >10 TOPS W8A8 on Apple10+, got \(report.w8a8BenchTOPS)")
         #expect(report.w4a16BenchTFLOPS > 4.0, "Expected >4 TFLOPS W4A16 on Apple10+, got \(report.w4a16BenchTFLOPS)")
+    }
+
+    @Test("Corrupted and out-of-bounds UPCM headers are rejected safely without crash")
+    func malformedUPCMHeadersRejectedSafely() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upcello-upcm-fuzz-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        func makeHeader(
+            totalBytes: UInt64,
+            manifestOffset: UInt64,
+            manifestLength: UInt64,
+            chunkSize: UInt32 = 4_194_304,
+            chunkCount: UInt32 = 1,
+            chunkTableOffset: UInt64 = 64,
+            payloadStartOffset: UInt64 = 16_384
+        ) -> Data {
+            var data = Data(count: Int(max(64, min(totalBytes, 32_768))))
+            let magic: [UInt8] = [0x55, 0x50, 0x43, 0x4D, 0, 0, 0, 1]
+            data.replaceSubrange(0..<8, with: magic)
+            func put32(_ off: Int, _ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { raw in
+                    unsafe data.replaceSubrange(off..<(off + 4), with: raw)
+                }
+            }
+            func put64(_ off: Int, _ v: UInt64) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { raw in
+                    unsafe data.replaceSubrange(off..<(off + 8), with: raw)
+                }
+            }
+            put32(8, 1) // formatVersion
+            put32(12, 1) // tierId
+            put64(16, totalBytes)
+            put64(24, manifestOffset)
+            put64(32, manifestLength)
+            put32(40, chunkSize)
+            put32(44, chunkCount)
+            put64(48, chunkTableOffset)
+            put64(56, payloadStartOffset)
+            return data
+        }
+
+        // Case 1: OOB manifestOffset (huge pointer offset)
+        let oobManifestURL = tmpDir.appendingPathComponent("oob-manifest.upcello")
+        try makeHeader(
+            totalBytes: 32_768,
+            manifestOffset: 0x0000_7FFF_FFFF_FFFF,
+            manifestLength: 64
+        ).write(to: oobManifestURL)
+
+        // Case 2: chunkCount == 0 SHA-256 verification bypass attempt
+        let zeroChunksURL = tmpDir.appendingPathComponent("zero-chunks.upcello")
+        try makeHeader(
+            totalBytes: 32_768,
+            manifestOffset: 128,
+            manifestLength: 64,
+            chunkCount: 0
+        ).write(to: zeroChunksURL)
+
+        // Case 3: payloadStartOffset > fileSize (unsigned underflow check)
+        let underflowURL = tmpDir.appendingPathComponent("payload-underflow.upcello")
+        try makeHeader(
+            totalBytes: 16_384,
+            manifestOffset: 128,
+            manifestLength: 64,
+            payloadStartOffset: 65_536
+        ).write(to: underflowURL)
+
+        let engine = UpcelloInferenceEngine()
+        for url in [oobManifestURL, zeroChunksURL, underflowURL] {
+            var inspectThrew = false
+            do {
+                _ = try UPCMModelContainer.inspect(at: url, verifyChunkChecksums: true)
+            } catch {
+                inspectThrew = true
+            }
+            #expect(inspectThrew, "UPCMModelContainer.inspect should reject \(url.lastPathComponent)")
+
+            var loadThrew = false
+            do {
+                _ = try await engine.loadModel(at: url, activationHeapMiB: 512)
+            } catch {
+                loadThrew = true
+            }
+            #expect(loadThrew, "UpcelloInferenceEngine.loadModel should reject \(url.lastPathComponent)")
+        }
+    }
+
+    @Test("upscaleRGBImage rejects >8192 output dimensions before allocating output buffer")
+    func preCapRejectsOversizedOutput() async {
+        let engine = UpcelloInferenceEngine()
+        let dummy = [Float](repeating: 0, count: 12)
+        var rejected = false
+        do {
+            _ = try await engine.upscaleRGBImage(
+                srcRGBHWC: dummy,
+                srcWidth: 4096,
+                srcHeight: 4096,
+                scale: .x4,
+                creativity: .balanced
+            )
+        } catch {
+            rejected = true
+        }
+        #expect(rejected)
     }
 }

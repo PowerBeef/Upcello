@@ -149,8 +149,8 @@ fragment float4 upcello_darkroom_fs(
         ? beforeTex.sample(nearestSampler, imgUV)
         : sample_keys_bicubic(beforeTex, imgUV, float2(u.beforeTexWidth, u.beforeTexHeight));
 
-    // Composite premultiplied/straight alpha cleanly over neutral matte surround
-    float3 beforeOut = mix(bg.rgb, beforeCol.rgb, beforeCol.a);
+    // Porter-Duff source-over composite for premultiplied textures over opaque neutral matte surround
+    float3 beforeOut = clamp(beforeCol.rgb, 0.0f, beforeCol.a) + bg.rgb * (1.0f - beforeCol.a);
 
     if (u.hasAfterTexture == 0 || u.showOriginalOnly != 0) {
         return float4(beforeOut, 1.0f);
@@ -168,10 +168,12 @@ fragment float4 upcello_darkroom_fs(
             return float4(beforeOut, 1.0f);
         }
         float4 afterCol = afterTex.sample(linearSampler, rel);
-        return float4(mix(bg.rgb, afterCol.rgb, afterCol.a), 1.0f);
+        float3 afterOut = clamp(afterCol.rgb, 0.0f, afterCol.a) + bg.rgb * (1.0f - afterCol.a);
+        return float4(afterOut, 1.0f);
     } else {
         float4 afterCol = afterTex.sample(linearSampler, imgUV);
-        return float4(mix(bg.rgb, afterCol.rgb, afterCol.a), 1.0f);
+        float3 afterOut = clamp(afterCol.rgb, 0.0f, afterCol.a) + bg.rgb * (1.0f - afterCol.a);
+        return float4(afterOut, 1.0f);
     }
 }
 """
@@ -252,7 +254,6 @@ public struct MetalDarkroomSurface: PlatformViewRepresentable {
         #if os(macOS)
         view.colorspace = CGColorSpace(name: CGColorSpace.displayP3)
         if let metalLayer = view.layer as? CAMetalLayer {
-            metalLayer.wantsExtendedDynamicRangeContent = true
             metalLayer.colorspace = CGColorSpace(name: CGColorSpace.displayP3)
         }
         #else
@@ -290,8 +291,8 @@ public final class DarkroomMetalCoordinator: NSObject, MTKViewDelegate {
     private var pipelineState: MTLRenderPipelineState?
     private var textureLoader: MTKTextureLoader?
 
-    private var beforeImageID: ObjectIdentifier?
-    private var afterImageID: ObjectIdentifier?
+    private var cachedBeforeImage: CGImage?
+    private var cachedAfterImage: CGImage?
     private var beforeTexture: MTLTexture?
     private var afterTexture: MTLTexture?
 
@@ -327,14 +328,12 @@ public final class DarkroomMetalCoordinator: NSObject, MTKViewDelegate {
     }
 
     func updateTextures(before: CGImage?, after: CGImage?) {
-        let nextBeforeID = before.map { ObjectIdentifier($0) }
-        if nextBeforeID != beforeImageID {
-            beforeImageID = nextBeforeID
+        if before !== cachedBeforeImage {
+            cachedBeforeImage = before
             beforeTexture = before.flatMap { loadDisplayP3Texture(from: $0) }
         }
-        let nextAfterID = after.map { ObjectIdentifier($0) }
-        if nextAfterID != afterImageID {
-            afterImageID = nextAfterID
+        if after !== cachedAfterImage {
+            cachedAfterImage = after
             afterTexture = after.flatMap { loadDisplayP3Texture(from: $0) }
         }
     }
@@ -346,16 +345,18 @@ public final class DarkroomMetalCoordinator: NSObject, MTKViewDelegate {
             .textureUsage: MTLTextureUsage.shaderRead.rawValue,
             .textureStorageMode: MTLStorageMode.private.rawValue,
         ]
-        // Convert to Display P3 8-bit RGBA if source is CMYK/grayscale/unusual format so colors stay exact.
+        // Convert to Display P3 8-bit premultiplied RGBA if source is non-P3, non-8-bit, or non-premultiplied.
         let prepared = Self.normalizeToDisplayP3IfNeeded(cgImage)
         return try? loader.newTexture(cgImage: prepared, options: options)
     }
 
     private static func normalizeToDisplayP3IfNeeded(_ image: CGImage) -> CGImage {
+        let isPremultOrOpaque = (image.alphaInfo == .premultipliedLast || image.alphaInfo == .noneSkipLast)
         if let cs = image.colorSpace,
            cs.name == CGColorSpace.displayP3,
            image.bitsPerComponent == 8,
-           image.bitsPerPixel == 32 {
+           image.bitsPerPixel == 32,
+           isPremultOrOpaque {
             return image
         }
         let w = image.width
@@ -461,6 +462,7 @@ public struct DarkroomCanvasView: View {
     public let activeTileMs: Double?
     public let scaleFactor: Int
 
+    @Environment(\.displayScale) private var displayScale
     @State private var panGestureBaseline: CGSize?
     @State private var zoomGestureBaseline: CGFloat?
     @State private var reticleDragBaseline: CGPoint?
@@ -498,10 +500,18 @@ public struct DarkroomCanvasView: View {
 
         GeometryReader { geo in
             let vpSize = geo.size
-            let imgSize = CGSize(
-                width: CGFloat(afterImage?.width ?? beforeImage?.width ?? 1),
-                height: CGFloat(afterImage?.height ?? beforeImage?.height ?? 1)
-            )
+            let effectiveOutputSize: CGSize = {
+                if let plan = tilePlan {
+                    return CGSize(width: CGFloat(plan.outputSize.width), height: CGFloat(plan.outputSize.height))
+                }
+                if !isPreviewOverlay, let after = afterImage {
+                    return CGSize(width: CGFloat(after.width), height: CGFloat(after.height))
+                }
+                return CGSize(
+                    width: CGFloat((beforeImage?.width ?? 1) * max(1, scaleFactor)),
+                    height: CGFloat((beforeImage?.height ?? 1) * max(1, scaleFactor))
+                )
+            }()
             let beforePixelSize = CGSize(
                 width: CGFloat(beforeImage?.width ?? 1),
                 height: CGFloat(beforeImage?.height ?? 1)
@@ -559,7 +569,7 @@ public struct DarkroomCanvasView: View {
 
                         Spacer()
 
-                        inspectionHUD(viewportSize: vpSize, outputPixelSize: imgSize)
+                        inspectionHUD(viewportSize: vpSize, outputPixelSize: effectiveOutputSize)
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 12)
@@ -578,12 +588,22 @@ public struct DarkroomCanvasView: View {
                         }
                         Spacer()
                         if state.zoomScale > 1.25 {
-                            miniMapNavigator(imageSize: beforePixelSize)
+                            miniMapNavigator(viewportSize: vpSize, imageSize: beforePixelSize)
                         }
                     }
                     .padding(.horizontal, 16)
                     .padding(.bottom, 16)
                 }
+            }
+            .onAppear {
+                state.lastViewportPointSize = vpSize
+                state.lastBackingScaleFactor = displayScale
+            }
+            .onChange(of: vpSize) { _, newSize in
+                state.lastViewportPointSize = newSize
+            }
+            .onChange(of: displayScale) { _, newScale in
+                state.lastBackingScaleFactor = newScale
             }
         }
     }
@@ -611,7 +631,8 @@ public struct DarkroomCanvasView: View {
     }
 
     private func splitCurtainOverlay(viewportSize: CGSize) -> some View {
-        let x = max(24, min(viewportSize.width - 24, viewportSize.width * state.wipePosition))
+        let clampedPos = min(max(state.wipePosition, 0.03), 0.97)
+        let x = viewportSize.width * clampedPos
 
         return ZStack {
             Rectangle()
@@ -655,39 +676,38 @@ public struct DarkroomCanvasView: View {
     }
 
     private func tileGridOverlay(plan: TileGridPlan, imageFrame: CGRect) -> some View {
-        let cols = max(1, plan.columns)
-        let rows = max(1, plan.rows)
         let activeIdx = isProcessing ? min(completedTiles, max(0, plan.totalTiles - 1)) : -1
+        let workW = CGFloat(max(1, plan.workingInputSize.width))
+        let workH = CGFloat(max(1, plan.workingInputSize.height))
+        let lqTileSide = CGFloat(max(1, TileGridPlanner.hrTileSize / max(1, plan.scale)))
 
         return Canvas { context, _ in
-            let tileW = imageFrame.width / CGFloat(cols)
-            let tileH = imageFrame.height / CGFloat(rows)
-
-            for r in 0..<rows {
-                for c in 0..<cols {
-                    let idx = r * cols + c
-                    let rect = CGRect(
-                        x: imageFrame.minX + CGFloat(c) * tileW,
-                        y: imageFrame.minY + CGFloat(r) * tileH,
-                        width: tileW,
-                        height: tileH
+            for tile in plan.tiles {
+                let x0 = CGFloat(tile.lqOriginX) / workW
+                let y0 = CGFloat(tile.lqOriginY) / workH
+                let x1 = min(1.0, CGFloat(tile.lqOriginX) / workW + lqTileSide / workW)
+                let y1 = min(1.0, CGFloat(tile.lqOriginY) / workH + lqTileSide / workH)
+                let rect = CGRect(
+                    x: imageFrame.minX + x0 * imageFrame.width,
+                    y: imageFrame.minY + y0 * imageFrame.height,
+                    width: max(2, (x1 - x0) * imageFrame.width),
+                    height: max(2, (y1 - y0) * imageFrame.height)
+                )
+                if tile.index == activeIdx {
+                    context.stroke(
+                        Path(rect.insetBy(dx: 1, dy: 1)),
+                        with: .color(UpcelloTheme.Brand.gold),
+                        lineWidth: 2.0
                     )
-                    if idx == activeIdx {
-                        context.stroke(
-                            Path(rect.insetBy(dx: 1, dy: 1)),
-                            with: .color(UpcelloTheme.Brand.gold),
-                            lineWidth: 2.0
-                        )
-                        context.fill(
-                            Path(rect.insetBy(dx: 1, dy: 1)),
-                            with: .color(UpcelloTheme.Brand.gold.opacity(0.08))
-                        )
-                    } else if state.showTileGrid {
-                        let strokeCol = (isProcessing && idx < completedTiles)
-                            ? UpcelloTheme.Brand.prism.opacity(0.35)
-                            : UpcelloTheme.Brand.silver.opacity(0.26)
-                        context.stroke(Path(rect), with: .color(strokeCol), lineWidth: 0.75)
-                    }
+                    context.fill(
+                        Path(rect.insetBy(dx: 1, dy: 1)),
+                        with: .color(UpcelloTheme.Brand.gold.opacity(0.08))
+                    )
+                } else if state.showTileGrid {
+                    let strokeCol = (isProcessing && tile.index < completedTiles)
+                        ? UpcelloTheme.Brand.prism.opacity(0.35)
+                        : UpcelloTheme.Brand.silver.opacity(0.28)
+                    context.stroke(Path(rect), with: .color(strokeCol), lineWidth: 0.75)
                 }
             }
         }
@@ -745,12 +765,11 @@ public struct DarkroomCanvasView: View {
             ForEach(ViewportZoomPreset.allCases, id: \.self) { preset in
                 let active = (state.zoomPreset == preset)
                 Button {
-                    let scale = Self.displayBackingScaleFactor()
                     state.applyZoomPreset(
                         preset,
                         imagePixelSize: outputPixelSize,
                         viewportPointSize: viewportSize,
-                        backingScaleFactor: scale
+                        backingScaleFactor: displayScale
                     )
                 } label: {
                     Text(preset.rawValue)
@@ -797,6 +816,15 @@ public struct DarkroomCanvasView: View {
                 help: "Toggle Neutral Proofing Gray (#121214)"
             ) {
                 state.useProofingGraySurround.toggle()
+            }
+
+            hudIconToggle(
+                systemImage: state.baselineFilter == .nearest ? "square.grid.2x2.fill" : "square.grid.2x2",
+                active: state.baselineFilter == .nearest,
+                tint: UpcelloTheme.Brand.glacier,
+                help: "Baseline Filter: \(state.baselineFilter.rawValue) (Click to switch Bicubic / Nearest)"
+            ) {
+                state.baselineFilter = (state.baselineFilter == .bicubic) ? .nearest : .bicubic
             }
         }
         .padding(.horizontal, 6)
@@ -848,14 +876,19 @@ public struct DarkroomCanvasView: View {
         .overlay(Capsule(style: .continuous).strokeBorder(UpcelloTheme.Brand.gold.opacity(0.45), lineWidth: 0.85))
     }
 
-    private func miniMapNavigator(imageSize: CGSize) -> some View {
-        let aspect = max(0.35, min(2.8, imageSize.width / max(1, imageSize.height)))
-        let mapW: CGFloat = aspect >= 1 ? 104 : 104 * aspect
-        let mapH: CGFloat = aspect >= 1 ? 104 / aspect : 104
-        let boxW = mapW / state.zoomScale
-        let boxH = mapH / state.zoomScale
-        let cx = mapW * 0.5 - state.panOffset.width * mapW
-        let cy = mapH * 0.5 - state.panOffset.height * mapH
+    private func miniMapNavigator(viewportSize: CGSize, imageSize: CGSize) -> some View {
+        let imgAspect = max(0.05, imageSize.width / max(1, imageSize.height))
+        let vpAspect = max(0.05, viewportSize.width / max(1, viewportSize.height))
+        let scaleToImgX: CGFloat = (vpAspect > imgAspect) ? (vpAspect / imgAspect) : 1.0
+        let scaleToImgY: CGFloat = (vpAspect > imgAspect) ? 1.0 : (imgAspect / vpAspect)
+
+        let clampedAspect = max(0.35, min(2.8, imgAspect))
+        let mapW: CGFloat = clampedAspect >= 1 ? 104 : 104 * clampedAspect
+        let mapH: CGFloat = clampedAspect >= 1 ? 104 / clampedAspect : 104
+        let boxW = min(mapW, mapW * scaleToImgX / max(1.0, state.zoomScale))
+        let boxH = min(mapH, mapH * scaleToImgY / max(1.0, state.zoomScale))
+        let cx = mapW * (0.5 - state.panOffset.width * scaleToImgX)
+        let cy = mapH * (0.5 - state.panOffset.height * scaleToImgY)
 
         return ZStack {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -911,19 +944,13 @@ public struct DarkroomCanvasView: View {
                     zoomGestureBaseline = state.zoomScale
                 }
                 guard let base = zoomGestureBaseline else { return }
-                state.zoomScale = min(max(base * value.magnification, 1.0), 16.0)
+                let nextZoom = min(max(base * value.magnification, 1.0), 16.0)
+                state.zoomScale = nextZoom
+                state.zoomPreset = (nextZoom <= 1.01) ? .fit : nil
                 state.clampPan()
             }
             .onEnded { _ in
                 zoomGestureBaseline = nil
             }
-    }
-
-    private static func displayBackingScaleFactor() -> CGFloat {
-        #if os(macOS)
-        return NSScreen.main?.backingScaleFactor ?? 2.0
-        #else
-        return 3.0
-        #endif
     }
 }

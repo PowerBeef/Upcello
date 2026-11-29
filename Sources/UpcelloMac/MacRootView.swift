@@ -20,9 +20,6 @@ struct MacRootView: View {
         .task {
             await store.onLaunch()
         }
-        .onOpenURL { url in
-            store.loadImage(from: url)
-        }
     }
 
     private var workstationSplitView: some View {

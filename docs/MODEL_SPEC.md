@@ -11,15 +11,15 @@
 
 `kandinskylab/Kandinsky-ImageSR-2.0` is **not** a multi-step text-conditioned diffusion pipeline. It is a **deterministic, single-step (1-NFE) Rectified Flow super-resolution model** operating on fixed `1024 × 1024` pixel tiles (`128 × 128 × 16` FLUX.1 VAE latents → `64 × 64 = 4,096` visual tokens), with one set of weights serving both `×2` and `×4` upscaling.
 
-1. **Offline AdaLN Pre-Baking Saves `2.316 GB` & `596M` Params with `0.000000` Error:**
-   The raw HF transformer checkpoint is **4,529,059,392 params (`10.250 GB`)**, of which **596,044,288 params (`2.384 GB`)** are FP32 AdaLN modulation layers (including `196.99M` params / `788 MB` of *dead* cross-attention modulation weights). Because the model strictly accepts **19 fixed `baked_timesteps`**, pre-evaluating all 50 `visual_modulation` layers + `out_layer.modulation` + `xattn_bias_table` offline collapses `2.384 GB` into a **`68.49 MB` FP32 lookup table** (`50 × [19, 7, 2560]` + `[19, 2, 2560]`), cutting active visual DiT weights to **3.933B BF16 params**:
-   - **Reference BF16 (Pre-baked, Lossless):** **`8.102 GB`** (`7.546 GiB`, down from `10.418 GB`)
-   - **Studio W8A8 (`int8` per-channel):** **`4.178 GB`** (`3.891 GiB`)
-   - **Compact Mixed (Blocks `0..2, 47..49` W8A8 + `3..46` Dual-Scale W4):** **`2.556 GB`** (`2.381 GiB`)
+1. **Offline AdaLN Pre-Baking Saves `2.29 GB` & `596M` Params with `0.000000` Error:**
+   The raw HF transformer checkpoint is **4,529,059,392 params (`10.250 GB`)**, of which **596,044,288 params (`2.384 GB`)** are FP32 AdaLN modulation layers (including `196.99M` params / `788 MB` of *dead* cross-attention modulation weights). Because the model strictly accepts **26 fixed `baked_timesteps`** (`×1`, `×2`, `×4`), pre-evaluating all 50 `visual_modulation` layers + `out_layer.modulation` + `xattn_bias_table` offline collapses `2.384 GB` into a **`93.72 MB` (`89.38 MiB`) FP32 lookup table** (`50 × [26, 7, 2560]` + `[26, 2, 2560]`), cutting active visual DiT weights to **3.933B BF16 params**:
+   - **Reference BF16 (Pre-baked, Lossless):** **`8.13 GB`** (`7.57 GiB`, down from `10.42 GB`)
+   - **Studio W8A8 (`int8` per-channel, SmoothQuant):** **`4.20 GB`** (`3.91 GiB`)
+   - **Compact Hybrid (All 50 Attn + Boundary FFNs `0..2, 47..49` W8A8; Bulk FFNs `3..46` FWHT-128 Clip-W4A8):** **`3.05 GB`** (`2.84 GiB`)
 2. **True One-Step Rectified Flow Update (No CFG, No Noise):**
    Each tile executes **1** VAE Encode → **1** 50-block DiT forward pass → `z_hr = z_lq - t · v_θ(z_lq, t)` → **1** VAE Decode. `upscale_factor` (`2` vs `4`) never enters the DiT; it selects input crop (`512` vs `256` px before bicubic resize to `1024²`) and timestep `t`.
 3. **Zero-Text Cross-Attention Is a Single FP32 Vector Addition per Block:**
-   With 4 identical zero text tokens, `V` is identical across all 4 positions so `softmax(QK^T)V` is invariant to `Q`. All 50 cross-attention layers collapse mathematically to `x = (x.float() + xattn_bias_table[t_idx]).to(BF16)` (`[19, 2560]` FP32 per block).
+   With 4 identical zero text tokens, `V` is identical across all 4 positions so `softmax(QK^T)V` is invariant to `Q`. All 50 cross-attention layers collapse mathematically to `x = (x.float() + xattn_bias_table[t_idx]).to(BF16)` (`[26, 2560]` FP32 per block).
 4. **FLUX.1 VAE `shift_factor` (`0.1159`) Is IGNORED:**
    Although `vae/config.json` inherits `"shift_factor": 0.1159` from `FLUX.1-schnell`, `KandinskyImageSRPipeline` strictly uses **`scaling_factor = 0.3611` only** (`z_lq = mode * 0.3611`, `dec_in = corrected / 0.3611`). Prune dead `logvar` channels `16..31` of `encoder.conv_out` offline.
 5. **Asymmetric Patchify vs. Unpatchify Channel Order:**
@@ -53,9 +53,9 @@
 
 ### 2.2 Per-Block Tensor Inventory & Pre-Baked Tables
 
-- **Offline Pre-Baked FP32 Tables (`68.49 MB` total, replacing `2,374.41 MB` of modulation weights with `0.000000` error):**
-  - `block_cond_table[50][19, 7, 2560]` FP32 (`64.94 MiB`): `[sa_shift, sa_scale + 1.0, sa_gate, xattn_bias, ff_shift, ff_scale + 1.0, ff_gate]`
-  - `out_cond_table[19, 2, 2560]` FP32 (`0.37 MiB`): `[out_shift, out_scale + 1.0]`
+- **Offline Pre-Baked FP32 Tables (`93.72 MB` total, replacing `2,384 MB` of modulation weights with `0.000000` error):**
+  - `block_cond_table[50][26, 7, 2560]` FP32 (`88.87 MiB`): `[sa_shift, sa_scale + 1.0, sa_gate, xattn_bias, ff_shift, ff_scale + 1.0, ff_gate]`
+  - `out_cond_table[26, 2, 2560]` FP32 (`0.51 MiB`): `[out_shift, out_scale + 1.0]`
 - **Active Visual Weights per Block (`i = 0..49`, `78.65M` params/block):**
   - `to_query`, `to_key`, `to_value`: `[2560, 2560]` + bias `[2560]` (offline-fused into `[7680, 2560]` + `[7680]` bias)
   - `query_norm.weight`, `key_norm.weight`: `[128]` BF16 (per-head FP32 RMSNorm with `eps = finfo(fp32).eps = 1.1920929e-7`)

@@ -34,19 +34,34 @@ public enum UpcelloImageFormat: String, Codable, Sendable, CaseIterable {
 public enum UpcelloImageIOError: Error, LocalizedError, Sendable {
     case cannotOpenSource(URL)
     case missingPrimaryImage(URL)
+    case rawDecodeFailed(URL)
+    case imageDimensionsUnsupported(width: Int, height: Int)
     case decodeContextFailed
     case encodeImageCreationFailed
     case encodeDestinationFailed(URL)
     case encodeFinalizeFailed(URL)
+    case thermalPauseRequired
 
     public var errorDescription: String? {
         switch self {
-        case .cannotOpenSource(let u): "Could not open image source at \(u.path)."
-        case .missingPrimaryImage(let u): "Image source at \(u.path) contains no readable image."
-        case .decodeContextFailed: "Failed creating floating-point CoreGraphics context for image decoding."
-        case .encodeImageCreationFailed: "Failed creating output CGImage from upscaled RGB buffer."
-        case .encodeDestinationFailed(let u): "Failed creating ImageIO destination at \(u.path)."
-        case .encodeFinalizeFailed(let u): "Failed finalizing ImageIO output file at \(u.path)."
+        case .cannotOpenSource(let u):
+            "Could not open image source at \(u.path)."
+        case .missingPrimaryImage(let u):
+            "Image source at \(u.path) contains no readable image."
+        case .rawDecodeFailed(let u):
+            "Failed decoding Camera RAW / DNG image at \(u.path) with CIRAWFilter."
+        case .imageDimensionsUnsupported(let w, let h):
+            "Image dimensions \(w)×\(h) exceed supported limits (max 32768 px per side, 256 MP)."
+        case .decodeContextFailed:
+            "Failed creating floating-point CoreGraphics context for image decoding."
+        case .encodeImageCreationFailed:
+            "Failed creating output CGImage from upscaled RGB buffer."
+        case .encodeDestinationFailed(let u):
+            "Failed creating ImageIO destination at \(u.path)."
+        case .encodeFinalizeFailed(let u):
+            "Failed finalizing ImageIO output file at \(u.path)."
+        case .thermalPauseRequired:
+            "Paused due to critical device temperature. Wait briefly for the device to cool down before resuming."
         }
     }
 }
@@ -62,21 +77,72 @@ public struct UpcelloGainMapData: @unchecked Sendable {
     public let auxiliaryType: CFString
     public let width: Int
     public let height: Int
-    public let plane: [Float] // [height * width] single-channel float32 in [0, 1]
+    public let channels: Int // 1 (grayscale luminance) or 3 (ISO 21496-1 RGB gain map)
+    public let plane: [Float] // [height * width * channels] float32 in [0, 1]
     public let metadata: CGImageMetadata?
+    public let colorSpace: CGColorSpace?
 
     public init(
         auxiliaryType: CFString,
         width: Int,
         height: Int,
+        channels: Int = 1,
         plane: [Float],
-        metadata: CGImageMetadata?
+        metadata: CGImageMetadata?,
+        colorSpace: CGColorSpace? = nil
     ) {
         self.auxiliaryType = auxiliaryType
         self.width = width
         self.height = height
+        self.channels = max(1, min(3, channels))
         self.plane = plane
         self.metadata = metadata
+        self.colorSpace = colorSpace
+    }
+}
+
+/// Lightweight metadata carrier separated from heavy pixel arrays so decoded source buffers
+/// can be released before 8K export encoding runs.
+public struct UpcelloSourceMetadata: Sendable {
+    public let width: Int
+    public let height: Int
+    public let originalBitDepth: Int
+    public let hasAlpha: Bool
+    public let colorSpaceICCData: Data?
+    public let colorSpaceName: String?
+    public let properties: UpcelloSendableProperties?
+
+    public init(
+        width: Int,
+        height: Int,
+        originalBitDepth: Int,
+        hasAlpha: Bool,
+        colorSpaceICCData: Data?,
+        colorSpaceName: String?,
+        properties: UpcelloSendableProperties?
+    ) {
+        self.width = width
+        self.height = height
+        self.originalBitDepth = originalBitDepth
+        self.hasAlpha = hasAlpha
+        self.colorSpaceICCData = colorSpaceICCData
+        self.colorSpaceName = colorSpaceName
+        self.properties = properties
+    }
+
+    public func resolvedColorSpace() -> CGColorSpace {
+        // Prefer canonical named CGColorSpaces first so Metal viewport hits zero-copy fast path.
+        if let name = colorSpaceName,
+           let cs = CGColorSpace(name: name as CFString),
+           cs.model == .rgb {
+            return cs
+        }
+        if let icc = colorSpaceICCData,
+           let cs = CGColorSpace(iccData: icc as CFData),
+           cs.model == .rgb {
+            return cs
+        }
+        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     }
 }
 
@@ -116,18 +182,20 @@ public struct UpcelloDecodedImage: Sendable {
         self.gainMap = gainMap
     }
 
+    public var metadata: UpcelloSourceMetadata {
+        UpcelloSourceMetadata(
+            width: width,
+            height: height,
+            originalBitDepth: originalBitDepth,
+            hasAlpha: hasAlpha,
+            colorSpaceICCData: colorSpaceICCData,
+            colorSpaceName: colorSpaceName,
+            properties: properties
+        )
+    }
+
     public func resolvedColorSpace() -> CGColorSpace {
-        if let icc = colorSpaceICCData,
-           let cs = CGColorSpace(iccData: icc as CFData),
-           cs.model == .rgb {
-            return cs
-        }
-        if let name = colorSpaceName,
-           let cs = CGColorSpace(name: name as CFString),
-           cs.model == .rgb {
-            return cs
-        }
-        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        metadata.resolvedColorSpace()
     }
 }
 
@@ -232,6 +300,9 @@ public struct UpcelloFileUpscaleSummary: Codable, Sendable {
 }
 
 public enum UpcelloImageIO {
+    public static let maxDecodeSide = 32_768
+    public static let maxDecodePixels = 268_435_456 // 256 MP sanity ceiling
+
     public static let supportedRAWExtensions: Set<String> = [
         "dng", "cr2", "cr3", "nef", "nrw", "arw", "raf", "orf", "rw2", "pef", "srw", "raw",
     ]
@@ -240,66 +311,108 @@ public enum UpcelloImageIO {
         "png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "webp", "bmp",
     ])
 
+    /// Fast header-only dimension probe via ImageIO (zero pixel allocation).
+    public static func probeDimensions(url: URL) -> PixelSize? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0 else {
+            return nil
+        }
+        let orientationRaw = (props[kCGImagePropertyOrientation] as? UInt32) ?? 1
+        let swapsAxes = (5...8).contains(orientationRaw)
+        return PixelSize(width: swapsAxes ? h : w, height: swapsAxes ? w : h)
+    }
+
     public static func decode(
         url: URL,
         colorManagement: ColorManagementMode = .wideGamutPreserve
     ) throws -> UpcelloDecodedImage {
         let ext = url.pathExtension.lowercased()
+        let source = CGImageSourceCreateWithURL(url as CFURL, nil)
         let rawProps: [CFString: Any]
-        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+        if let source {
             rawProps = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
         } else {
             rawProps = [:]
         }
 
+        // Reject oversized inputs before allocating pixel memory
+        if let rawW = rawProps[kCGImagePropertyPixelWidth] as? Int,
+           let rawH = rawProps[kCGImagePropertyPixelHeight] as? Int,
+           rawW > 0, rawH > 0 {
+            let (pix, ov) = rawW.multipliedReportingOverflow(by: rawH)
+            if ov || rawW > maxDecodeSide || rawH > maxDecodeSide || pix > maxDecodePixels {
+                throw UpcelloImageIOError.imageDimensionsUnsupported(width: rawW, height: rawH)
+            }
+        }
+
         // ProRAW / Camera RAW (DNG, CR3, NEF, ARW, RAF) via CIRAWFilter (16-bit Display P3 floating-point)
-        if supportedRAWExtensions.contains(ext),
-           let rawDecoded = tryDecodeRAW(url: url, rawProps: rawProps, colorManagement: colorManagement) {
+        if supportedRAWExtensions.contains(ext) {
+            guard let rawDecoded = tryDecodeRAW(url: url, source: source, rawProps: rawProps, colorManagement: colorManagement) else {
+                throw UpcelloImageIOError.rawDecodeFailed(url)
+            }
             return rawDecoded
         }
 
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+        guard let source else {
             throw UpcelloImageIOError.cannotOpenSource(url)
         }
         let orientationRaw = (rawProps[kCGImagePropertyOrientation] as? UInt32) ?? 1
 
+        // Avoid `kCGImageSourceShouldCacheImmediately: true` (triggers rdar://143602439 on 48-bpp 16-bit PNGs
+        // and duplicates 256–512 MiB of ImageIO cache RAM on large images).
         let decodeOptions: [CFString: Any] = [
-            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: false,
             kCGImageSourceShouldAllowFloat: true,
         ]
         guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary) else {
             throw UpcelloImageIOError.missingPrimaryImage(url)
         }
 
+        let swapsAxes = (5...8).contains(orientationRaw)
+        let uprightW = swapsAxes ? cgImage.height : cgImage.width
+        let uprightH = swapsAxes ? cgImage.width : cgImage.height
+        let (pixelCount, ovPixels) = uprightW.multipliedReportingOverflow(by: uprightH)
+        guard !ovPixels, uprightW > 0, uprightH > 0,
+              uprightW <= maxDecodeSide, uprightH <= maxDecodeSide,
+              pixelCount <= maxDecodePixels else {
+            throw UpcelloImageIOError.imageDimensionsUnsupported(width: uprightW, height: uprightH)
+        }
+
         let originalBitDepth = max(8, cgImage.bitsPerComponent)
 
-        // Wide-gamut preserve default vs strict sRGB reference mode
+        // Wide-gamut preserve default vs strict sRGB reference mode.
+        // Normalize non-sRGB-TRC profiles (Linear RGB, Adobe RGB gamma 2.2, ProPhoto gamma 1.8) into
+        // Display P3 (which uses the exact sRGB transfer curve expected by the FLUX VAE) while preserving
+        // wide gamut without clipping.
         let sourceCS: CGColorSpace
         if colorManagement == .sRGBReference {
             sourceCS = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         } else if let cs = cgImage.colorSpace, cs.model == .rgb {
-            sourceCS = cs
+            if cs.name == CGColorSpace.sRGB || cs.name == CGColorSpace.displayP3 {
+                sourceCS = cs
+            } else {
+                sourceCS = CGColorSpace(name: CGColorSpace.displayP3)
+                    ?? CGColorSpace(name: CGColorSpace.sRGB)
+                    ?? CGColorSpaceCreateDeviceRGB()
+            }
         } else {
             sourceCS = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         }
         let iccData = sourceCS.copyICCData() as Data?
         let csName = sourceCS.name as String?
 
-        // Determine upright dimensions after EXIF orientation transform (orientations 5..8 swap W/H)
-        let swapsAxes = (5...8).contains(orientationRaw)
-        let uprightW = swapsAxes ? cgImage.height : cgImage.width
-        let uprightH = swapsAxes ? cgImage.width : cgImage.height
-
-        let hasAlpha: Bool
+        let hasAlphaChannel: Bool
         switch cgImage.alphaInfo {
         case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
-            hasAlpha = true
+            hasAlphaChannel = true
         default:
-            hasAlpha = false
+            hasAlphaChannel = false
         }
 
-        // Render upright into FP32 RGBA inside the image's exact source CGColorSpace (zero gamut clipping!)
-        let pixelCount = uprightW * uprightH
+        // Render upright into FP32 RGBA inside the sRGB-TRC working CGColorSpace
         var rgba = [Float](repeating: 0, count: pixelCount * 4)
         let bitmapInfo = CGBitmapInfo(
             rawValue: CGBitmapInfo.floatComponents.rawValue
@@ -333,26 +446,36 @@ public enum UpcelloImageIO {
         }
         guard drew else { throw UpcelloImageIOError.decodeContextFailed }
 
-        // Unpremultiply alpha & split RGB [H, W, 3] + optional alpha [H, W]
+        // Unpremultiply alpha, lazily allocate alphaPlane only when any pixel is < 16-bit opaque (1 - 0.5/65535)
         var rgbHWC = [Float](repeating: 0, count: pixelCount * 3)
-        var alphaPlane: [Float]? = hasAlpha ? [Float](repeating: 1, count: pixelCount) : nil
-        var anyNonOpaqueAlpha = false
+        var alphaPlane: [Float]? = nil
+        let opaqueThreshold16: Float = 1.0 - (0.5 / 65535.0)
 
         for i in 0..<pixelCount {
             let s = i * 4
             let a = min(max(rgba[s + 3], 0.0), 1.0)
-            let invA: Float = (hasAlpha && a > 1e-5 && a < 0.99999) ? (1.0 / a) : 1.0
+            let invA: Float = (hasAlphaChannel && a > 1e-5 && a < 0.99999) ? (1.0 / a) : 1.0
             let d = i * 3
             rgbHWC[d + 0] = min(max(rgba[s + 0] * invA, 0.0), 1.0)
             rgbHWC[d + 1] = min(max(rgba[s + 1] * invA, 0.0), 1.0)
             rgbHWC[d + 2] = min(max(rgba[s + 2] * invA, 0.0), 1.0)
-            if hasAlpha {
-                alphaPlane?[i] = a
-                if a < 0.999 { anyNonOpaqueAlpha = true }
+            if hasAlphaChannel {
+                if alphaPlane != nil {
+                    alphaPlane![i] = a
+                } else if a < opaqueThreshold16 {
+                    var plane = [Float](repeating: 1.0, count: pixelCount)
+                    plane[i] = a
+                    alphaPlane = plane
+                }
             }
         }
-        if !anyNonOpaqueAlpha {
-            alphaPlane = nil
+        // Release RGBA staging immediately before alpha dilation / gain map extraction
+        rgba.removeAll(keepingCapacity: false)
+
+        // Dilate RGB colors outward into fully transparent pixels (`a <= 1e-5`) so bicubic resizing
+        // and VAE 3x3 convolutions never bleed dark halos across transparent cutout edges.
+        if let alpha = alphaPlane {
+            dilateTransparentRGBEdges(rgbHWC: &rgbHWC, alpha: alpha, width: uprightW, height: uprightH, passes: 6)
         }
 
         // Preserve ISO 21496-1 / HDR Gain Map auxiliary image if present
@@ -372,8 +495,104 @@ public enum UpcelloImageIO {
         )
     }
 
+    private static func dilateTransparentRGBEdges(
+        rgbHWC: inout [Float],
+        alpha: [Float],
+        width: Int,
+        height: Int,
+        passes: Int
+    ) {
+        let pixelCount = width * height
+        guard pixelCount > 0, passes > 0 else { return }
+
+        var valid = [UInt8](repeating: 0, count: pixelCount)
+        var anyInvalid = false
+        for i in 0..<pixelCount {
+            if alpha[i] > 1e-5 {
+                valid[i] = 1
+            } else {
+                anyInvalid = true
+            }
+        }
+        guard anyInvalid else { return }
+
+        // Seed initial frontier of transparent pixels directly adjacent to a valid pixel
+        var frontier: [Int] = []
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                let p = row + x
+                guard valid[p] == 0 else { continue }
+                if (x > 0 && valid[p - 1] == 1) ||
+                   (x + 1 < width && valid[p + 1] == 1) ||
+                   (y > 0 && valid[p - width] == 1) ||
+                   (y + 1 < height && valid[p + width] == 1) {
+                    frontier.append(p)
+                }
+            }
+        }
+
+        var nextFrontier: [Int] = []
+        var seen = valid // tracks pixels already queued or filled
+        for p in frontier { seen[p] = 1 }
+
+        for _ in 0..<passes {
+            if frontier.isEmpty { break }
+            nextFrontier.removeAll(keepingCapacity: true)
+            var filledValues: [(Int, Float, Float, Float)] = []
+            filledValues.reserveCapacity(frontier.count)
+
+            for p in frontier {
+                let x = p % width
+                let y = p / width
+                var r: Float = 0
+                var g: Float = 0
+                var b: Float = 0
+                var count: Float = 0
+
+                if x > 0 && valid[p - 1] == 1 {
+                    let s = (p - 1) * 3
+                    r += rgbHWC[s]; g += rgbHWC[s + 1]; b += rgbHWC[s + 2]; count += 1
+                }
+                if x + 1 < width && valid[p + 1] == 1 {
+                    let s = (p + 1) * 3
+                    r += rgbHWC[s]; g += rgbHWC[s + 1]; b += rgbHWC[s + 2]; count += 1
+                }
+                if y > 0 && valid[p - width] == 1 {
+                    let s = (p - width) * 3
+                    r += rgbHWC[s]; g += rgbHWC[s + 1]; b += rgbHWC[s + 2]; count += 1
+                }
+                if y + 1 < height && valid[p + width] == 1 {
+                    let s = (p + width) * 3
+                    r += rgbHWC[s]; g += rgbHWC[s + 1]; b += rgbHWC[s + 2]; count += 1
+                }
+                if count > 0 {
+                    let inv = 1.0 / count
+                    filledValues.append((p, r * inv, g * inv, b * inv))
+                }
+            }
+
+            for (p, r, g, b) in filledValues {
+                let d = p * 3
+                rgbHWC[d + 0] = r
+                rgbHWC[d + 1] = g
+                rgbHWC[d + 2] = b
+                valid[p] = 1
+
+                let x = p % width
+                let y = p / width
+                if x > 0 && seen[p - 1] == 0 { seen[p - 1] = 1; nextFrontier.append(p - 1) }
+                if x + 1 < width && seen[p + 1] == 0 { seen[p + 1] = 1; nextFrontier.append(p + 1) }
+                if y > 0 && seen[p - width] == 0 { seen[p - width] = 1; nextFrontier.append(p - width) }
+                if y + 1 < height && seen[p + width] == 0 { seen[p + width] = 1; nextFrontier.append(p + width) }
+            }
+            swap(&frontier, &nextFrontier)
+        }
+    }
+
     private static func tryDecodeRAW(
         url: URL,
+        source: CGImageSource?,
         rawProps: [CFString: Any],
         colorManagement: ColorManagementMode
     ) -> UpcelloDecodedImage? {
@@ -389,14 +608,18 @@ public enum UpcelloImageIO {
                 ?? CGColorSpace(name: CGColorSpace.sRGB)
                 ?? CGColorSpaceCreateDeviceRGB()
         }
+        let workingCS = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? targetCS
 
         let extent = ciImage.extent.integral
         let w = Int(extent.width)
         let h = Int(extent.height)
-        guard w > 0, h > 0 else { return nil }
+        let (pixelCount, ov) = w.multipliedReportingOverflow(by: h)
+        guard !ov, w > 0, h > 0, w <= maxDecodeSide, h <= maxDecodeSide, pixelCount <= maxDecodePixels else {
+            return nil
+        }
 
-        let ctx = CIContext(options: [.workingColorSpace: targetCS, .cacheIntermediates: false])
-        var rgba = [Float](repeating: 0, count: w * h * 4)
+        let ctx = CIContext(options: [.workingColorSpace: workingCS, .cacheIntermediates: false])
+        var rgba = [Float](repeating: 0, count: pixelCount * 4)
         rgba.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             unsafe ctx.render(
@@ -409,7 +632,6 @@ public enum UpcelloImageIO {
             )
         }
 
-        let pixelCount = w * h
         var rgbHWC = [Float](repeating: 0, count: pixelCount * 3)
         for i in 0..<pixelCount {
             let s = i * 4
@@ -418,6 +640,10 @@ public enum UpcelloImageIO {
             rgbHWC[d + 1] = min(max(rgba[s + 1], 0.0), 1.0)
             rgbHWC[d + 2] = min(max(rgba[s + 2], 0.0), 1.0)
         }
+        rgba.removeAll(keepingCapacity: false)
+
+        let orientationRaw = (rawProps[kCGImagePropertyOrientation] as? UInt32) ?? 1
+        let gainMap = source.flatMap { extractGainMap(from: $0, orientation: orientationRaw) }
 
         return UpcelloDecodedImage(
             width: w,
@@ -429,7 +655,7 @@ public enum UpcelloImageIO {
             colorSpaceICCData: targetCS.copyICCData() as Data?,
             colorSpaceName: targetCS.name as String?,
             properties: rawProps.isEmpty ? nil : UpcelloSendableProperties(rawProps),
-            gainMap: nil
+            gainMap: gainMap
         )
     }
 
@@ -447,74 +673,48 @@ public enum UpcelloImageIO {
         metadataPolicy: MetadataExportPolicy = .default,
         useParallelPNG: Bool = true
     ) throws {
-        let colorSpace: CGColorSpace = (metadataPolicy.colorManagement == .sRGBReference)
+        try encode(
+            rgbHWC: rgbHWC,
+            width: width,
+            height: height,
+            alphaPlane: alphaPlane,
+            metadata: source.metadata,
+            to: url,
+            format: format,
+            bitDepth: bitDepth,
+            jpegQuality: jpegQuality,
+            upscaledGainMap: upscaledGainMap,
+            metadataPolicy: metadataPolicy,
+            useParallelPNG: useParallelPNG
+        )
+    }
+
+    public static func encode(
+        rgbHWC: [Float],
+        width: Int,
+        height: Int,
+        alphaPlane: [Float]?,
+        metadata: UpcelloSourceMetadata,
+        to url: URL,
+        format: UpcelloImageFormat,
+        bitDepth: Int,
+        jpegQuality: Double = 0.95,
+        upscaledGainMap: UpcelloGainMapData? = nil,
+        metadataPolicy: MetadataExportPolicy = .default,
+        useParallelPNG: Bool = true
+    ) throws {
+        let sourceCS = metadata.resolvedColorSpace()
+        let targetCS: CGColorSpace = (metadataPolicy.colorManagement == .sRGBReference)
             ? (CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB())
-            : source.resolvedColorSpace()
+            : sourceCS
+        let needsColorConversion = (metadataPolicy.colorManagement == .sRGBReference)
+            && (sourceCS.name != CGColorSpace.sRGB)
+
         let wantsAlpha = (alphaPlane != nil) && (format == .png || format == .tiff || format == .heic)
         let effectiveBits = (bitDepth >= 16 && (format == .png || format == .tiff)) ? 16 : 8
 
-        let fm = FileManager.default
-        let parentDir = url.deletingLastPathComponent()
-        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
-        let tmpURL = parentDir.appendingPathComponent(".upcello-tmp-\(UUID().uuidString).\(url.pathExtension.isEmpty ? format.rawValue : url.pathExtension)")
-        defer {
-            if fm.fileExists(atPath: tmpURL.path) {
-                try? fm.removeItem(at: tmpURL)
-            }
-        }
-
-        // Fast native parallel multi-slab PNG path (used when exporting PNG without auxiliary HDR Gain Map
-        // and when input has no rich EXIF/GPS metadata that requires ImageIO binary chunk pass-through,
-        // or whenever image area >= 4 MP so 4K/8K lossless saves complete in < 1 s!)
-        let hasRichCameraMetadata = (source.properties?.raw[kCGImagePropertyExifDictionary] != nil)
-            || (!metadataPolicy.stripGPS && source.properties?.raw[kCGImagePropertyGPSDictionary] != nil)
-        let largePNG = (width * height) >= 4_000_000
-        if format == .png && useParallelPNG && upscaledGainMap == nil && (largePNG || !hasRichCameraMetadata) {
-            let iccData = colorSpace.copyICCData() as Data?
-            let dstURI = metadataPolicy.includeIPTCDigitalSourceType
-                ? MetadataExportPolicy.iptcCompositeTrainedAlgorithmicMediaURI
-                : nil
-            let pngData = try ParallelPNGEncoder.encode(
-                rgbHWC: rgbHWC,
-                alphaPlane: wantsAlpha ? alphaPlane : nil,
-                width: width,
-                height: height,
-                bitDepth: effectiveBits,
-                iccProfileData: iccData,
-                softwareTag: "Upcello",
-                digitalSourceTypeURI: dstURI
-            )
-            try pngData.write(to: tmpURL, options: .atomic)
-            _ = try fm.replaceItemAt(url, withItemAt: tmpURL, backupItemName: nil, options: [])
-            return
-        }
-
-        let cgImage: CGImage
-        if effectiveBits == 16 {
-            cgImage = try make16BitCGImage(
-                rgbHWC: rgbHWC,
-                alphaPlane: wantsAlpha ? alphaPlane : nil,
-                width: width,
-                height: height,
-                colorSpace: colorSpace
-            )
-        } else {
-            cgImage = try make8BitCGImage(
-                rgbHWC: rgbHWC,
-                alphaPlane: wantsAlpha ? alphaPlane : nil,
-                width: width,
-                height: height,
-                colorSpace: colorSpace
-            )
-        }
-
-        guard let dest = CGImageDestinationCreateWithURL(tmpURL as CFURL, format.utType.identifier as CFString, 1, nil) else {
-            throw UpcelloImageIOError.encodeDestinationFailed(url)
-        }
-
-        // Preserve EXIF/IPTC/TIFF metadata, resetting orientation to 1 (upright), updating pixel dimensions + depth,
-        // honoring Strip GPS privacy policy and IPTC DigitalSourceType.
-        var props = source.properties?.raw ?? [:]
+        // Build sanitized EXIF/IPTC/TIFF metadata dictionary for all formats (including parallel PNG!)
+        var props = metadata.properties?.raw ?? [:]
         props[kCGImagePropertyOrientation] = 1
         props[kCGImagePropertyPixelWidth] = width
         props[kCGImagePropertyPixelHeight] = height
@@ -542,9 +742,86 @@ public enum UpcelloImageIO {
             props[kCGImageDestinationLossyCompressionQuality] = jpegQuality
         }
 
+        // Fast native streaming parallel multi-slab PNG path (preserves ICC + EXIF + GPS + XMP + IPTC!).
+        // Note: Apple ImageIO does not support auxiliary Gain Maps on `public.png`, so PNG always takes this path.
+        if format == .png && useParallelPNG {
+            let exportRGB: [Float]
+            if needsColorConversion {
+                exportRGB = convertRGBColorSpace(
+                    rgbHWC: rgbHWC,
+                    width: width,
+                    height: height,
+                    from: sourceCS,
+                    to: targetCS
+                ) ?? rgbHWC
+            } else {
+                exportRGB = rgbHWC
+            }
+            let iccData = targetCS.copyICCData() as Data?
+            let dstURI = metadataPolicy.includeIPTCDigitalSourceType
+                ? MetadataExportPolicy.iptcCompositeTrainedAlgorithmicMediaURI
+                : nil
+            let extraChunks = synthesizePNGMetadataChunks(from: props)
+            try ParallelPNGEncoder.encodeToFile(
+                rgbHWC: exportRGB,
+                alphaPlane: wantsAlpha ? alphaPlane : nil,
+                width: width,
+                height: height,
+                bitDepth: effectiveBits,
+                iccProfileData: iccData,
+                softwareTag: "Upcello",
+                digitalSourceTypeURI: dstURI,
+                extraChunks: extraChunks,
+                to: url
+            )
+            return
+        }
+
+        let fm = FileManager.default
+        let parentDir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        let tmpURL = parentDir.appendingPathComponent(".upcello-tmp-\(UUID().uuidString).\(url.pathExtension.isEmpty ? format.rawValue : url.pathExtension)")
+        defer {
+            if fm.fileExists(atPath: tmpURL.path) {
+                try? fm.removeItem(at: tmpURL)
+            }
+        }
+
+        let sourceCG: CGImage
+        if effectiveBits == 16 {
+            sourceCG = try make16BitCGImage(
+                rgbHWC: rgbHWC,
+                alphaPlane: wantsAlpha ? alphaPlane : nil,
+                width: width,
+                height: height,
+                colorSpace: sourceCS
+            )
+        } else {
+            sourceCG = try make8BitCGImage(
+                rgbHWC: rgbHWC,
+                alphaPlane: wantsAlpha ? alphaPlane : nil,
+                width: width,
+                height: height,
+                colorSpace: sourceCS
+            )
+        }
+
+        let cgImage: CGImage
+        if needsColorConversion,
+           let converted = convertCGImageColorSpace(sourceCG, to: targetCS, effectiveBits: effectiveBits, hasAlpha: wantsAlpha) {
+            cgImage = converted
+        } else {
+            cgImage = sourceCG
+        }
+
+        guard let dest = CGImageDestinationCreateWithURL(tmpURL as CFURL, format.utType.identifier as CFString, 1, nil) else {
+            throw UpcelloImageIOError.encodeDestinationFailed(url)
+        }
+
         CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
 
-        if let gm = upscaledGainMap, (format == .heic || format == .jpeg || format == .png) {
+        // Only HEIC and JPEG support ISO 21496-1 / Apple HDR Gain Maps in ImageIO
+        if let gm = upscaledGainMap, (format == .heic || format == .jpeg) {
             if let auxInfo = buildAuxiliaryGainMapInfo(gm) {
                 CGImageDestinationAddAuxiliaryDataInfo(dest, gm.auxiliaryType, auxInfo)
             }
@@ -582,18 +859,22 @@ public enum UpcelloImageIO {
         colorSpace: CGColorSpace
     ) throws -> CGImage {
         let pixelCount = width * height
-        var bytes = [UInt8](repeating: 255, count: pixelCount * 4)
-        for i in 0..<pixelCount {
-            let s = i * 3
-            let d = i * 4
-            let a = alphaPlane?[i] ?? 1.0
-            let scaleA: Float = (alphaPlane != nil) ? a : 1.0
-            bytes[d + 0] = UInt8(min(max((rgbHWC[s + 0] * scaleA * 255.0).rounded(), 0.0), 255.0))
-            bytes[d + 1] = UInt8(min(max((rgbHWC[s + 1] * scaleA * 255.0).rounded(), 0.0), 255.0))
-            bytes[d + 2] = UInt8(min(max((rgbHWC[s + 2] * scaleA * 255.0).rounded(), 0.0), 255.0))
-            bytes[d + 3] = UInt8(min(max((a * 255.0).rounded(), 0.0), 255.0))
+        var data = Data(count: pixelCount * 4)
+        unsafe data.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            let dst = unsafe base.assumingMemoryBound(to: UInt8.self)
+            let hasAlpha = (alphaPlane != nil)
+            for i in 0..<pixelCount {
+                let s = i * 3
+                let d = i * 4
+                let a = alphaPlane?[i] ?? 1.0
+                let scaleA: Float = hasAlpha ? a : 1.0
+                unsafe dst[d + 0] = UInt8(min(max((rgbHWC[s + 0] * scaleA * 255.0).rounded(), 0.0), 255.0))
+                unsafe dst[d + 1] = UInt8(min(max((rgbHWC[s + 1] * scaleA * 255.0).rounded(), 0.0), 255.0))
+                unsafe dst[d + 2] = UInt8(min(max((rgbHWC[s + 2] * scaleA * 255.0).rounded(), 0.0), 255.0))
+                unsafe dst[d + 3] = UInt8(min(max((a * 255.0).rounded(), 0.0), 255.0))
+            }
         }
-        let data = Data(bytes)
         guard let provider = CGDataProvider(data: data as CFData) else {
             throw UpcelloImageIOError.encodeImageCreationFailed
         }
@@ -625,18 +906,22 @@ public enum UpcelloImageIO {
         colorSpace: CGColorSpace
     ) throws -> CGImage {
         let pixelCount = width * height
-        var samples = [UInt16](repeating: 65535, count: pixelCount * 4)
-        for i in 0..<pixelCount {
-            let s = i * 3
-            let d = i * 4
-            let a = alphaPlane?[i] ?? 1.0
-            let scaleA: Float = (alphaPlane != nil) ? a : 1.0
-            samples[d + 0] = UInt16(min(max((rgbHWC[s + 0] * scaleA * 65535.0).rounded(), 0.0), 65535.0))
-            samples[d + 1] = UInt16(min(max((rgbHWC[s + 1] * scaleA * 65535.0).rounded(), 0.0), 65535.0))
-            samples[d + 2] = UInt16(min(max((rgbHWC[s + 2] * scaleA * 65535.0).rounded(), 0.0), 65535.0))
-            samples[d + 3] = UInt16(min(max((a * 65535.0).rounded(), 0.0), 65535.0))
+        var data = Data(count: pixelCount * 4 * MemoryLayout<UInt16>.stride)
+        unsafe data.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            let dst = unsafe base.assumingMemoryBound(to: UInt16.self)
+            let hasAlpha = (alphaPlane != nil)
+            for i in 0..<pixelCount {
+                let s = i * 3
+                let d = i * 4
+                let a = alphaPlane?[i] ?? 1.0
+                let scaleA: Float = hasAlpha ? a : 1.0
+                unsafe dst[d + 0] = UInt16(min(max((rgbHWC[s + 0] * scaleA * 65535.0).rounded(), 0.0), 65535.0))
+                unsafe dst[d + 1] = UInt16(min(max((rgbHWC[s + 1] * scaleA * 65535.0).rounded(), 0.0), 65535.0))
+                unsafe dst[d + 2] = UInt16(min(max((rgbHWC[s + 2] * scaleA * 65535.0).rounded(), 0.0), 65535.0))
+                unsafe dst[d + 3] = UInt16(min(max((a * 65535.0).rounded(), 0.0), 65535.0))
+            }
         }
-        let data: Data = samples.withUnsafeBytes { unsafe Data($0) }
         guard let provider = CGDataProvider(data: data as CFData) else {
             throw UpcelloImageIOError.encodeImageCreationFailed
         }
@@ -660,6 +945,161 @@ public enum UpcelloImageIO {
         return img
     }
 
+    private static func convertCGImageColorSpace(
+        _ image: CGImage,
+        to targetCS: CGColorSpace,
+        effectiveBits: Int,
+        hasAlpha: Bool
+    ) -> CGImage? {
+        let alphaInfo: CGImageAlphaInfo = hasAlpha ? .premultipliedLast : .noneSkipLast
+        let byteOrder: CGBitmapInfo = (effectiveBits == 16) ? .byteOrder16Little : .byteOrderDefault
+        let bitmapInfo = CGBitmapInfo(rawValue: alphaInfo.rawValue | byteOrder.rawValue)
+        guard let ctx = unsafe CGContext(
+            data: nil,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: effectiveBits,
+            bytesPerRow: 0,
+            space: targetCS,
+            bitmapInfo: bitmapInfo.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return ctx.makeImage()
+    }
+
+    private static func convertRGBColorSpace(
+        rgbHWC: [Float],
+        width: Int,
+        height: Int,
+        from sourceCS: CGColorSpace,
+        to targetCS: CGColorSpace
+    ) -> [Float]? {
+        let pixelCount = width * height
+        guard pixelCount > 0, rgbHWC.count == pixelCount * 3 else { return nil }
+        // Fast 32-bit float CGImage -> CGContext color-management conversion
+        var srcRGBA = [Float](repeating: 1.0, count: pixelCount * 4)
+        for i in 0..<pixelCount {
+            let s = i * 3
+            let d = i * 4
+            srcRGBA[d + 0] = rgbHWC[s + 0]
+            srcRGBA[d + 1] = rgbHWC[s + 1]
+            srcRGBA[d + 2] = rgbHWC[s + 2]
+        }
+        let srcData: Data = srcRGBA.withUnsafeBytes { unsafe Data($0) }
+        srcRGBA.removeAll(keepingCapacity: false)
+        let floatBitmap = CGBitmapInfo(
+            rawValue: CGBitmapInfo.floatComponents.rawValue
+                | CGBitmapInfo.byteOrder32Little.rawValue
+                | CGImageAlphaInfo.noneSkipLast.rawValue
+        )
+        guard let provider = CGDataProvider(data: srcData as CFData),
+              let srcCG = unsafe CGImage(
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 32,
+                  bitsPerPixel: 128,
+                  bytesPerRow: width * 4 * MemoryLayout<Float>.stride,
+                  space: sourceCS,
+                  bitmapInfo: floatBitmap,
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .perceptual
+              ) else {
+            return nil
+        }
+
+        var dstRGBA = [Float](repeating: 0, count: pixelCount * 4)
+        let ok: Bool = dstRGBA.withUnsafeMutableBytes { buf in
+            guard let base = buf.baseAddress,
+                  let ctx = unsafe CGContext(
+                      data: base,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 32,
+                      bytesPerRow: width * 4 * MemoryLayout<Float>.stride,
+                      space: targetCS,
+                      bitmapInfo: floatBitmap.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .none
+            ctx.draw(srcCG, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { return nil }
+        var out = [Float](repeating: 0, count: pixelCount * 3)
+        for i in 0..<pixelCount {
+            let s = i * 4
+            let d = i * 3
+            out[d + 0] = min(max(dstRGBA[s + 0], 0.0), 1.0)
+            out[d + 1] = min(max(dstRGBA[s + 1], 0.0), 1.0)
+            out[d + 2] = min(max(dstRGBA[s + 2], 0.0), 1.0)
+        }
+        return out
+    }
+
+    /// Synthesizes standards-compliant PNG ancillary chunks (`eXIf`, `iTXt`, `zTXt`, `pHYs`)
+    /// from an ImageIO properties dictionary in `< 0.2 ms` via a 1x1 in-memory PNG probe.
+    private static func synthesizePNGMetadataChunks(from props: [CFString: Any]) -> [PNGExtraChunk] {
+        let hasInterestingMetadata = props[kCGImagePropertyExifDictionary] != nil
+            || props[kCGImagePropertyGPSDictionary] != nil
+            || props[kCGImagePropertyTIFFDictionary] != nil
+            || props[kCGImagePropertyIPTCDictionary] != nil
+            || props[kCGImagePropertyDPIWidth] != nil
+        guard hasInterestingMetadata else { return [] }
+
+        let pixel = Data([0, 0, 0, 255])
+        guard let provider = CGDataProvider(data: pixel as CFData),
+              let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let tinyCG = unsafe CGImage(
+                  width: 1,
+                  height: 1,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: 4,
+                  space: cs,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .defaultIntent
+              ) else {
+            return []
+        }
+
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.png.identifier as CFString, 1, nil) else {
+            return []
+        }
+        CGImageDestinationAddImage(dest, tinyCG, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return [] }
+
+        let pngBytes = mutableData as Data
+        guard pngBytes.count >= 8 else { return [] }
+
+        let allowedTypes: Set<String> = ["eXIf", "iTXt", "zTXt", "pHYs"]
+        var chunks: [PNGExtraChunk] = []
+        var cursor = 8
+        while cursor + 12 <= pngBytes.count {
+            let len = (Int(pngBytes[cursor]) << 24)
+                | (Int(pngBytes[cursor + 1]) << 16)
+                | (Int(pngBytes[cursor + 2]) << 8)
+                | Int(pngBytes[cursor + 3])
+            guard len >= 0, cursor + 12 + len <= pngBytes.count else { break }
+            let typeData = pngBytes[(cursor + 4)..<(cursor + 8)]
+            if let typeStr = String(data: typeData, encoding: .ascii), allowedTypes.contains(typeStr) {
+                let payload = Data(pngBytes[(cursor + 8)..<(cursor + 8 + len)])
+                chunks.append(PNGExtraChunk(type: typeStr, payload: payload))
+            }
+            cursor += 12 + len
+        }
+        return chunks
+    }
+
     private static func applyEXIFOrientationTransform(
         orientation: UInt32,
         uprightWidth: CGFloat,
@@ -676,16 +1116,16 @@ public enum UpcelloImageIO {
         case 4: // Flip vertical
             ctx.translateBy(x: 0, y: uprightHeight)
             ctx.scaleBy(x: 1, y: -1)
-        case 5: // Transpose
+        case 5: // Transpose (mirror across main diagonal)
             ctx.translateBy(x: uprightWidth, y: uprightHeight)
             ctx.rotate(by: -.pi / 2)
-            ctx.scaleBy(x: -1, y: 1)
+            ctx.scaleBy(x: 1, y: -1)
         case 6: // Rotate 90 CW
             ctx.translateBy(x: 0, y: uprightHeight)
             ctx.rotate(by: -.pi / 2)
-        case 7: // Transverse
+        case 7: // Transverse (mirror across anti-diagonal)
             ctx.rotate(by: .pi / 2)
-            ctx.scaleBy(x: -1, y: 1)
+            ctx.scaleBy(x: 1, y: -1)
         case 8: // Rotate 90 CCW
             ctx.translateBy(x: uprightWidth, y: 0)
             ctx.rotate(by: .pi / 2)
@@ -706,31 +1146,143 @@ public enum UpcelloImageIO {
                   let rawW = desc[kCGImagePropertyWidth] as? Int,
                   let rawH = desc[kCGImagePropertyHeight] as? Int,
                   let bytesPerRow = desc[kCGImagePropertyBytesPerRow] as? Int,
-                  rawW > 0, rawH > 0, bytesPerRow >= rawW else {
+                  rawW > 0, rawH > 0, rawW <= maxDecodeSide, rawH <= maxDecodeSide,
+                  bytesPerRow >= rawW else {
                 continue
             }
-            let metadata = auxDict[kCGImageAuxiliaryDataInfoMetadata] as! CGImageMetadata?
-            // Render auxiliary 8-bit grayscale gain map upright via CGContext
-            let grayCS = CGColorSpaceCreateDeviceGray()
-            guard let provider = CGDataProvider(data: rawData as CFData),
-                  let gmCG = unsafe CGImage(
-                      width: rawW,
-                      height: rawH,
-                      bitsPerComponent: 8,
-                      bitsPerPixel: 8,
-                      bytesPerRow: bytesPerRow,
-                      space: grayCS,
-                      bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-                      provider: provider,
-                      decode: nil,
-                      shouldInterpolate: false,
-                      intent: .defaultIntent
-                  ) else {
-                continue
+
+            var metadata: CGImageMetadata? = nil
+            if let rawMeta = auxDict[kCGImageAuxiliaryDataInfoMetadata] {
+                let cfMeta = rawMeta as AnyObject
+                if CFGetTypeID(cfMeta) == CGImageMetadataGetTypeID() {
+                    metadata = (cfMeta as! CGImageMetadata)
+                }
             }
+
+            var auxColorSpace: CGColorSpace? = nil
+            if let rawCS = auxDict[kCGImageAuxiliaryDataInfoColorSpace] {
+                let cfCS = rawCS as AnyObject
+                if CFGetTypeID(cfCS) == CGColorSpace.typeID {
+                    auxColorSpace = (cfCS as! CGColorSpace)
+                }
+            }
+
+            let pixelFormat = (desc[kCGImagePropertyPixelFormat] as? UInt32) ?? 0x4C303038 // 'L008'
             let swapsAxes = (5...8).contains(orientation)
             let outW = swapsAxes ? rawH : rawW
             let outH = swapsAxes ? rawW : rawH
+            guard let provider = CGDataProvider(data: rawData as CFData) else { continue }
+
+            // 1-channel gain maps: 'L008' (8-bit), 'L016' (16-bit), 'L00h' (16-bit float)
+            let isGray16 = (pixelFormat == 0x4C303136) // 'L016'
+            let isGrayHalf = (pixelFormat == 0x4C303068) // 'L00h'
+            let isBGRA = (pixelFormat == 0x42475241) // 'BGRA'
+            let isRGBA = (pixelFormat == 0x52474241) // 'RGBA'
+            let isRGB24 = (pixelFormat == 0x32345247) // '24RG'
+
+            if isBGRA || isRGBA || isRGB24 {
+                let rgbCS = auxColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                let bitsPerPixel = isRGB24 ? 24 : 32
+                let minRow = rawW * (bitsPerPixel / 8)
+                guard bytesPerRow >= minRow, rawData.count >= bytesPerRow * rawH else { continue }
+                let srcBitmap: CGBitmapInfo
+                if isBGRA {
+                    srcBitmap = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+                } else if isRGBA {
+                    srcBitmap = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrderDefault.rawValue)
+                } else {
+                    srcBitmap = CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue)
+                }
+                guard let gmCG = unsafe CGImage(
+                    width: rawW,
+                    height: rawH,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: bitsPerPixel,
+                    bytesPerRow: bytesPerRow,
+                    space: rgbCS,
+                    bitmapInfo: srcBitmap,
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: false,
+                    intent: .defaultIntent
+                ) else {
+                    continue
+                }
+                var rgba = [Float](repeating: 0, count: outW * outH * 4)
+                let dstBitmap = CGBitmapInfo(
+                    rawValue: CGBitmapInfo.floatComponents.rawValue
+                        | CGBitmapInfo.byteOrder32Little.rawValue
+                        | CGImageAlphaInfo.noneSkipLast.rawValue
+                )
+                let ok: Bool = rgba.withUnsafeMutableBytes { buf in
+                    guard let base = buf.baseAddress,
+                          let ctx = unsafe CGContext(
+                              data: base,
+                              width: outW,
+                              height: outH,
+                              bitsPerComponent: 32,
+                              bytesPerRow: outW * 4 * MemoryLayout<Float>.stride,
+                              space: rgbCS,
+                              bitmapInfo: dstBitmap.rawValue
+                          ) else {
+                        return false
+                    }
+                    ctx.interpolationQuality = .none
+                    applyEXIFOrientationTransform(
+                        orientation: orientation,
+                        uprightWidth: CGFloat(outW),
+                        uprightHeight: CGFloat(outH),
+                        to: ctx
+                    )
+                    ctx.draw(gmCG, in: CGRect(x: 0, y: 0, width: rawW, height: rawH))
+                    return true
+                }
+                if ok {
+                    var plane3 = [Float](repeating: 0, count: outW * outH * 3)
+                    for i in 0..<(outW * outH) {
+                        plane3[i * 3 + 0] = min(max(rgba[i * 4 + 0], 0.0), 1.0)
+                        plane3[i * 3 + 1] = min(max(rgba[i * 4 + 1], 0.0), 1.0)
+                        plane3[i * 3 + 2] = min(max(rgba[i * 4 + 2], 0.0), 1.0)
+                    }
+                    return UpcelloGainMapData(
+                        auxiliaryType: auxType,
+                        width: outW,
+                        height: outH,
+                        channels: 3,
+                        plane: plane3,
+                        metadata: metadata,
+                        colorSpace: auxColorSpace
+                    )
+                }
+                continue
+            }
+
+            // Default grayscale path ('L008', 'L016', 'L00h')
+            let grayCS = auxColorSpace ?? CGColorSpaceCreateDeviceGray()
+            let bpc = (isGray16 || isGrayHalf) ? 16 : 8
+            let minRow = rawW * (bpc / 8)
+            guard bytesPerRow >= minRow, rawData.count >= bytesPerRow * rawH else { continue }
+            var srcBitmapRaw = CGImageAlphaInfo.none.rawValue
+            if isGrayHalf {
+                srcBitmapRaw |= CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
+            } else if isGray16 {
+                srcBitmapRaw |= CGBitmapInfo.byteOrder16Little.rawValue
+            }
+            guard let gmCG = unsafe CGImage(
+                width: rawW,
+                height: rawH,
+                bitsPerComponent: bpc,
+                bitsPerPixel: bpc,
+                bytesPerRow: bytesPerRow,
+                space: grayCS,
+                bitmapInfo: CGBitmapInfo(rawValue: srcBitmapRaw),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            ) else {
+                continue
+            }
             var plane = [Float](repeating: 0, count: outW * outH)
             let ok: Bool = plane.withUnsafeMutableBytes { buf in
                 guard let base = buf.baseAddress,
@@ -760,8 +1312,10 @@ public enum UpcelloImageIO {
                     auxiliaryType: auxType,
                     width: outW,
                     height: outH,
+                    channels: 1,
                     plane: plane,
-                    metadata: metadata
+                    metadata: metadata,
+                    colorSpace: auxColorSpace
                 )
             }
         }
@@ -769,30 +1323,89 @@ public enum UpcelloImageIO {
     }
 
     private static func buildAuxiliaryGainMapInfo(_ gm: UpcelloGainMapData) -> CFDictionary? {
-        let count = gm.width * gm.height
-        guard gm.plane.count == count else { return nil }
-        var bytes = [UInt8](repeating: 0, count: count)
-        for i in 0..<count {
-            bytes[i] = UInt8(min(max((gm.plane[i] * 255.0).rounded(), 0.0), 255.0))
+        let pixelCount = gm.width * gm.height
+        guard gm.width > 0, gm.height > 0, gm.plane.count == pixelCount * gm.channels else { return nil }
+
+        let data: Data
+        let bytesPerRow: Int
+        let pixelFormat: UInt32
+
+        if gm.channels == 3 {
+            // 64-byte aligned BGRA buffer for ISO 21496-1 3-channel RGB gain maps
+            bytesPerRow = (gm.width * 4 + 63) & ~63
+            pixelFormat = 0x42475241 // 'BGRA'
+            var raw = Data(count: bytesPerRow * gm.height)
+            unsafe raw.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress else { return }
+                let dst = unsafe base.assumingMemoryBound(to: UInt8.self)
+                for y in 0..<gm.height {
+                    let rowDst = y * bytesPerRow
+                    let rowSrc = y * gm.width
+                    for x in 0..<gm.width {
+                        let s = (rowSrc + x) * 3
+                        let d = rowDst + x * 4
+                        unsafe dst[d + 0] = UInt8(min(max((gm.plane[s + 2] * 255.0).rounded(), 0.0), 255.0)) // B
+                        unsafe dst[d + 1] = UInt8(min(max((gm.plane[s + 1] * 255.0).rounded(), 0.0), 255.0)) // G
+                        unsafe dst[d + 2] = UInt8(min(max((gm.plane[s + 0] * 255.0).rounded(), 0.0), 255.0)) // R
+                        unsafe dst[d + 3] = 255
+                    }
+                }
+            }
+            data = raw
+        } else {
+            // 64-byte aligned 'L008' luminance gain map
+            bytesPerRow = (gm.width + 63) & ~63
+            pixelFormat = 0x4C303038 // 'L008'
+            var raw = Data(count: bytesPerRow * gm.height)
+            unsafe raw.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress else { return }
+                let dst = unsafe base.assumingMemoryBound(to: UInt8.self)
+                for y in 0..<gm.height {
+                    let rowDst = y * bytesPerRow
+                    let rowSrc = y * gm.width
+                    for x in 0..<gm.width {
+                        unsafe dst[rowDst + x] = UInt8(min(max((gm.plane[rowSrc + x] * 255.0).rounded(), 0.0), 255.0))
+                    }
+                }
+            }
+            data = raw
         }
+
         let desc: [CFString: Any] = [
             kCGImagePropertyWidth: gm.width,
             kCGImagePropertyHeight: gm.height,
-            kCGImagePropertyBytesPerRow: gm.width,
-            kCGImagePropertyPixelFormat: 0x4C303038 as UInt32, // 'L008' 8-bit luminance
+            kCGImagePropertyBytesPerRow: bytesPerRow,
+            kCGImagePropertyPixelFormat: pixelFormat,
         ]
         var info: [CFString: Any] = [
-            kCGImageAuxiliaryDataInfoData: Data(bytes),
+            kCGImageAuxiliaryDataInfoData: data,
             kCGImageAuxiliaryDataInfoDataDescription: desc,
         ]
         if let md = gm.metadata {
             info[kCGImageAuxiliaryDataInfoMetadata] = md
+        }
+        if let cs = gm.colorSpace {
+            info[kCGImageAuxiliaryDataInfoColorSpace] = cs
         }
         return info as CFDictionary
     }
 }
 
 public enum UpcelloImagePipeline {
+    private static func checkThermalSafetyBeforeDispatch() async throws {
+        let state = ProcessInfo.processInfo.thermalState
+        let guidance = ThermalPolicy.guidance(
+            level: ThermalLevel(systemState: state),
+            isLowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled
+        )
+        if guidance.shouldPauseAtTileBoundary {
+            throw UpcelloImageIOError.thermalPauseRequired
+        }
+        if guidance.interCommandBufferCooldownMs > 0 {
+            try await Task.sleep(for: .milliseconds(guidance.interCommandBufferCooldownMs))
+        }
+    }
+
     public static func upscaleFile(
         inputURL: URL,
         outputURL: URL,
@@ -807,153 +1420,118 @@ public enum UpcelloImagePipeline {
         onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
     ) async throws -> UpcelloFileUpscaleSummary {
         let wallStart = CFAbsoluteTimeGetCurrent()
-        let decoded = try UpcelloImageIO.decode(url: inputURL, colorManagement: metadataPolicy.colorManagement)
-        let plan = TileGridPlanner.plan(
-            inputSize: PixelSize(width: decoded.width, height: decoded.height),
-            scale: scale.rawValue
+        try await checkThermalSafetyBeforeDispatch()
+
+        // Decode inside an inner scope so `decoded.rgbHWC` is freed BEFORE encoding the 8K output!
+        let sourceMeta: UpcelloSourceMetadata
+        let plan: TileGridPlan
+        let turn: (
+            loadStats: EngineLoadStats,
+            upscaled: ImageUpscaleOutput,
+            outputAlpha: [Float]?,
+            outputGainMap: UpcelloGainMapData?
         )
 
-        let loadStats = try await engine.loadModel(at: modelURL)
-
-        let workingRGB: [Float]
-        let workingAlpha: [Float]?
-        if plan.wasDownscaledForOutputCap {
-            workingRGB = try await engine.bicubicResizeHWC(
-                srcHWC: decoded.rgbHWC,
+        do {
+            let decoded = try UpcelloImageIO.decode(url: inputURL, colorManagement: metadataPolicy.colorManagement)
+            sourceMeta = decoded.metadata
+            plan = TileGridPlanner.plan(
+                inputSize: PixelSize(width: decoded.width, height: decoded.height),
+                scale: scale.rawValue
+            )
+            let gm = decoded.gainMap
+            let rawTurn = try await engine.runCompleteUpscaleTurn(
+                modelURL: modelURL,
+                srcRGBHWC: decoded.rgbHWC,
                 srcWidth: decoded.width,
                 srcHeight: decoded.height,
-                channels: 3,
-                dstWidth: plan.workingInputSize.width,
-                dstHeight: plan.workingInputSize.height,
-                clamp01: true
+                workingWidth: plan.workingInputSize.width,
+                workingHeight: plan.workingInputSize.height,
+                wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
+                alphaPlane: decoded.alphaPlane,
+                gainMapPlane: gm?.plane,
+                gainMapWidth: gm?.width ?? 0,
+                gainMapHeight: gm?.height ?? 0,
+                gainMapChannels: gm?.channels ?? 0,
+                scale: scale,
+                creativity: creativity,
+                forceStrip512MiB: forceStrip512MiB,
+                onTileProgress: onTileProgress,
+                shouldCancel: { Task.isCancelled }
             )
-            if let alpha = decoded.alphaPlane {
-                workingAlpha = try await engine.bicubicResizeHWC(
-                    srcHWC: alpha,
-                    srcWidth: decoded.width,
-                    srcHeight: decoded.height,
-                    channels: 1,
-                    dstWidth: plan.workingInputSize.width,
-                    dstHeight: plan.workingInputSize.height,
-                    clamp01: true
+            let outGM: UpcelloGainMapData?
+            if let gm, let resized = rawTurn.outputGainMap {
+                outGM = UpcelloGainMapData(
+                    auxiliaryType: gm.auxiliaryType,
+                    width: resized.width,
+                    height: resized.height,
+                    channels: gm.channels,
+                    plane: resized.plane,
+                    metadata: gm.metadata,
+                    colorSpace: gm.colorSpace
                 )
             } else {
-                workingAlpha = nil
+                outGM = nil
             }
-        } else {
-            workingRGB = decoded.rgbHWC
-            workingAlpha = decoded.alphaPlane
+            turn = (rawTurn.loadStats, rawTurn.upscaled, rawTurn.outputAlpha, outGM)
         }
 
-        let upscaled = try await engine.upscaleRGBImage(
-            srcRGBHWC: workingRGB,
-            srcWidth: plan.workingInputSize.width,
-            srcHeight: plan.workingInputSize.height,
-            scale: scale,
-            creativity: creativity,
-            forceStrip512MiB: forceStrip512MiB,
-            onTileProgress: onTileProgress,
-            shouldCancel: { Task.isCancelled }
-        )
-
-        let outputAlpha: [Float]?
-        if let alpha = workingAlpha {
-            if scale == .x1 {
-                outputAlpha = alpha
-            } else {
-                outputAlpha = try await engine.bicubicResizeHWC(
-                    srcHWC: alpha,
-                    srcWidth: plan.workingInputSize.width,
-                    srcHeight: plan.workingInputSize.height,
-                    channels: 1,
-                    dstWidth: upscaled.outputWidth,
-                    dstHeight: upscaled.outputHeight,
-                    clamp01: true
-                )
-            }
-        } else {
-            outputAlpha = nil
-        }
-
-        let outputGainMap: UpcelloGainMapData?
-        if let gm = decoded.gainMap {
-            let ratioW = Double(upscaled.outputWidth) / Double(decoded.width)
-            let ratioH = Double(upscaled.outputHeight) / Double(decoded.height)
-            let gmOutW = max(1, Int((Double(gm.width) * ratioW).rounded()))
-            let gmOutH = max(1, Int((Double(gm.height) * ratioH).rounded()))
-            let resizedGM = try await engine.bicubicResizeHWC(
-                srcHWC: gm.plane,
-                srcWidth: gm.width,
-                srcHeight: gm.height,
-                channels: 1,
-                dstWidth: gmOutW,
-                dstHeight: gmOutH,
-                clamp01: true
-            )
-            outputGainMap = UpcelloGainMapData(
-                auxiliaryType: gm.auxiliaryType,
-                width: gmOutW,
-                height: gmOutH,
-                plane: resizedGM,
-                metadata: gm.metadata
-            )
-        } else {
-            outputGainMap = nil
-        }
+        try Task.checkCancellation()
 
         let format = requestedFormat ?? UpcelloImageFormat.infer(from: outputURL)
-        let bitDepth = requestedBitDepth ?? ((format == .png || format == .tiff) ? decoded.originalBitDepth : 8)
+        let bitDepth = requestedBitDepth ?? ((format == .png || format == .tiff) ? sourceMeta.originalBitDepth : 8)
 
         try UpcelloImageIO.encode(
-            rgbHWC: upscaled.rgbHWC,
-            width: upscaled.outputWidth,
-            height: upscaled.outputHeight,
-            alphaPlane: outputAlpha,
-            source: decoded,
+            rgbHWC: turn.upscaled.rgbHWC,
+            width: turn.upscaled.outputWidth,
+            height: turn.upscaled.outputHeight,
+            alphaPlane: turn.outputAlpha,
+            metadata: sourceMeta,
             to: outputURL,
             format: format,
             bitDepth: bitDepth,
-            upscaledGainMap: outputGainMap,
+            upscaledGainMap: turn.outputGainMap,
             metadataPolicy: metadataPolicy
         )
 
         let wallMs = (CFAbsoluteTimeGetCurrent() - wallStart) * 1000.0
+        let preservedGM = (turn.outputGainMap != nil) && (format == .heic || format == .jpeg)
         return UpcelloFileUpscaleSummary(
             inputPath: inputURL.path,
             outputPath: outputURL.path,
             format: format.rawValue,
             bitDepth: bitDepth,
-            inputWidth: decoded.width,
-            inputHeight: decoded.height,
+            inputWidth: sourceMeta.width,
+            inputHeight: sourceMeta.height,
             workingWidth: plan.workingInputSize.width,
             workingHeight: plan.workingInputSize.height,
-            outputWidth: upscaled.outputWidth,
-            outputHeight: upscaled.outputHeight,
+            outputWidth: turn.upscaled.outputWidth,
+            outputHeight: turn.upscaled.outputHeight,
             scale: scale.rawValue,
             creativity: creativity.rawValue,
             creativityLabel: creativity.semanticLabel,
             wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
-            preservedICCProfile: decoded.colorSpaceICCData != nil,
-            preservedAlpha: outputAlpha != nil,
-            preservedGainMap: outputGainMap != nil,
-            tierID: loadStats.tierID,
-            heapMiB: upscaled.heapSizeBytes / (1024 * 1024),
-            ringBufferMiB: Double(upscaled.ringBufferBytes) / (1024.0 * 1024.0),
-            psoArchiveHit: loadStats.psoArchiveHit,
-            psoCompileMilliseconds: loadStats.psoCompileMilliseconds,
-            tileRows: upscaled.tileRows,
-            tileColumns: upscaled.tileColumns,
-            totalTiles: upscaled.totalTiles,
-            vaeEncGpuMilliseconds: upscaled.vaeEncGpuMilliseconds,
-            ditGpuMilliseconds: upscaled.ditGpuMilliseconds,
-            vaeDecGpuMilliseconds: upscaled.vaeDecGpuMilliseconds,
-            tilingGpuMilliseconds: upscaled.tilingGpuMilliseconds,
-            totalGpuMilliseconds: upscaled.totalGpuMilliseconds,
+            preservedICCProfile: sourceMeta.colorSpaceICCData != nil,
+            preservedAlpha: turn.outputAlpha != nil && (format == .png || format == .tiff || format == .heic),
+            preservedGainMap: preservedGM,
+            tierID: turn.loadStats.tierID,
+            heapMiB: turn.upscaled.heapSizeBytes / (1024 * 1024),
+            ringBufferMiB: Double(turn.upscaled.ringBufferBytes) / (1024.0 * 1024.0),
+            psoArchiveHit: turn.loadStats.psoArchiveHit,
+            psoCompileMilliseconds: turn.loadStats.psoCompileMilliseconds,
+            tileRows: turn.upscaled.tileRows,
+            tileColumns: turn.upscaled.tileColumns,
+            totalTiles: turn.upscaled.totalTiles,
+            vaeEncGpuMilliseconds: turn.upscaled.vaeEncGpuMilliseconds,
+            ditGpuMilliseconds: turn.upscaled.ditGpuMilliseconds,
+            vaeDecGpuMilliseconds: turn.upscaled.vaeDecGpuMilliseconds,
+            tilingGpuMilliseconds: turn.upscaled.tilingGpuMilliseconds,
+            totalGpuMilliseconds: turn.upscaled.totalGpuMilliseconds,
             totalWallMilliseconds: wallMs
         )
     }
 
-    /// Runs a single-tile (`1024 × 1024` output) instant preview crop centered at `(centerX, centerY)` in input space.
+    /// Runs a single-tile (`1024 × 1024` output) instant preview crop centered at `(cropOriginX, cropOriginY)` in input space.
     public static func previewCrop(
         inputURL: URL,
         outputURL: URL,
@@ -969,66 +1547,71 @@ public enum UpcelloImagePipeline {
         engine: UpcelloInferenceEngine = .shared
     ) async throws -> UpcelloFileUpscaleSummary {
         let wallStart = CFAbsoluteTimeGetCurrent()
-        let decoded = try UpcelloImageIO.decode(url: inputURL, colorManagement: metadataPolicy.colorManagement)
-        let loadStats = try await engine.loadModel(at: modelURL)
+        try await checkThermalSafetyBeforeDispatch()
 
-        let lqSize = scale.lqTileSize
-        let cropW = min(decoded.width, lqSize)
-        let cropH = min(decoded.height, lqSize)
-        let maxX = max(0, decoded.width - cropW)
-        let maxY = max(0, decoded.height - cropH)
-        let ox = min(max(cropOriginX ?? (maxX / 2), 0), maxX)
-        let oy = min(max(cropOriginY ?? (maxY / 2), 0), maxY)
+        let sourceMeta: UpcelloSourceMetadata
+        let cropW: Int
+        let cropH: Int
+        let turn: (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?)
 
-        var cropRGB = [Float](repeating: 0, count: cropW * cropH * 3)
-        var cropAlpha: [Float]? = decoded.alphaPlane != nil ? [Float](repeating: 1, count: cropW * cropH) : nil
-        for y in 0..<cropH {
-            for x in 0..<cropW {
-                let srcP = (oy + y) * decoded.width + (ox + x)
-                let dstP = y * cropW + x
-                cropRGB[dstP * 3 + 0] = decoded.rgbHWC[srcP * 3 + 0]
-                cropRGB[dstP * 3 + 1] = decoded.rgbHWC[srcP * 3 + 1]
-                cropRGB[dstP * 3 + 2] = decoded.rgbHWC[srcP * 3 + 2]
-                if let a = decoded.alphaPlane {
-                    cropAlpha?[dstP] = a[srcP]
+        do {
+            let decoded = try UpcelloImageIO.decode(url: inputURL, colorManagement: metadataPolicy.colorManagement)
+            sourceMeta = decoded.metadata
+            let lqSize = scale.lqTileSize
+            cropW = min(decoded.width, lqSize)
+            cropH = min(decoded.height, lqSize)
+            let maxX = max(0, decoded.width - cropW)
+            let maxY = max(0, decoded.height - cropH)
+            let ox = min(max(cropOriginX ?? (maxX / 2), 0), maxX)
+            let oy = min(max(cropOriginY ?? (maxY / 2), 0), maxY)
+
+            var cropRGB = [Float](repeating: 0, count: cropW * cropH * 3)
+            var cropAlpha: [Float]? = decoded.alphaPlane != nil ? [Float](repeating: 1, count: cropW * cropH) : nil
+            for y in 0..<cropH {
+                for x in 0..<cropW {
+                    let srcP = (oy + y) * decoded.width + (ox + x)
+                    let dstP = y * cropW + x
+                    cropRGB[dstP * 3 + 0] = decoded.rgbHWC[srcP * 3 + 0]
+                    cropRGB[dstP * 3 + 1] = decoded.rgbHWC[srcP * 3 + 1]
+                    cropRGB[dstP * 3 + 2] = decoded.rgbHWC[srcP * 3 + 2]
+                    if let a = decoded.alphaPlane {
+                        cropAlpha?[dstP] = a[srcP]
+                    }
                 }
             }
-        }
 
-        let upscaled = try await engine.upscaleRGBImage(
-            srcRGBHWC: cropRGB,
-            srcWidth: cropW,
-            srcHeight: cropH,
-            scale: scale,
-            creativity: creativity,
-            forceStrip512MiB: forceStrip512MiB,
-            onTileProgress: nil,
-            shouldCancel: { Task.isCancelled }
-        )
-
-        let outputAlpha: [Float]?
-        if let a = cropAlpha {
-            outputAlpha = (scale == .x1) ? a : try await engine.bicubicResizeHWC(
-                srcHWC: a,
+            let rawTurn = try await engine.runCompleteUpscaleTurn(
+                modelURL: modelURL,
+                srcRGBHWC: cropRGB,
                 srcWidth: cropW,
                 srcHeight: cropH,
-                channels: 1,
-                dstWidth: upscaled.outputWidth,
-                dstHeight: upscaled.outputHeight,
-                clamp01: true
+                workingWidth: cropW,
+                workingHeight: cropH,
+                wasDownscaledForOutputCap: false,
+                alphaPlane: cropAlpha,
+                gainMapPlane: nil,
+                gainMapWidth: 0,
+                gainMapHeight: 0,
+                gainMapChannels: 0,
+                scale: scale,
+                creativity: creativity,
+                forceStrip512MiB: forceStrip512MiB,
+                onTileProgress: nil,
+                shouldCancel: { Task.isCancelled }
             )
-        } else {
-            outputAlpha = nil
+            turn = (rawTurn.loadStats, rawTurn.upscaled, rawTurn.outputAlpha)
         }
 
+        try Task.checkCancellation()
+
         let format = requestedFormat ?? UpcelloImageFormat.infer(from: outputURL)
-        let bitDepth = requestedBitDepth ?? ((format == .png || format == .tiff) ? decoded.originalBitDepth : 8)
+        let bitDepth = requestedBitDepth ?? ((format == .png || format == .tiff) ? sourceMeta.originalBitDepth : 8)
         try UpcelloImageIO.encode(
-            rgbHWC: upscaled.rgbHWC,
-            width: upscaled.outputWidth,
-            height: upscaled.outputHeight,
-            alphaPlane: outputAlpha,
-            source: decoded,
+            rgbHWC: turn.upscaled.rgbHWC,
+            width: turn.upscaled.outputWidth,
+            height: turn.upscaled.outputHeight,
+            alphaPlane: turn.outputAlpha,
+            metadata: sourceMeta,
             to: outputURL,
             format: format,
             bitDepth: bitDepth,
@@ -1046,28 +1629,28 @@ public enum UpcelloImagePipeline {
             inputHeight: cropH,
             workingWidth: cropW,
             workingHeight: cropH,
-            outputWidth: upscaled.outputWidth,
-            outputHeight: upscaled.outputHeight,
+            outputWidth: turn.upscaled.outputWidth,
+            outputHeight: turn.upscaled.outputHeight,
             scale: scale.rawValue,
             creativity: creativity.rawValue,
             creativityLabel: creativity.semanticLabel,
             wasDownscaledForOutputCap: false,
-            preservedICCProfile: decoded.colorSpaceICCData != nil,
-            preservedAlpha: outputAlpha != nil,
+            preservedICCProfile: sourceMeta.colorSpaceICCData != nil,
+            preservedAlpha: turn.outputAlpha != nil && (format == .png || format == .tiff || format == .heic),
             preservedGainMap: false,
-            tierID: loadStats.tierID,
-            heapMiB: upscaled.heapSizeBytes / (1024 * 1024),
+            tierID: turn.loadStats.tierID,
+            heapMiB: turn.upscaled.heapSizeBytes / (1024 * 1024),
             ringBufferMiB: 0,
-            psoArchiveHit: loadStats.psoArchiveHit,
-            psoCompileMilliseconds: loadStats.psoCompileMilliseconds,
+            psoArchiveHit: turn.loadStats.psoArchiveHit,
+            psoCompileMilliseconds: turn.loadStats.psoCompileMilliseconds,
             tileRows: 1,
             tileColumns: 1,
             totalTiles: 1,
-            vaeEncGpuMilliseconds: upscaled.vaeEncGpuMilliseconds,
-            ditGpuMilliseconds: upscaled.ditGpuMilliseconds,
-            vaeDecGpuMilliseconds: upscaled.vaeDecGpuMilliseconds,
-            tilingGpuMilliseconds: upscaled.tilingGpuMilliseconds,
-            totalGpuMilliseconds: upscaled.totalGpuMilliseconds,
+            vaeEncGpuMilliseconds: turn.upscaled.vaeEncGpuMilliseconds,
+            ditGpuMilliseconds: turn.upscaled.ditGpuMilliseconds,
+            vaeDecGpuMilliseconds: turn.upscaled.vaeDecGpuMilliseconds,
+            tilingGpuMilliseconds: turn.upscaled.tilingGpuMilliseconds,
+            totalGpuMilliseconds: turn.upscaled.totalGpuMilliseconds,
             totalWallMilliseconds: wallMs
         )
     }
@@ -1095,46 +1678,26 @@ public enum UpcelloImagePipeline {
         onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
     ) async throws -> InMemoryResult {
         let wallStart = CFAbsoluteTimeGetCurrent()
+        try await checkThermalSafetyBeforeDispatch()
+
         let plan = TileGridPlanner.plan(
             inputSize: PixelSize(width: decoded.width, height: decoded.height),
             scale: scale.rawValue
         )
-        let loadStats = try await engine.loadModel(at: modelURL)
-
-        let workingRGB: [Float]
-        let workingAlpha: [Float]?
-        if plan.wasDownscaledForOutputCap {
-            workingRGB = try await engine.bicubicResizeHWC(
-                srcHWC: decoded.rgbHWC,
-                srcWidth: decoded.width,
-                srcHeight: decoded.height,
-                channels: 3,
-                dstWidth: plan.workingInputSize.width,
-                dstHeight: plan.workingInputSize.height,
-                clamp01: true
-            )
-            if let alpha = decoded.alphaPlane {
-                workingAlpha = try await engine.bicubicResizeHWC(
-                    srcHWC: alpha,
-                    srcWidth: decoded.width,
-                    srcHeight: decoded.height,
-                    channels: 1,
-                    dstWidth: plan.workingInputSize.width,
-                    dstHeight: plan.workingInputSize.height,
-                    clamp01: true
-                )
-            } else {
-                workingAlpha = nil
-            }
-        } else {
-            workingRGB = decoded.rgbHWC
-            workingAlpha = decoded.alphaPlane
-        }
-
-        let upscaled = try await engine.upscaleRGBImage(
-            srcRGBHWC: workingRGB,
-            srcWidth: plan.workingInputSize.width,
-            srcHeight: plan.workingInputSize.height,
+        let gm = decoded.gainMap
+        let rawTurn = try await engine.runCompleteUpscaleTurn(
+            modelURL: modelURL,
+            srcRGBHWC: decoded.rgbHWC,
+            srcWidth: decoded.width,
+            srcHeight: decoded.height,
+            workingWidth: plan.workingInputSize.width,
+            workingHeight: plan.workingInputSize.height,
+            wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
+            alphaPlane: decoded.alphaPlane,
+            gainMapPlane: gm?.plane,
+            gainMapWidth: gm?.width ?? 0,
+            gainMapHeight: gm?.height ?? 0,
+            gainMapChannels: gm?.channels ?? 0,
             scale: scale,
             creativity: creativity,
             forceStrip512MiB: forceStrip512MiB,
@@ -1142,42 +1705,16 @@ public enum UpcelloImagePipeline {
             shouldCancel: { Task.isCancelled }
         )
 
-        let outputAlpha: [Float]?
-        if let alpha = workingAlpha {
-            outputAlpha = (scale == .x1) ? alpha : try await engine.bicubicResizeHWC(
-                srcHWC: alpha,
-                srcWidth: plan.workingInputSize.width,
-                srcHeight: plan.workingInputSize.height,
-                channels: 1,
-                dstWidth: upscaled.outputWidth,
-                dstHeight: upscaled.outputHeight,
-                clamp01: true
-            )
-        } else {
-            outputAlpha = nil
-        }
-
         let outputGainMap: UpcelloGainMapData?
-        if let gm = decoded.gainMap {
-            let ratioW = Double(upscaled.outputWidth) / Double(decoded.width)
-            let ratioH = Double(upscaled.outputHeight) / Double(decoded.height)
-            let gmOutW = max(1, Int((Double(gm.width) * ratioW).rounded()))
-            let gmOutH = max(1, Int((Double(gm.height) * ratioH).rounded()))
-            let resizedGM = try await engine.bicubicResizeHWC(
-                srcHWC: gm.plane,
-                srcWidth: gm.width,
-                srcHeight: gm.height,
-                channels: 1,
-                dstWidth: gmOutW,
-                dstHeight: gmOutH,
-                clamp01: true
-            )
+        if let gm, let resized = rawTurn.outputGainMap {
             outputGainMap = UpcelloGainMapData(
                 auxiliaryType: gm.auxiliaryType,
-                width: gmOutW,
-                height: gmOutH,
-                plane: resizedGM,
-                metadata: gm.metadata
+                width: resized.width,
+                height: resized.height,
+                channels: gm.channels,
+                plane: resized.plane,
+                metadata: gm.metadata,
+                colorSpace: gm.colorSpace
             )
         } else {
             outputGainMap = nil
@@ -1193,36 +1730,36 @@ public enum UpcelloImagePipeline {
             inputHeight: decoded.height,
             workingWidth: plan.workingInputSize.width,
             workingHeight: plan.workingInputSize.height,
-            outputWidth: upscaled.outputWidth,
-            outputHeight: upscaled.outputHeight,
+            outputWidth: rawTurn.upscaled.outputWidth,
+            outputHeight: rawTurn.upscaled.outputHeight,
             scale: scale.rawValue,
             creativity: creativity.rawValue,
             creativityLabel: creativity.semanticLabel,
             wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
             preservedICCProfile: decoded.colorSpaceICCData != nil,
-            preservedAlpha: outputAlpha != nil,
+            preservedAlpha: rawTurn.outputAlpha != nil,
             preservedGainMap: outputGainMap != nil,
-            tierID: loadStats.tierID,
-            heapMiB: upscaled.heapSizeBytes / (1024 * 1024),
-            ringBufferMiB: Double(upscaled.ringBufferBytes) / (1024.0 * 1024.0),
-            psoArchiveHit: loadStats.psoArchiveHit,
-            psoCompileMilliseconds: loadStats.psoCompileMilliseconds,
-            tileRows: upscaled.tileRows,
-            tileColumns: upscaled.tileColumns,
-            totalTiles: upscaled.totalTiles,
-            vaeEncGpuMilliseconds: upscaled.vaeEncGpuMilliseconds,
-            ditGpuMilliseconds: upscaled.ditGpuMilliseconds,
-            vaeDecGpuMilliseconds: upscaled.vaeDecGpuMilliseconds,
-            tilingGpuMilliseconds: upscaled.tilingGpuMilliseconds,
-            totalGpuMilliseconds: upscaled.totalGpuMilliseconds,
+            tierID: rawTurn.loadStats.tierID,
+            heapMiB: rawTurn.upscaled.heapSizeBytes / (1024 * 1024),
+            ringBufferMiB: Double(rawTurn.upscaled.ringBufferBytes) / (1024.0 * 1024.0),
+            psoArchiveHit: rawTurn.loadStats.psoArchiveHit,
+            psoCompileMilliseconds: rawTurn.loadStats.psoCompileMilliseconds,
+            tileRows: rawTurn.upscaled.tileRows,
+            tileColumns: rawTurn.upscaled.tileColumns,
+            totalTiles: rawTurn.upscaled.totalTiles,
+            vaeEncGpuMilliseconds: rawTurn.upscaled.vaeEncGpuMilliseconds,
+            ditGpuMilliseconds: rawTurn.upscaled.ditGpuMilliseconds,
+            vaeDecGpuMilliseconds: rawTurn.upscaled.vaeDecGpuMilliseconds,
+            tilingGpuMilliseconds: rawTurn.upscaled.tilingGpuMilliseconds,
+            totalGpuMilliseconds: rawTurn.upscaled.totalGpuMilliseconds,
             totalWallMilliseconds: wallMs
         )
         return InMemoryResult(
-            rgbHWC: upscaled.rgbHWC,
-            alphaPlane: outputAlpha,
+            rgbHWC: rawTurn.upscaled.rgbHWC,
+            alphaPlane: rawTurn.outputAlpha,
             gainMap: outputGainMap,
-            width: upscaled.outputWidth,
-            height: upscaled.outputHeight,
+            width: rawTurn.upscaled.outputWidth,
+            height: rawTurn.upscaled.outputHeight,
             isPreviewCrop: false,
             previewCropNormalizedRect: CGRect(x: 0, y: 0, width: 1, height: 1),
             summary: summary
@@ -1242,7 +1779,7 @@ public enum UpcelloImagePipeline {
         engine: UpcelloInferenceEngine = .shared
     ) async throws -> InMemoryResult {
         let wallStart = CFAbsoluteTimeGetCurrent()
-        let loadStats = try await engine.loadModel(at: modelURL)
+        try await checkThermalSafetyBeforeDispatch()
 
         let lqSize = scale.lqTileSize
         let cropW = min(decoded.width, lqSize)
@@ -1265,31 +1802,25 @@ public enum UpcelloImagePipeline {
             }
         }
 
-        let upscaled = try await engine.upscaleRGBImage(
+        let rawTurn = try await engine.runCompleteUpscaleTurn(
+            modelURL: modelURL,
             srcRGBHWC: cropRGB,
             srcWidth: cropW,
             srcHeight: cropH,
+            workingWidth: cropW,
+            workingHeight: cropH,
+            wasDownscaledForOutputCap: false,
+            alphaPlane: cropAlpha,
+            gainMapPlane: nil,
+            gainMapWidth: 0,
+            gainMapHeight: 0,
+            gainMapChannels: 0,
             scale: scale,
             creativity: creativity,
             forceStrip512MiB: forceStrip512MiB,
             onTileProgress: nil,
             shouldCancel: { Task.isCancelled }
         )
-
-        let outputAlpha: [Float]?
-        if let a = cropAlpha {
-            outputAlpha = (scale == .x1) ? a : try await engine.bicubicResizeHWC(
-                srcHWC: a,
-                srcWidth: cropW,
-                srcHeight: cropH,
-                channels: 1,
-                dstWidth: upscaled.outputWidth,
-                dstHeight: upscaled.outputHeight,
-                clamp01: true
-            )
-        } else {
-            outputAlpha = nil
-        }
 
         let normRect = CGRect(
             x: Double(ox) / Double(max(1, decoded.width)),
@@ -1307,36 +1838,36 @@ public enum UpcelloImagePipeline {
             inputHeight: cropH,
             workingWidth: cropW,
             workingHeight: cropH,
-            outputWidth: upscaled.outputWidth,
-            outputHeight: upscaled.outputHeight,
+            outputWidth: rawTurn.upscaled.outputWidth,
+            outputHeight: rawTurn.upscaled.outputHeight,
             scale: scale.rawValue,
             creativity: creativity.rawValue,
             creativityLabel: creativity.semanticLabel,
             wasDownscaledForOutputCap: false,
             preservedICCProfile: decoded.colorSpaceICCData != nil,
-            preservedAlpha: outputAlpha != nil,
+            preservedAlpha: rawTurn.outputAlpha != nil,
             preservedGainMap: false,
-            tierID: loadStats.tierID,
-            heapMiB: upscaled.heapSizeBytes / (1024 * 1024),
+            tierID: rawTurn.loadStats.tierID,
+            heapMiB: rawTurn.upscaled.heapSizeBytes / (1024 * 1024),
             ringBufferMiB: 0,
-            psoArchiveHit: loadStats.psoArchiveHit,
-            psoCompileMilliseconds: loadStats.psoCompileMilliseconds,
+            psoArchiveHit: rawTurn.loadStats.psoArchiveHit,
+            psoCompileMilliseconds: rawTurn.loadStats.psoCompileMilliseconds,
             tileRows: 1,
             tileColumns: 1,
             totalTiles: 1,
-            vaeEncGpuMilliseconds: upscaled.vaeEncGpuMilliseconds,
-            ditGpuMilliseconds: upscaled.ditGpuMilliseconds,
-            vaeDecGpuMilliseconds: upscaled.vaeDecGpuMilliseconds,
-            tilingGpuMilliseconds: upscaled.tilingGpuMilliseconds,
-            totalGpuMilliseconds: upscaled.totalGpuMilliseconds,
+            vaeEncGpuMilliseconds: rawTurn.upscaled.vaeEncGpuMilliseconds,
+            ditGpuMilliseconds: rawTurn.upscaled.ditGpuMilliseconds,
+            vaeDecGpuMilliseconds: rawTurn.upscaled.vaeDecGpuMilliseconds,
+            tilingGpuMilliseconds: rawTurn.upscaled.tilingGpuMilliseconds,
+            totalGpuMilliseconds: rawTurn.upscaled.totalGpuMilliseconds,
             totalWallMilliseconds: wallMs
         )
         return InMemoryResult(
-            rgbHWC: upscaled.rgbHWC,
-            alphaPlane: outputAlpha,
+            rgbHWC: rawTurn.upscaled.rgbHWC,
+            alphaPlane: rawTurn.outputAlpha,
             gainMap: nil,
-            width: upscaled.outputWidth,
-            height: upscaled.outputHeight,
+            width: rawTurn.upscaled.outputWidth,
+            height: rawTurn.upscaled.outputHeight,
             isPreviewCrop: true,
             previewCropNormalizedRect: normRect,
             summary: summary

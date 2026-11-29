@@ -23,7 +23,11 @@ std::vector<uint32_t> computeTilePositions(uint32_t length, uint32_t tileSize, u
 
 template <typename T>
 uint64_t pushTilingParam(UpcelloMetal4EngineOpaque *eng, const T &val) {
+    static_assert(sizeof(T) <= 256u, "Tiling param struct exceeds 256-byte slot");
     uint64_t off = eng->vaeParamCursor;
+    if (off + 256u > eng->bufVAEParams.length) {
+        __builtin_trap();
+    }
     eng->vaeParamCursor += 256u;
     std::memcpy(static_cast<uint8_t *>(eng->bufVAEParams.contents) + off, &val, sizeof(T));
     return eng->bufVAEParams.gpuAddress + off;
@@ -76,8 +80,13 @@ bool upcello_engine_bicubic_resize_hwc(
         copyErr(errorMessageOut, @"Engine tiling kernels not initialized or null buffer.");
         return false;
     }
-    if (srcWidth == 0 || srcHeight == 0 || dstWidth == 0 || dstHeight == 0 || channels < 1 || channels > 4) {
-        copyErr(errorMessageOut, @"Invalid dimensions or channel count (must be 1..4) for bicubic resize.");
+    if (engine->poisonedByTimeout) {
+        copyErr(errorMessageOut, @"Metal 4.1 engine was retired after a GPU timeout; reload the model.");
+        return false;
+    }
+    if (srcWidth == 0 || srcHeight == 0 || dstWidth == 0 || dstHeight == 0 || channels < 1 || channels > 4 ||
+        srcWidth > 32768u || srcHeight > 32768u || dstWidth > 32768u || dstHeight > 32768u) {
+        copyErr(errorMessageOut, @"Invalid dimensions or channel count (must be 1..4, <= 32768 px) for bicubic resize.");
         return false;
     }
 
@@ -123,7 +132,7 @@ bool upcello_engine_bicubic_resize_hwc(
         [engine->cmdBuf endCommandBuffer];
 
         NSString *errText = nil;
-        if (!commitAndWaitSync(engine->queue, engine->cmdBuf, nullptr, &errText)) {
+        if (!commitAndWaitEngine(engine, nullptr, &errText, tmpRS)) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"GPU bicubic resize failed: %@", errText]);
             return false;
         }
@@ -151,8 +160,12 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
         copyErr(rep.errorMessage, @"Engine VAE/tiling not initialized or null image buffer.");
         return rep;
     }
-    if (srcWidth == 0 || srcHeight == 0) {
-        copyErr(rep.errorMessage, @"Source image dimensions must be positive.");
+    if (engine->poisonedByTimeout) {
+        copyErr(rep.errorMessage, @"Metal 4.1 engine was retired after a GPU timeout; reload the model.");
+        return rep;
+    }
+    if (srcWidth == 0 || srcHeight == 0 || srcWidth > 8192u || srcHeight > 8192u) {
+        copyErr(rep.errorMessage, @"Source image dimensions must be in 1..8192 px.");
         return rep;
     }
     const uint32_t clampedScale = (scale == 1u || scale == 2u) ? scale : 4u;
@@ -221,8 +234,27 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
         if (bufEmitStrip) [jobRS addAllocation:bufEmitStrip];
         [jobRS commit];
 
+        // Scope-guard active CB-level cancellation hooks on engine
+        struct CancelScopeGuard {
+            UpcelloMetal4EngineOpaque *eng;
+            CancelScopeGuard(UpcelloMetal4EngineOpaque *e, UpcelloCancelCheckCallback fn, void *ctx) : eng(e) {
+                eng->activeCancelFn = fn;
+                eng->activeCancelCtx = ctx;
+                eng->activeCancelled = false;
+            }
+            ~CancelScopeGuard() {
+                eng->activeCancelFn = nullptr;
+                eng->activeCancelCtx = nullptr;
+                eng->activeCancelled = false;
+            }
+        } cancelGuard(engine, cancelCheckCallback, callbackUserData);
+
         NSString *errText = nil;
         auto runTilingCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
+            if (checkEngineCancelled(engine)) {
+                errText = @"Cancelled";
+                return false;
+            }
             engine->vaeParamCursor = 0u;
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
@@ -233,7 +265,7 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
             [enc endEncoding];
             [engine->cmdBuf endCommandBuffer];
             double ms = 0.0;
-            if (!commitAndWaitSync(engine->queue, engine->cmdBuf, &ms, &errText)) return false;
+            if (!commitAndWaitEngine(engine, &ms, &errText, jobRS)) return false;
             rep.tilingGpuMilliseconds += ms;
             return true;
         };
@@ -306,6 +338,11 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                     [enc dispatchThreadgroups:MTLSizeMake(1024u / 16u, 1024u / 16u, 1u)
                         threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
                 })) {
+                    if (engine->activeCancelled) {
+                        rep.cancelled = true;
+                        rep.completedTiles = completedTiles;
+                        return rep;
+                    }
                     copyErr(rep.errorMessage, [NSString stringWithFormat:@"Tile (%u,%u) bicubic failed: %@", r, c, errText]);
                     return rep;
                 }
@@ -319,6 +356,11 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                     forceStrip512MiB,
                     nullptr  // leave decoded RGB in engine->bufRgbShared!
                 );
+                if (engine->activeCancelled) {
+                    rep.cancelled = true;
+                    rep.completedTiles = completedTiles;
+                    return rep;
+                }
                 if (!tileRep.succeeded) {
                     std::snprintf(rep.errorMessage, 512, "Tile (%u,%u) inference failed: %s", r, c, tileRep.errorMessage);
                     return rep;
@@ -344,6 +386,11 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                         [enc dispatchThreadgroups:MTLSizeMake(1024u / 16u, 1024u / 16u, 1u)
                             threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
                     })) {
+                        if (engine->activeCancelled) {
+                            rep.cancelled = true;
+                            rep.completedTiles = completedTiles;
+                            return rep;
+                        }
                         copyErr(rep.errorMessage, [NSString stringWithFormat:@"Tile (%u,%u) Hann blend failed: %@", r, c, errText]);
                         return rep;
                     }
@@ -388,6 +435,11 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                         [enc dispatchThreadgroups:MTLSizeMake((outW + 15u) / 16u, (chunkRows + 15u) / 16u, 1u)
                             threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
                     })) {
+                        if (engine->activeCancelled) {
+                            rep.cancelled = true;
+                            rep.completedTiles = completedTiles;
+                            return rep;
+                        }
                         copyErr(rep.errorMessage, [NSString stringWithFormat:@"Ring row finalize [%u..%u) failed: %@", startY, startY + chunkRows, errText]);
                         return rep;
                     }

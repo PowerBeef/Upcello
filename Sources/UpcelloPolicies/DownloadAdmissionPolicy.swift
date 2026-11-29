@@ -15,9 +15,10 @@ public struct DownloadAdmissionRequest: Codable, Equatable, Sendable {
     public static let cellularConsentThresholdBytes: UInt64 = 200 * 1_000_000 // 200 MB
 
     public var totalRequiredBytes: UInt64 {
-        downloadBytes
-            .addingReportingOverflow(cacheHeadroomBytes).partialValue
-            .addingReportingOverflow(safetyMarginBytes).partialValue
+        let (sum1, overflow1) = downloadBytes.addingReportingOverflow(cacheHeadroomBytes)
+        if overflow1 { return .max }
+        let (sum2, overflow2) = sum1.addingReportingOverflow(safetyMarginBytes)
+        return overflow2 ? .max : sum2
     }
 
     public init(

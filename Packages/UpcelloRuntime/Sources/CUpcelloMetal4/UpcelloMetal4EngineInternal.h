@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -155,6 +157,10 @@ inline NSUInteger alignUp(NSUInteger v, NSUInteger a) {
     return (r == 0) ? v : (v + (a - r));
 }
 
+inline bool checkSpan(uint64_t off, uint64_t len, uint64_t limit) {
+    return off <= limit && len <= (limit - off);
+}
+
 inline void copyErr(char dst[512], NSString *msg) {
     if (!dst) return;
     const char *cstr = msg ? msg.UTF8String : "Unknown Metal 4.1 engine error";
@@ -181,42 +187,41 @@ inline float bf16ToFloat(uint16_t b) {
 inline uint16_t floatToBF16(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return 0x7FC0u; // Preserve canonical quiet NaN without overflowing into ±0
+    }
     u += 0x7FFFu + ((u >> 16) & 1u);
     return static_cast<uint16_t>(u >> 16);
 }
 
-inline bool commitAndWaitSync(
-    id<MTL4CommandQueue> queue,
-    id<MTL4CommandBuffer> cb,
-    double *outGpuMs,
-    NSString **outErr
-) {
-    __block bool ok = false;
-    __block double gpuMs = 0.0;
-    __block NSString *errText = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
-    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-        if (fb.error != nil) {
-            ok = false;
-            errText = fb.error.localizedDescription;
-        } else {
-            ok = true;
-            gpuMs = (fb.GPUEndTime - fb.GPUStartTime) * 1000.0;
-        }
-        dispatch_semaphore_signal(sem);
-    }];
-    id<MTL4CommandBuffer> cbs[1] = {cb};
-    [queue commit:cbs count:1 options:opts];
-    long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC));
-    if (timedOut != 0) {
-        if (outErr) *outErr = @"MTL4 commit timed out after 30s.";
-        return false;
+struct VaeTensorKey {
+    const void *bufPtr;
+    uint32_t rankTag;
+    uint32_t d0;
+    uint32_t d1;
+    uint32_t d2;
+
+    bool operator==(const VaeTensorKey &other) const = default;
+};
+
+struct VaeTensorKeyHash {
+    size_t operator()(const VaeTensorKey &k) const noexcept {
+        size_t h = reinterpret_cast<uintptr_t>(k.bufPtr) * 0x9E3779B97F4A7C15ull;
+        h ^= (static_cast<size_t>(k.rankTag) << 56)
+           ^ (static_cast<size_t>(k.d0) << 32)
+           ^ (static_cast<size_t>(k.d1) << 16)
+           ^ static_cast<size_t>(k.d2);
+        return h;
     }
-    if (outGpuMs) *outGpuMs = gpuMs;
-    if (!ok && outErr) *outErr = errText;
-    return ok;
-}
+};
+
+struct CommitSyncState {
+    std::mutex mtx;
+    bool timedOut = false;
+    bool ok = false;
+    double gpuMs = 0.0;
+    NSString *errText = nil;
+};
 
 inline void encodeBarrier(id<MTL4ComputeCommandEncoder> enc, bool alias = false) {
     MTL4VisibilityOptions vis = alias
@@ -326,10 +331,17 @@ struct UpcelloMetal4EngineOpaque {
     // UPCM zero-copy mmap container
     id<MTLBuffer> mmapBuf = nil;
     size_t fileSize = 0;
+    size_t pageAlignedSize = 0;
     uint32_t tierId = 0;
     uint32_t numBlocks = 0;
     uint32_t numBakedTimesteps = 0;
     std::vector<float> bakedTimesteps;
+
+    // Timeout retirement & sub-second CB cancellation state
+    bool poisonedByTimeout = false;
+    UpcelloCancelCheckCallback activeCancelFn = nullptr;
+    void *activeCancelCtx = nullptr;
+    bool activeCancelled = false;
 
     // Shared DiT table byte offsets in mmapBuf
     uint64_t blockCondOffset = 0;
@@ -418,8 +430,8 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLBuffer> vaeBufSave2Rows  = nil;   // 2 * 1024 * 128 * 2 B = 512 KiB
     id<MTLBuffer> vaeBufDecIn      = nil;   // 128 * 128 * 16 * 2 B = 512 KiB
 
-    // Cached dynamic MTLTensor views for VAE activation buffers
-    std::unordered_map<uint64_t, id<MTLTensor>> vaeTensorCache;
+    // Cached dynamic MTLTensor views for VAE activation buffers (exact lossless key!)
+    std::unordered_map<upcello::VaeTensorKey, id<MTLTensor>, upcello::VaeTensorKeyHash> vaeTensorCache;
     NSMutableArray<id<MTLAllocation>> *vaeAuxAllocations = nil;
 
     // Shared host-visible I/O staging & parameter buffers
@@ -479,6 +491,115 @@ struct UpcelloMetal4EngineOpaque {
 };
 
 namespace upcello {
+
+inline bool checkEngineCancelled(UpcelloMetal4EngineOpaque *eng) {
+    if (eng && eng->activeCancelFn && eng->activeCancelFn(eng->activeCancelCtx)) {
+        eng->activeCancelled = true;
+        return true;
+    }
+    return eng ? eng->activeCancelled : false;
+}
+
+/// Safe Metal 4.1 synchronous commit with heap-owned feedback state and GPU resource retention
+/// on host timeout (eliminating allocator reset & mmap UAF if a CB exceeds 30 s).
+inline bool commitAndWaitEngine(
+    UpcelloMetal4EngineOpaque *eng,
+    double *outGpuMs,
+    NSString **outErr,
+    id<MTLResidencySet> extraResidencySet = nil
+) {
+    if (!eng || eng->poisonedByTimeout) {
+        if (outErr) *outErr = @"Metal 4.1 engine was retired after a previous GPU timeout; reload the model.";
+        return false;
+    }
+    auto state = std::make_shared<CommitSyncState>();
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+    // Strongly retain all GPU resources referenced by this CB until Metal's feedback handler runs.
+    id<MTL4CommandAllocator> keepAlloc = eng->allocator;
+    id<MTL4CommandBuffer> keepCB = eng->cmdBuf;
+    id<MTLHeap> keepHeap = eng->activationHeap;
+    id<MTLBuffer> keepMmap = eng->mmapBuf;
+    id<MTLResidencySet> keepW = eng->weightResidencySet;
+    id<MTLResidencySet> keepA = eng->arenaResidencySet;
+    id<MTLResidencySet> keepExtra = extraResidencySet;
+
+    MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        (void)keepAlloc;
+        (void)keepCB;
+        (void)keepHeap;
+        (void)keepMmap;
+        (void)keepW;
+        (void)keepA;
+        (void)keepExtra;
+        std::lock_guard<std::mutex> lock(state->mtx);
+        if (fb.error != nil) {
+            state->ok = false;
+            state->errText = fb.error.localizedDescription;
+        } else {
+            state->ok = true;
+            state->gpuMs = (fb.GPUEndTime - fb.GPUStartTime) * 1000.0;
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+    id<MTL4CommandBuffer> cbs[1] = {eng->cmdBuf};
+    [eng->queue commit:cbs count:1 options:opts];
+    long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC));
+    if (timedOut != 0) {
+        {
+            std::lock_guard<std::mutex> lock(state->mtx);
+            state->timedOut = true;
+        }
+        eng->poisonedByTimeout = true;
+        if (outErr) *outErr = @"MTL4 commit timed out after 30s; engine retired safely to prevent GPU UAF.";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(state->mtx);
+    if (outGpuMs) *outGpuMs = state->gpuMs;
+    if (!state->ok && outErr) *outErr = state->errText;
+    return state->ok;
+}
+
+inline bool resolveTimestepIndex(
+    const UpcelloMetal4EngineOpaque *eng,
+    float timestep,
+    uint32_t requestedIdx,
+    uint32_t &outIdx,
+    NSString **outErr
+) {
+    if (!eng || eng->bakedTimesteps.empty()) {
+        if (outErr) *outErr = @"UPCM container has no baked timesteps.";
+        return false;
+    }
+    if (requestedIdx < eng->bakedTimesteps.size() &&
+        std::fabs(eng->bakedTimesteps[requestedIdx] - timestep) <= 1e-3f) {
+        outIdx = requestedIdx;
+        return true;
+    }
+    uint32_t bestIdx = 0u;
+    float bestDist = 1e30f;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(eng->bakedTimesteps.size()); ++i) {
+        float d = std::fabs(eng->bakedTimesteps[i] - timestep);
+        if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+        }
+    }
+    if (bestDist <= 1e-3f) {
+        outIdx = bestIdx;
+        return true;
+    }
+    if (requestedIdx < eng->bakedTimesteps.size()) {
+        outIdx = requestedIdx;
+        return true;
+    }
+    if (outErr) {
+        *outErr = [NSString stringWithFormat:@"Timestep %.4f / index %u not found in loaded UPCM (%u baked timesteps).",
+                   timestep, requestedIdx, eng->numBakedTimesteps];
+    }
+    return false;
+}
 
 id<MTLComputePipelineState> compileCachedPSO(
     UpcelloMetal4EngineOpaque *eng,

@@ -133,47 +133,88 @@ kernel void tiling_bicubic_resize_hwc(
     const float sx = (float(gid.x) + 0.5f) * scaleX - 0.5f;
     const float sy = (float(gid.y) + 0.5f) * scaleY - 0.5f;
 
-    const int ix = int(floor(sx));
-    const int iy = int(floor(sy));
-    const float fx = sx - float(ix);
-    const float fy = sy - float(iy);
-
-    float wx[4];
-    float wy[4];
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < 4; ++i) {
-        wx[i] = keys_cubic_weight(fx - float(i - 1));
-        wy[i] = keys_cubic_weight(fy - float(i - 1));
-    }
-
     const int maxX = int(P.srcW) - 1;
     const int maxY = int(P.srcH) - 1;
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    #pragma clang loop unroll(full)
-    for (int j = 0; j < 4; ++j) {
-        const uint py = uint(clamp(iy + (j - 1), 0, maxY));
-        const float wj = wy[j];
-        float row[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (scaleX <= 1.0f && scaleY <= 1.0f) {
+        // Fast exact 4x4 Keys Bicubic upsampling / 1:1 path
+        const int ix = int(floor(sx));
+        const int iy = int(floor(sy));
+        const float fx = sx - float(ix);
+        const float fy = sy - float(iy);
+
+        float wx[4];
+        float wy[4];
         #pragma clang loop unroll(full)
         for (int i = 0; i < 4; ++i) {
-            const uint px = uint(clamp(ix + (i - 1), 0, maxX));
-            const uint idx = (py * P.srcW + px) * C;
-            const float wi = wx[i];
+            wx[i] = keys_cubic_weight(fx - float(i - 1));
+            wy[i] = keys_cubic_weight(fy - float(i - 1));
+        }
+
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            const ulong py = ulong(clamp(iy + (j - 1), 0, maxY));
+            const float wj = wy[j];
+            float row[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < 4; ++i) {
+                const ulong px = ulong(clamp(ix + (i - 1), 0, maxX));
+                const ulong idx = (py * ulong(P.srcW) + px) * ulong(C);
+                const float wi = wx[i];
+                for (uint c = 0; c < C; ++c) {
+                    row[c] += wi * srcHWC[idx + ulong(c)];
+                }
+            }
             for (uint c = 0; c < C; ++c) {
-                row[c] += wi * srcHWC[idx + c];
+                acc[c] += wj * row[c];
             }
         }
+    } else {
+        // Anti-aliased widened Keys Bicubic filter when downscaling oversized (> 8192 px) inputs
+        const float supX = max(1.0f, scaleX);
+        const float supY = max(1.0f, scaleY);
+        const float invSupX = 1.0f / supX;
+        const float invSupY = 1.0f / supY;
+        const int xMin = int(ceil(sx - 2.0f * supX));
+        const int xMax = int(floor(sx + 2.0f * supX));
+        const int yMin = int(ceil(sy - 2.0f * supY));
+        const int yMax = int(floor(sy + 2.0f * supY));
+
+        float wSumY = 0.0f;
+        for (int syi = yMin; syi <= yMax; ++syi) {
+            const float wj = keys_cubic_weight((float(syi) - sy) * invSupY);
+            if (wj == 0.0f) continue;
+            const ulong py = ulong(clamp(syi, 0, maxY));
+            float row[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float wSumX = 0.0f;
+            for (int sxi = xMin; sxi <= xMax; ++sxi) {
+                const float wi = keys_cubic_weight((float(sxi) - sx) * invSupX);
+                if (wi == 0.0f) continue;
+                const ulong px = ulong(clamp(sxi, 0, maxX));
+                const ulong idx = (py * ulong(P.srcW) + px) * ulong(C);
+                for (uint c = 0; c < C; ++c) {
+                    row[c] += wi * srcHWC[idx + ulong(c)];
+                }
+                wSumX += wi;
+            }
+            const float invWX = (fabs(wSumX) > 1e-6f) ? (1.0f / wSumX) : 0.0f;
+            for (uint c = 0; c < C; ++c) {
+                acc[c] += wj * (row[c] * invWX);
+            }
+            wSumY += wj;
+        }
+        const float invWY = (fabs(wSumY) > 1e-6f) ? (1.0f / wSumY) : 0.0f;
         for (uint c = 0; c < C; ++c) {
-            acc[c] += wj * row[c];
+            acc[c] *= invWY;
         }
     }
 
-    const uint dstIdx = (gid.y * P.dstW + gid.x) * C;
+    const ulong dstIdx = (ulong(gid.y) * ulong(P.dstW) + ulong(gid.x)) * ulong(C);
     for (uint c = 0; c < C; ++c) {
         float v = acc[c];
         if (P.clamp01 != 0u) v = clamp(v, 0.0f, 1.0f);
-        dstHWC[dstIdx + c] = v;
+        dstHWC[dstIdx + ulong(c)] = v;
     }
 }
 

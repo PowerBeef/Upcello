@@ -47,12 +47,14 @@ public struct MCPDirectoryAllowlist: Sendable {
 /// Minimal, zero-dependency JSON-RPC 2.0 MCP stdio server (`protocolVersion: 2025-03-26`).
 public enum UpcelloMCPServer {
     public static let protocolVersion = "2025-03-26"
+    public static let maxIncomingMessageBytes = 16 * 1_048_576 // 16 MiB stdin line ceiling
 
     public static func runStdio(allowlist: MCPDirectoryAllowlist) async -> Int32 {
         let stdin = FileHandle.standardInput
         var buffer = Data()
+        var discardingOversizedLine = false
 
-        while true {
+        while !Task.isCancelled {
             let chunk: Data
             do {
                 chunk = try stdin.read(upToCount: 65536) ?? Data()
@@ -60,15 +62,43 @@ public enum UpcelloMCPServer {
                 break
             }
             if chunk.isEmpty { break }
-            buffer.append(chunk)
+
+            if discardingOversizedLine {
+                if let nl = chunk.firstIndex(of: 0x0A) {
+                    discardingOversizedLine = false
+                    buffer = Data(chunk[chunk.index(after: nl)...])
+                } else {
+                    continue
+                }
+            } else {
+                buffer.append(chunk)
+            }
 
             while let newlineIdx = buffer.firstIndex(of: 0x0A) {
                 let lineData = buffer[..<newlineIdx]
                 buffer.removeSubrange(...newlineIdx)
+                if lineData.count > maxIncomingMessageBytes {
+                    if let err = encodeJSONRPCError(id: nil, code: -32600, message: "Invalid Request: message exceeds 16 MiB limit.") {
+                        var framed = err
+                        framed.append(0x0A)
+                        try? FileHandle.standardOutput.write(contentsOf: framed)
+                    }
+                    continue
+                }
                 let trimmed = lineData.filter { $0 != 0x0D }
                 guard !trimmed.isEmpty else { continue }
                 if let responseData = await handleJSONRPCMessage(Data(trimmed), allowlist: allowlist) {
                     var framed = responseData
+                    framed.append(0x0A)
+                    try? FileHandle.standardOutput.write(contentsOf: framed)
+                }
+            }
+
+            if buffer.count > maxIncomingMessageBytes {
+                buffer.removeAll(keepingCapacity: false)
+                discardingOversizedLine = true
+                if let err = encodeJSONRPCError(id: nil, code: -32600, message: "Invalid Request: message exceeds 16 MiB limit.") {
+                    var framed = err
                     framed.append(0x0A)
                     try? FileHandle.standardOutput.write(contentsOf: framed)
                 }
@@ -78,12 +108,53 @@ public enum UpcelloMCPServer {
     }
 
     /// Pure request handler (unit-testable directly without spawning pipes).
+    /// Supports both single JSON-RPC 2.0 objects and JSON-RPC 2.0 batch arrays `[...]`.
     public static func handleJSONRPCMessage(_ data: Data, allowlist: MCPDirectoryAllowlist) async -> Data? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let method = obj["method"] as? String else {
-            return encodeJSONRPCError(id: nil, code: -32700, message: "Parse error: invalid JSON-RPC 2.0 request.")
+        let parsed: Any
+        do {
+            parsed = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        } catch {
+            return encodeJSONRPCError(id: nil, code: -32700, message: "Parse error: malformed JSON.")
         }
+
+        if let batch = parsed as? [Any] {
+            guard !batch.isEmpty else {
+                return encodeJSONRPCError(id: nil, code: -32600, message: "Invalid Request: empty JSON-RPC batch.")
+            }
+            var responses: [Any] = []
+            for item in batch {
+                if let obj = item as? [String: Any] {
+                    if let respObj = await handleSingleRequestObject(obj, allowlist: allowlist) {
+                        responses.append(respObj)
+                    }
+                } else {
+                    responses.append(makeErrorObject(id: nil, code: -32600, message: "Invalid Request: batch element is not an object."))
+                }
+            }
+            guard !responses.isEmpty else { return nil }
+            return try? JSONSerialization.data(withJSONObject: responses, options: [.sortedKeys])
+        }
+
+        guard let obj = parsed as? [String: Any] else {
+            return encodeJSONRPCError(id: nil, code: -32600, message: "Invalid Request: top-level JSON value must be an object or batch array.")
+        }
+        guard let respObj = await handleSingleRequestObject(obj, allowlist: allowlist) else {
+            return nil
+        }
+        return try? JSONSerialization.data(withJSONObject: respObj, options: [.sortedKeys])
+    }
+
+    private static func handleSingleRequestObject(
+        _ obj: [String: Any],
+        allowlist: MCPDirectoryAllowlist
+    ) async -> [String: Any]? {
         let idVal = obj["id"]
+        guard let method = obj["method"] as? String, !method.isEmpty else {
+            return makeErrorObject(id: idVal, code: -32600, message: "Invalid Request: missing string 'method'.")
+        }
+        if let ver = obj["jsonrpc"] as? String, ver != "2.0" {
+            return makeErrorObject(id: idVal, code: -32600, message: "Invalid Request: jsonrpc must be '2.0'.")
+        }
         let isNotification = (idVal == nil)
         let params = (obj["params"] as? [String: Any]) ?? [:]
 
@@ -99,33 +170,56 @@ public enum UpcelloMCPServer {
                     "version": UpcelloCLIRunner.productVersion,
                 ],
             ]
-            return isNotification ? nil : encodeJSONRPCResult(id: idVal, result: result)
+            return isNotification ? nil : makeResultObject(id: idVal, result: result)
 
         case "notifications/initialized":
             return nil
 
         case "ping":
-            return isNotification ? nil : encodeJSONRPCResult(id: idVal, result: [String: Any]())
+            return isNotification ? nil : makeResultObject(id: idVal, result: [String: Any]())
 
         case "tools/list":
             let result: [String: Any] = ["tools": toolSchemas()]
-            return isNotification ? nil : encodeJSONRPCResult(id: idVal, result: result)
+            return isNotification ? nil : makeResultObject(id: idVal, result: result)
 
         case "tools/call":
             guard let toolName = params["name"] as? String else {
-                return encodeJSONRPCError(id: idVal, code: -32602, message: "Missing tool name.")
+                return makeErrorObject(id: idVal, code: -32602, message: "Missing tool name.")
             }
             let args = (params["arguments"] as? [String: Any]) ?? [:]
             let toolResult = await executeTool(name: toolName, arguments: args, allowlist: allowlist)
-            return isNotification ? nil : encodeJSONRPCResult(id: idVal, result: toolResult)
+            return isNotification ? nil : makeResultObject(id: idVal, result: toolResult)
 
         default:
-            return isNotification ? nil : encodeJSONRPCError(id: idVal, code: -32601, message: "Method not found: \(method)")
+            return isNotification ? nil : makeErrorObject(id: idVal, code: -32601, message: "Method not found: \(method)")
         }
     }
 
+    /// Strict catalog-only model resolver for MCP tools: blocks arbitrary filesystem paths
+    /// so untrusted MCP callers can never mmap files outside `--allow-dir` or `ModelStore`.
+    private static func resolveMCPModelURL(specifier: String?) async throws -> URL {
+        guard let spec = specifier, !spec.isEmpty else {
+            return try await ModelStore.shared.resolveModelURL(specifier: nil)
+        }
+        guard let entry = ModelCatalog.entry(id: spec) else {
+            throw NSError(
+                domain: "UpcelloMCP",
+                code: 403,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Access denied: MCP 'model' parameter only accepts registered catalog tier IDs (compact, studio, reference).",
+                ]
+            )
+        }
+        return try await ModelStore.shared.resolveModelURL(specifier: entry.id)
+    }
+
     private static func toolSchemas() -> [[String: Any]] {
-        [
+        let modelSchema: [String: Any] = [
+            "type": "string",
+            "enum": ["compact", "studio", "reference", "kandinsky-sr2-compact", "kandinsky-sr2-studio", "kandinsky-sr2-reference"],
+            "description": "Optional catalog tier ID (compact|studio|reference)",
+        ]
+        return [
             [
                 "name": "upcello_doctor",
                 "description": "Check Apple Silicon Metal 4.1 hardware eligibility, memory tier, and active GPU host lease.",
@@ -146,7 +240,7 @@ public enum UpcelloMCPServer {
                         "outputPath": ["type": "string", "description": "Output image file path inside allowlisted directory"],
                         "scale": ["type": "integer", "enum": [1, 2, 4], "description": "Upscale factor (default: 4)"],
                         "creativity": ["type": "integer", "minimum": 0, "maximum": 8, "description": "Creativity level 0..8 (default: 4)"],
-                        "model": ["type": "string", "description": "Optional tier ID (compact|studio|reference) or path"],
+                        "model": modelSchema,
                         "stripGPS": ["type": "boolean", "description": "Strip GPS metadata on export"],
                     ],
                     "required": ["inputPath", "outputPath"],
@@ -165,7 +259,8 @@ public enum UpcelloMCPServer {
                         "creativity": ["type": "integer", "minimum": 0, "maximum": 8],
                         "cropX": ["type": "integer"],
                         "cropY": ["type": "integer"],
-                        "model": ["type": "string"],
+                        "model": modelSchema,
+                        "stripGPS": ["type": "boolean"],
                     ],
                     "required": ["inputPath", "outputPath"],
                     "additionalProperties": false,
@@ -182,7 +277,7 @@ public enum UpcelloMCPServer {
                         "scale": ["type": "integer", "enum": [1, 2, 4]],
                         "creativity": ["type": "integer", "minimum": 0, "maximum": 8],
                         "recursive": ["type": "boolean"],
-                        "model": ["type": "string"],
+                        "model": modelSchema,
                         "stripGPS": ["type": "boolean"],
                     ],
                     "required": ["inputDirectory", "outputDirectory"],
@@ -220,8 +315,8 @@ public enum UpcelloMCPServer {
             let stripGPS = (arguments["stripGPS"] as? Bool) ?? false
             let modelSpec = arguments["model"] as? String
             do {
-                let modelURL = try await ModelStore.shared.resolveModelURL(specifier: modelSpec)
-                let lease = try EngineHostLease.acquire(hostKind: "upcello-mcp")
+                let modelURL = try await resolveMCPModelURL(specifier: modelSpec)
+                let lease = try await EngineHostLease.acquireAsync(hostKind: "upcello-mcp")
                 defer { lease.release() }
                 let summary = try await UpcelloImagePipeline.upscaleFile(
                     inputURL: inURL,
@@ -249,10 +344,11 @@ public enum UpcelloMCPServer {
             let creativity = CreativityLevel(clamping: (arguments["creativity"] as? Int) ?? 4)
             let cropX = arguments["cropX"] as? Int
             let cropY = arguments["cropY"] as? Int
+            let stripGPS = (arguments["stripGPS"] as? Bool) ?? false
             let modelSpec = arguments["model"] as? String
             do {
-                let modelURL = try await ModelStore.shared.resolveModelURL(specifier: modelSpec)
-                let lease = try EngineHostLease.acquire(hostKind: "upcello-mcp")
+                let modelURL = try await resolveMCPModelURL(specifier: modelSpec)
+                let lease = try await EngineHostLease.acquireAsync(hostKind: "upcello-mcp")
                 defer { lease.release() }
                 let summary = try await UpcelloImagePipeline.previewCrop(
                     inputURL: inURL,
@@ -261,7 +357,8 @@ public enum UpcelloMCPServer {
                     scale: scale,
                     creativity: creativity,
                     cropOriginX: cropX,
-                    cropOriginY: cropY
+                    cropOriginY: cropY,
+                    metadataPolicy: MetadataExportPolicy(stripGPS: stripGPS)
                 )
                 return wrapToolPayload(summary, isError: false)
             } catch {
@@ -283,16 +380,35 @@ public enum UpcelloMCPServer {
             let stripGPS = (arguments["stripGPS"] as? Bool) ?? false
             let modelSpec = arguments["model"] as? String
             do {
-                let modelURL = try await ModelStore.shared.resolveModelURL(specifier: modelSpec)
-                let images = BatchQueueCoordinator.discoverImages(from: [inDirURL], recursive: recursive)
+                let modelURL = try await resolveMCPModelURL(specifier: modelSpec)
+                let discovered = BatchQueueCoordinator.discoverImages(
+                    from: [inDirURL],
+                    recursive: recursive,
+                    resolvingSymlinks: true,
+                    excludingDirectory: outDirURL
+                )
+                // Enforce per-file allowlist check after symlink resolution so symlinks inside
+                // an allowed directory can never escape to read external files!
+                var safeImages: [URL] = []
+                safeImages.reserveCapacity(discovered.count)
+                for candidate in discovered {
+                    guard let validated = allowlist.validatePath(candidate.path) else {
+                        return wrapToolText(
+                            "Access denied: symlink or file '\(candidate.lastPathComponent)' resolves outside --allow-dir.",
+                            isError: true
+                        )
+                    }
+                    safeImages.append(validated)
+                }
                 let cfg = BatchUpscaleConfiguration(
                     modelURL: modelURL,
                     outputDirectory: outDirURL,
+                    inputRootDirectory: inDirURL,
                     scale: scale,
                     creativity: creativity,
                     metadataPolicy: MetadataExportPolicy(stripGPS: stripGPS)
                 )
-                let summary = try await BatchQueueCoordinator.run(inputs: images, config: cfg, hostKind: "upcello-mcp")
+                let summary = try await BatchQueueCoordinator.run(inputs: safeImages, config: cfg, hostKind: "upcello-mcp")
                 return wrapToolPayload(summary, isError: false)
             } catch {
                 return wrapToolText("upcello_batch_upscale failed: \(error.localizedDescription)", isError: true)
@@ -320,18 +436,21 @@ public enum UpcelloMCPServer {
         ]
     }
 
-    private static func encodeJSONRPCResult(id: Any?, result: [String: Any]) -> Data? {
+    private static func makeResultObject(id: Any?, result: [String: Any]) -> [String: Any] {
         var msg: [String: Any] = ["jsonrpc": "2.0", "result": result]
         if let id { msg["id"] = id }
-        return try? JSONSerialization.data(withJSONObject: msg, options: [.sortedKeys])
+        return msg
+    }
+
+    private static func makeErrorObject(id: Any?, code: Int, message: String) -> [String: Any] {
+        [
+            "jsonrpc": "2.0",
+            "id": id ?? NSNull(),
+            "error": ["code": code, "message": message],
+        ]
     }
 
     private static func encodeJSONRPCError(id: Any?, code: Int, message: String) -> Data? {
-        var msg: [String: Any] = [
-            "jsonrpc": "2.0",
-            "error": ["code": code, "message": message],
-        ]
-        msg["id"] = id ?? NSNull()
-        return try? JSONSerialization.data(withJSONObject: msg, options: [.sortedKeys])
+        try? JSONSerialization.data(withJSONObject: makeErrorObject(id: id, code: code, message: message), options: [.sortedKeys])
     }
 }

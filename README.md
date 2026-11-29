@@ -98,7 +98,7 @@ Measured in Release (`-O`, `SWIFT_STRICT_MEMORY_SAFETY = YES`, `MTLLanguageVersi
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/numbers-narrow.svg">
-  <img src="docs/readme/numbers.svg" width="100%" alt="Upcello by the numbers: 56.3 TFLOPs per 1024x1024 tile, 2.2 ms warm PSO load, 512 MiB iOS activation heap with 0.000000 seam diff, minus 2.32 GB offline AdaLN pre-baking, 19.3 TFLOPS BF16 MPP Conv2D, and zero Python at runtime.">
+  <img src="docs/readme/numbers.svg" width="100%" alt="Upcello by the numbers: 56.3 TFLOPs per 1024x1024 tile, 2.2 ms warm PSO load, 512 MiB iOS activation heap with 0.000000 seam diff, minus 2.29 GB offline AdaLN pre-baking, 19.3 TFLOPS BF16 MPP Conv2D, and zero Python at runtime.">
 </picture>
 
 ### Six hard systems problems we solved in M1–M2
@@ -110,7 +110,7 @@ Measured in Release (`-O`, `SWIFT_STRICT_MEMORY_SAFETY = YES`, `MTLLanguageVersi
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/prebake.svg" width="40" height="40" alt=""></td>
-<td><b>Bit-exact <code>−2.32 GB</code> offline AdaLN &amp; cross-attention pre-baking.</b> Upstream <code>Kandinsky-ImageSR-2.0</code> carries 596M FP32 modulation parameters (including 788 MB of dead zero-text cross-attention weights) across 26 fixed timesteps. Pre-evaluating all 50 visual blocks offline collapses <code>2.38 GB</code> into a <code>68.5 MB</code> FP32 lookup table with <code>0.000000</code> error, while pruning dead VAE encoder <code>logvar</code> channels <code>16..31</code>.</td>
+<td><b>Bit-exact <code>−2.29 GB</code> offline AdaLN &amp; cross-attention pre-baking.</b> Upstream <code>Kandinsky-ImageSR-2.0</code> carries 596M FP32 modulation parameters (including 788 MB of dead zero-text cross-attention weights) across 26 fixed timesteps. Pre-evaluating all 50 visual blocks offline collapses <code>2.38 GB</code> into a <code>93.7 MB</code> FP32 lookup table with <code>0.000000</code> error, while pruning dead VAE encoder <code>logvar</code> channels <code>16..31</code>.</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/heap.svg" width="40" height="40" alt=""></td>

@@ -24,10 +24,16 @@ struct M4ViewportAndUITests {
         )
         #expect(abs(vp.zoomScale - 2.0) < 1e-4)
 
-        // Pan clamping at zoomScale = 2.0 -> limit = (2.0 - 1.0) * 0.5 = 0.5
+        // Pan clamping at zoomScale = 2.0 -> exact shader limit = (zoom - 1) / (2 * zoom) = 0.25
         vp.nudgePan(dxFraction: 10.0, dyFraction: -10.0)
-        #expect(abs(vp.panOffset.width - 0.5) < 1e-4)
-        #expect(abs(vp.panOffset.height - (-0.5)) < 1e-4)
+        #expect(abs(vp.panOffset.width - 0.25) < 1e-4)
+        #expect(abs(vp.panOffset.height - (-0.25)) < 1e-4)
+
+        // Pan clamping at 16x -> (16 - 1) / 32 = 0.46875 (never lets image drift off-screen!)
+        vp.zoomScale = 16.0
+        vp.nudgePan(dxFraction: 100.0, dyFraction: -100.0)
+        #expect(abs(vp.panOffset.width - 0.46875) < 1e-4)
+        #expect(abs(vp.panOffset.height - (-0.46875)) < 1e-4)
 
         // Hold-to-compare and flicker A/B flags
         vp.isHoldingOriginal = true

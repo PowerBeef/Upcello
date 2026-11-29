@@ -43,14 +43,17 @@ public final class ViewportInspectionState {
     public var previewCropCenterNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
     /// Baseline sampling filter for the Before side (Keys Bicubic `a = -0.75` vs Nearest).
     public var baselineFilter: BaselineFilterMode = .bicubic
-    /// Active zoom preset or free zoom multiplier relative to Fit (`1.0` = Fit).
-    public var zoomPreset: ViewportZoomPreset = .fit
+    /// Active zoom preset (nil when user pinch-zooms freely away from a preset).
+    public var zoomPreset: ViewportZoomPreset? = .fit
     /// Effective zoom factor relative to Fit (`1.0` = Fit, up to `16.0`).
     public var zoomScale: CGFloat = 1.0
-    /// Pan offset in normalized viewport units `[-0.5 * (zoom - 1), +0.5 * (zoom - 1)]`.
+    /// Pan offset in normalized fit-frame UV units `[-limit, +limit]` where `limit = (zoom - 1) / (2 * zoom)`.
     public var panOffset: CGSize = .zero
     /// Toggleable neutral proofing surround (`#0D0E12` obsidian vs `#121214` proofing gray).
     public var useProofingGraySurround = false
+    /// Last measured viewport size & backing scale from `DarkroomCanvasView` (used by ⌘1 menu actions).
+    public var lastViewportPointSize: CGSize = .zero
+    public var lastBackingScaleFactor: CGFloat = 2.0
 
     public init() {}
 
@@ -97,7 +100,7 @@ public final class ViewportInspectionState {
     }
 
     public func clampPan() {
-        let limit = max(0.0, (zoomScale - 1.0) * 0.5)
+        let limit = max(0.0, (zoomScale - 1.0) / max(2.0 * zoomScale, 1e-4))
         panOffset.width = min(max(panOffset.width, -limit), limit)
         panOffset.height = min(max(panOffset.height, -limit), limit)
     }

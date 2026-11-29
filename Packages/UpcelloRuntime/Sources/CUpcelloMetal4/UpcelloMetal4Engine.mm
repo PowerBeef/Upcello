@@ -76,11 +76,13 @@ bool bindLinearWeight(
     NSDictionary<NSString *, NSDictionary *> *tensorMap,
     NSString *weightName,
     NSString *biasName,
+    uint32_t expectedK,
+    uint32_t expectedN,
     LinearWeightBinding &outBinding,
     NSError **outError
 ) {
     NSDictionary *meta = tensorMap[weightName];
-    if (!meta) {
+    if (![meta isKindOfClass:[NSDictionary class]]) {
         if (outError) {
             *outError = [NSError errorWithDomain:@"UpcelloEngine" code:1
                                         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing weight tensor '%@' in UPCM manifest.", weightName]}];
@@ -89,11 +91,33 @@ bool bindLinearWeight(
     }
 
     const uint32_t dtype = [meta[@"dtype"] unsignedIntValue];
-    NSArray<NSNumber *> *shape = meta[@"shape"]; // [K, N]
+    id rawShape = meta[@"shape"];
+    if (![rawShape isKindOfClass:[NSArray class]] || [(NSArray *)rawShape count] != 2) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloEngine" code:10
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Invalid shape rank for '%@'.", weightName]}];
+        }
+        return false;
+    }
+    NSArray<NSNumber *> *shape = rawShape; // [K, N]
     const uint32_t K = shape[0].unsignedIntValue;
     const uint32_t N = shape[1].unsignedIntValue;
+    if (K != expectedK || N != expectedN || (K % 64u) != 0u || (N % 64u) != 0u) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloEngine" code:11
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Unexpected shape [%u, %u] for '%@' (expected [%u, %u]).", K, N, weightName, expectedK, expectedN]}];
+        }
+        return false;
+    }
     const uint64_t dataOff = [meta[@"data_offset"] unsignedLongLongValue];
     const uint64_t fineOff = [meta[@"fine_scale_offset"] unsignedLongLongValue];
+    if ((dataOff % 128ull) != 0ull) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloEngine" code:12
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Weight '%@' data_offset not 128-byte aligned.", weightName]}];
+        }
+        return false;
+    }
 
     outBinding.dtype = dtype;
     outBinding.K = K;
@@ -106,28 +130,53 @@ bool bindLinearWeight(
 
     if (biasName != nil) {
         NSDictionary *bMeta = tensorMap[biasName];
-        if (!bMeta) {
+        if (![bMeta isKindOfClass:[NSDictionary class]]) {
             if (outError) {
                 *outError = [NSError errorWithDomain:@"UpcelloEngine" code:2
                                             userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing bias tensor '%@'.", biasName]}];
             }
             return false;
         }
-        outBinding.biasOffset = [bMeta[@"data_offset"] unsignedLongLongValue];
+        const uint64_t bOff = [bMeta[@"data_offset"] unsignedLongLongValue];
+        if (!checkSpan(bOff, static_cast<uint64_t>(N) * sizeof(uint16_t), eng->fileSize)) {
+            if (outError) {
+                *outError = [NSError errorWithDomain:@"UpcelloEngine" code:13
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Bias tensor '%@' exceeds UPCM file bounds.", biasName]}];
+            }
+            return false;
+        }
+        outBinding.biasOffset = bOff;
         outBinding.hasBias = true;
     }
 
     if (dtype == 45u) {
+        const uint64_t weightBytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(N);
+        if (!checkSpan(dataOff, weightBytes, eng->fileSize) ||
+            !checkSpan(fineOff, static_cast<uint64_t>(N) * sizeof(float), eng->fileSize)) {
+            if (outError) {
+                *outError = [NSError errorWithDomain:@"UpcelloEngine" code:14
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"W8A8 tensor '%@' or scale exceeds UPCM file bounds.", weightName]}];
+            }
+            return false;
+        }
         NSString *sqName = [weightName stringByAppendingString:@".smooth_scale"];
         NSDictionary *sqMeta = tensorMap[sqName];
-        if (!sqMeta) {
+        if (![sqMeta isKindOfClass:[NSDictionary class]]) {
             if (outError) {
                 *outError = [NSError errorWithDomain:@"UpcelloEngine" code:3
                                             userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing SmoothQuant tensor '%@'.", sqName]}];
             }
             return false;
         }
-        outBinding.smoothScaleOffset = [sqMeta[@"data_offset"] unsignedLongLongValue];
+        const uint64_t sqOff = [sqMeta[@"data_offset"] unsignedLongLongValue];
+        if (!checkSpan(sqOff, static_cast<uint64_t>(K) * sizeof(float), eng->fileSize)) {
+            if (outError) {
+                *outError = [NSError errorWithDomain:@"UpcelloEngine" code:15
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"SmoothQuant scale '%@' exceeds UPCM file bounds.", sqName]}];
+            }
+            return false;
+        }
+        outBinding.smoothScaleOffset = sqOff;
 
         MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
         td.dataType = MTLTensorDataTypeInt8;
@@ -150,9 +199,18 @@ bool bindLinearWeight(
             }
             return false;
         }
-        const uint8_t *basePtr = static_cast<const uint8_t *>(eng->mmapBuf.contents);
         const NSUInteger rawTensorBytes = (static_cast<NSUInteger>(K) * static_cast<NSUInteger>(N)) / 2u;
         const NSUInteger subLen = alignUp(rawTensorBytes, kPageAlign);
+        if (!checkSpan(dataOff, subLen, eng->pageAlignedSize) ||
+            !checkSpan(dataOff, rawTensorBytes, eng->fileSize) ||
+            !checkSpan(fineOff, static_cast<uint64_t>(N) * sizeof(float), eng->fileSize)) {
+            if (outError) {
+                *outError = [NSError errorWithDomain:@"UpcelloEngine" code:16
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"INT4 tensor '%@' or scale exceeds UPCM file bounds.", weightName]}];
+            }
+            return false;
+        }
+        const uint8_t *basePtr = static_cast<const uint8_t *>(eng->mmapBuf.contents);
         id<MTLBuffer> ownerRef = eng->mmapBuf;
         id<MTLBuffer> sliceBuf = [eng->device newBufferWithBytesNoCopy:const_cast<uint8_t *>(basePtr + dataOff)
                                                                 length:subLen
@@ -183,6 +241,14 @@ bool bindLinearWeight(
     }
 
     if (dtype == 121u) {
+        const uint64_t weightBytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(N) * sizeof(uint16_t);
+        if (!checkSpan(dataOff, weightBytes, eng->fileSize)) {
+            if (outError) {
+                *outError = [NSError errorWithDomain:@"UpcelloEngine" code:17
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"BF16 tensor '%@' exceeds UPCM file bounds.", weightName]}];
+            }
+            return false;
+        }
         MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
         td.dataType = MTLTensorDataTypeBFloat16;
         td.dimensions = makeExtents2D(K, N);
@@ -260,11 +326,16 @@ bool snapshotXResToFloat(UpcelloMetal4EngineOpaque *eng, float *dstFloat, NSStri
     if (!dstFloat) return true;
     const NSUInteger diagBytes = static_cast<NSUInteger>(kSeqLen * kModelDim * sizeof(uint16_t));
     if (!eng->bufDiagShared || eng->bufDiagShared.length < diagBytes) {
-        eng->bufDiagShared = [eng->device newBufferWithLength:diagBytes options:MTLResourceStorageModeShared];
-        if (!eng->bufDiagShared) {
+        id<MTLBuffer> oldDiag = eng->bufDiagShared;
+        id<MTLBuffer> nextDiag = [eng->device newBufferWithLength:diagBytes options:MTLResourceStorageModeShared];
+        if (!nextDiag) {
             if (outErr) *outErr = @"Failed allocating diagnostic readback buffer.";
             return false;
         }
+        if (oldDiag) {
+            [eng->arenaResidencySet removeAllocation:oldDiag];
+        }
+        eng->bufDiagShared = nextDiag;
         [eng->arenaResidencySet addAllocation:eng->bufDiagShared];
         [eng->arenaResidencySet commit];
     }
@@ -281,7 +352,7 @@ bool snapshotXResToFloat(UpcelloMetal4EngineOpaque *eng, float *dstFloat, NSStri
     [enc endEncoding];
     [eng->cmdBuf endCommandBuffer];
 
-    if (!commitAndWaitSync(eng->queue, eng->cmdBuf, nullptr, outErr)) {
+    if (!commitAndWaitEngine(eng, nullptr, outErr)) {
         return false;
     }
     const uint16_t *src = static_cast<const uint16_t *>(eng->bufDiagShared.contents);
@@ -304,6 +375,7 @@ UpcelloEngineRef upcello_engine_create(
     char errorMessageOut[512]
 ) {
     @autoreleasepool {
+      try { @try {
         const double initStart = CFAbsoluteTimeGetCurrent();
         if (errorMessageOut) errorMessageOut[0] = '\0';
         if (!upcmFilePathUTF8 || !ditMslSourceUTF8) {
@@ -323,9 +395,9 @@ UpcelloEngineRef upcello_engine_create(
             return nullptr;
         }
         struct stat st{};
-        if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(UPCMFileHeader))) {
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(UPCMFileHeader))) {
             close(fd);
-            copyErr(errorMessageOut, @"UPCM file shorter than 64-byte header.");
+            copyErr(errorMessageOut, @"UPCM file must be a regular file at least 64 bytes long.");
             return nullptr;
         }
         const size_t fileSize = static_cast<size_t>(st.st_size);
@@ -341,9 +413,21 @@ UpcelloEngineRef upcello_engine_create(
         UPCMFileHeader header{};
         std::memcpy(&header, bytes, sizeof(header));
         const char expectedMagic[8] = {'U', 'P', 'C', 'M', '\0', '\0', '\0', '\x01'};
-        if (std::memcmp(header.magic, expectedMagic, 8) != 0 || header.formatVersion != 1 || header.totalFileBytes != fileSize) {
+        if (std::memcmp(header.magic, expectedMagic, 8) != 0 ||
+            header.formatVersion != 1u ||
+            header.totalFileBytes != fileSize ||
+            header.payloadStartOffset < sizeof(UPCMFileHeader) ||
+            header.payloadStartOffset > fileSize ||
+            (header.payloadStartOffset % kPageAlign) != 0ull ||
+            header.chunkSize == 0u ||
+            header.chunkSize > (64u * 1024u * 1024u) ||
+            header.chunkCount == 0u ||
+            !checkSpan(header.chunkTableOffset, static_cast<uint64_t>(header.chunkCount) * 32ull, header.payloadStartOffset) ||
+            header.manifestLength == 0ull ||
+            header.manifestLength > (64ull * 1024ull * 1024ull) ||
+            !checkSpan(header.manifestOffset, header.manifestLength, header.payloadStartOffset)) {
             munmap(mapped, pageAlignedSize);
-            copyErr(errorMessageOut, @"Invalid UPCM v1 header or file size mismatch.");
+            copyErr(errorMessageOut, @"Invalid or out-of-bounds UPCM v1 header.");
             return nullptr;
         }
 
@@ -355,6 +439,18 @@ UpcelloEngineRef upcello_engine_create(
         if (![manifest isKindOfClass:[NSDictionary class]]) {
             munmap(mapped, pageAlignedSize);
             copyErr(errorMessageOut, [NSString stringWithFormat:@"UPCM manifest JSON parse failed: %@", error.localizedDescription]);
+            return nullptr;
+        }
+
+        const uint32_t parsedNumBlocks = [manifest[@"num_blocks"] isKindOfClass:[NSNumber class]]
+            ? [manifest[@"num_blocks"] unsignedIntValue]
+            : 0u;
+        id rawTsArr = manifest[@"baked_timesteps"];
+        if (parsedNumBlocks == 0u || parsedNumBlocks > 128u ||
+            ![rawTsArr isKindOfClass:[NSArray class]] ||
+            [(NSArray *)rawTsArr count] == 0u || [(NSArray *)rawTsArr count] > 256u) {
+            munmap(mapped, pageAlignedSize);
+            copyErr(errorMessageOut, @"UPCM manifest has invalid num_blocks or baked_timesteps.");
             return nullptr;
         }
 
@@ -374,13 +470,19 @@ UpcelloEngineRef upcello_engine_create(
         eng->device = device;
         eng->mmapBuf = mmapBuf;
         eng->fileSize = fileSize;
+        eng->pageAlignedSize = pageAlignedSize;
         eng->tierId = header.tierId;
-        eng->numBlocks = [manifest[@"num_blocks"] unsignedIntValue];
-        NSArray<NSNumber *> *tsArr = manifest[@"baked_timesteps"];
+        eng->numBlocks = parsedNumBlocks;
+        NSArray<NSNumber *> *tsArr = rawTsArr;
         eng->numBakedTimesteps = static_cast<uint32_t>(tsArr.count);
         eng->bakedTimesteps.reserve(tsArr.count);
-        for (NSNumber *n in tsArr) {
-            eng->bakedTimesteps.push_back(n.floatValue);
+        for (id item in tsArr) {
+            if (![item isKindOfClass:[NSNumber class]]) {
+                copyErr(errorMessageOut, @"UPCM manifest baked_timesteps contains non-numeric entry.");
+                delete eng;
+                return nullptr;
+            }
+            eng->bakedTimesteps.push_back([(NSNumber *)item floatValue]);
         }
 
         eng->queue = [device newMTL4CommandQueueWithDescriptor:[[MTL4CommandQueueDescriptor alloc] init] error:&error];
@@ -450,38 +552,58 @@ UpcelloEngineRef upcello_engine_create(
         }
         double psoElapsedMs = (CFAbsoluteTimeGetCurrent() - psoStart) * 1000.0;
 
-        // Index manifest tensors
+        // Index manifest tensors safely
+        id rawTensors = manifest[@"tensors"];
+        if (![rawTensors isKindOfClass:[NSArray class]]) {
+            copyErr(errorMessageOut, @"UPCM manifest missing tensors array.");
+            delete eng;
+            return nullptr;
+        }
         NSMutableDictionary<NSString *, NSDictionary *> *tensorMap = [NSMutableDictionary dictionary];
-        for (NSDictionary *entry in manifest[@"tensors"]) {
-            NSString *name = entry[@"name"];
-            if (name) tensorMap[name] = entry;
+        for (id entry in (NSArray *)rawTensors) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            id name = ((NSDictionary *)entry)[@"name"];
+            if ([name isKindOfClass:[NSString class]]) tensorMap[(NSString *)name] = (NSDictionary *)entry;
         }
 
-        auto requireOffset = ^bool(NSString *name, uint64_t &outOff) {
+        auto requireOffset = ^bool(NSString *name, uint64_t requiredBytes, uint64_t &outOff) {
             NSDictionary *m = tensorMap[name];
             if (!m) {
                 copyErr(errorMessageOut, [NSString stringWithFormat:@"Missing required tensor '%@' in UPCM.", name]);
                 return false;
             }
-            outOff = [m[@"data_offset"] unsignedLongLongValue];
+            const uint64_t off = [m[@"data_offset"] unsignedLongLongValue];
+            if (!checkSpan(off, requiredBytes, eng->fileSize)) {
+                copyErr(errorMessageOut, [NSString stringWithFormat:@"Tensor '%@' exceeds UPCM file bounds.", name]);
+                return false;
+            }
+            outOff = off;
             return true;
         };
 
-        if (!requireOffset(@"block_cond_table", eng->blockCondOffset) ||
-            !requireOffset(@"out_cond_table", eng->outCondOffset) ||
-            !requireOffset(@"visual_embeddings.in_layer.weight", eng->inLayerWeightOffset) ||
-            !requireOffset(@"visual_embeddings.in_layer.bias", eng->inLayerBiasOffset) ||
-            !requireOffset(@"out_layer.out_layer.weight", eng->outLayerWeightOffset) ||
-            !requireOffset(@"out_layer.out_layer.bias", eng->outLayerBiasOffset) ||
-            !requireOffset(@"rope.cos_h", eng->ropeCosHOffset) ||
-            !requireOffset(@"rope.sin_h", eng->ropeSinHOffset) ||
-            !requireOffset(@"rope.cos_w", eng->ropeCosWOffset) ||
-            !requireOffset(@"rope.sin_w", eng->ropeSinWOffset)) {
+        const uint64_t blockCondBytes = static_cast<uint64_t>(eng->numBlocks) * eng->numBakedTimesteps * 7ull * kModelDim * sizeof(float);
+        const uint64_t outCondBytes = static_cast<uint64_t>(eng->numBakedTimesteps) * 2ull * kModelDim * sizeof(float);
+        const uint64_t inLayerWBytes = static_cast<uint64_t>(kModelDim) * 64ull * sizeof(uint16_t);
+        const uint64_t inLayerBBytes = static_cast<uint64_t>(kModelDim) * sizeof(uint16_t);
+        const uint64_t outLayerWBytes = 64ull * static_cast<uint64_t>(kModelDim) * sizeof(uint16_t);
+        const uint64_t outLayerBBytes = 64ull * sizeof(uint16_t);
+        const uint64_t ropeTableBytes = 64ull * 24ull * sizeof(float);
+
+        if (!requireOffset(@"block_cond_table", blockCondBytes, eng->blockCondOffset) ||
+            !requireOffset(@"out_cond_table", outCondBytes, eng->outCondOffset) ||
+            !requireOffset(@"visual_embeddings.in_layer.weight", inLayerWBytes, eng->inLayerWeightOffset) ||
+            !requireOffset(@"visual_embeddings.in_layer.bias", inLayerBBytes, eng->inLayerBiasOffset) ||
+            !requireOffset(@"out_layer.out_layer.weight", outLayerWBytes, eng->outLayerWeightOffset) ||
+            !requireOffset(@"out_layer.out_layer.bias", outLayerBBytes, eng->outLayerBiasOffset) ||
+            !requireOffset(@"rope.cos_h", ropeTableBytes, eng->ropeCosHOffset) ||
+            !requireOffset(@"rope.sin_h", ropeTableBytes, eng->ropeSinHOffset) ||
+            !requireOffset(@"rope.cos_w", ropeTableBytes, eng->ropeCosWOffset) ||
+            !requireOffset(@"rope.sin_w", ropeTableBytes, eng->ropeSinWOffset)) {
             delete eng;
             return nullptr;
         }
 
-        // Bind all 50 DiT blocks zero-copy
+        // Bind all DiT blocks zero-copy
         eng->weightAllocations = [NSMutableArray array];
         eng->vaeAuxAllocations = [NSMutableArray array];
         [eng->weightAllocations addObject:eng->mmapBuf];
@@ -492,21 +614,25 @@ UpcelloEngineRef upcello_engine_create(
             if (!bindLinearWeight(eng, tensorMap,
                                   [NSString stringWithFormat:@"blk.%u.attn.qkv.weight", i],
                                   [NSString stringWithFormat:@"blk.%u.attn.qkv.bias", i],
+                                  kModelDim, kQKVDim,
                                   blk.qkv, &error) ||
                 !bindLinearWeight(eng, tensorMap,
                                   [NSString stringWithFormat:@"blk.%u.attn.out.weight", i],
                                   [NSString stringWithFormat:@"blk.%u.attn.out.bias", i],
+                                  kModelDim, kModelDim,
                                   blk.attnOut, &error) ||
                 !bindLinearWeight(eng, tensorMap,
                                   [NSString stringWithFormat:@"blk.%u.ff.in.weight", i],
                                   nil,
+                                  kModelDim, kFFDim,
                                   blk.ffIn, &error) ||
                 !bindLinearWeight(eng, tensorMap,
                                   [NSString stringWithFormat:@"blk.%u.ff.out.weight", i],
                                   nil,
+                                  kFFDim, kModelDim,
                                   blk.ffOut, &error) ||
-                !requireOffset([NSString stringWithFormat:@"blk.%u.attn.query_norm.weight", i], blk.qNormOffset) ||
-                !requireOffset([NSString stringWithFormat:@"blk.%u.attn.key_norm.weight", i], blk.kNormOffset)) {
+                !requireOffset([NSString stringWithFormat:@"blk.%u.attn.query_norm.weight", i], kHeadDim * sizeof(uint16_t), blk.qNormOffset) ||
+                !requireOffset([NSString stringWithFormat:@"blk.%u.attn.key_norm.weight", i], kHeadDim * sizeof(uint16_t), blk.kNormOffset)) {
                 if (error && errorMessageOut && errorMessageOut[0] == '\0') {
                     copyErr(errorMessageOut, error.localizedDescription);
                 }
@@ -515,8 +641,13 @@ UpcelloEngineRef upcello_engine_create(
             }
         }
 
-        // Allocate Unified Placement MTLHeap (512 MiB for Compact, 768 MiB for Studio/Reference)
+        // Allocate Unified Placement MTLHeap (minimum 512 MiB for strip-tiled Compact, 768 MiB for Studio/Reference)
         const uint64_t heapMiB = (activationHeapMiB > 0) ? activationHeapMiB : ((eng->tierId == 1u) ? 512ull : 768ull);
+        if (heapMiB < 512ull || heapMiB > 4096ull) {
+            copyErr(errorMessageOut, [NSString stringWithFormat:@"Invalid activationHeapMiB %llu (must be 512..4096 MiB).", heapMiB]);
+            delete eng;
+            return nullptr;
+        }
         eng->heapSizeBytes = heapMiB * 1024ull * 1024ull;
 
         MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
@@ -534,9 +665,15 @@ UpcelloEngineRef upcello_engine_create(
         const MTLResourceOptions privOpts = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
         NSUInteger cursor = 0;
         auto placeBuf = [&](NSUInteger byteLen) -> id<MTLBuffer> {
-            NSUInteger alignedLen = alignUp(byteLen, kPageAlign);
-            id<MTLBuffer> b = [eng->activationHeap newBufferWithLength:alignedLen options:privOpts offset:cursor];
-            cursor += alignedLen;
+            MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:byteLen options:privOpts];
+            NSUInteger align = std::max<NSUInteger>(kPageAlign, sa.align);
+            cursor = alignUp(cursor, align);
+            NSUInteger allocLen = alignUp(std::max<NSUInteger>(byteLen, sa.size), kPageAlign);
+            if (cursor > eng->heapSizeBytes || allocLen > (eng->heapSizeBytes - cursor)) {
+                return nil;
+            }
+            id<MTLBuffer> b = [eng->activationHeap newBufferWithLength:allocLen options:privOpts offset:cursor];
+            cursor += allocLen;
             return b;
         };
 
@@ -594,6 +731,12 @@ UpcelloEngineRef upcello_engine_create(
         eng->bufParams     = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
         eng->bufVAEParams  = [device newBufferWithLength:(512u * 1024u) options:MTLResourceStorageModeShared];
         eng->bufDummy      = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        if (!eng->bufZLqShared || !eng->bufPredShared || !eng->bufZHrShared || !eng->bufRgbShared ||
+            !eng->bufParams || !eng->bufVAEParams || !eng->bufDummy) {
+            copyErr(errorMessageOut, @"Failed allocating Metal 4.1 shared staging/parameter buffers.");
+            delete eng;
+            return nullptr;
+        }
         std::memset(eng->bufParams.contents, 0, 4096);
         std::memset(eng->bufVAEParams.contents, 0, 512u * 1024u);
         std::memset(eng->bufDummy.contents, 0, 64);
@@ -642,7 +785,9 @@ UpcelloEngineRef upcello_engine_create(
             psoElapsedMs += (CFAbsoluteTimeGetCurrent() - tilPsoStart) * 1000.0;
         }
 
-        // Flush newly captured PSO binaries to disk MTL4Archive (backup-excluded per Guideline 2.23)
+        // Flush newly captured PSO binaries to disk MTL4Archive (backup-excluded per Guideline 2.23).
+        // If an existing archive missed any PSO (e.g., partial/stale driver cache), unlink it so the
+        // next launch cleanly serializes a complete archive instead of cold-compiling forever.
         if (serializer != nil && archiveURL != nil) {
             NSURL *parentDir = [archiveURL URLByDeletingLastPathComponent];
             [[NSFileManager defaultManager] createDirectoryAtURL:parentDir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -659,6 +804,8 @@ UpcelloEngineRef upcello_engine_create(
             } else {
                 [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:nil];
             }
+        } else if (eng->loadedArchive != nil && eng->psoArchiveHadMiss && archiveURL != nil) {
+            [[NSFileManager defaultManager] removeItemAtURL:archiveURL error:nil];
         }
         eng->psoArchiveHit = (eng->loadedArchive != nil && !eng->psoArchiveHadMiss);
         eng->psoCompileMilliseconds = psoElapsedMs;
@@ -708,6 +855,16 @@ UpcelloEngineRef upcello_engine_create(
 
         eng->totalInitMilliseconds = (CFAbsoluteTimeGetCurrent() - initStart) * 1000.0;
         return eng;
+      } @catch (NSException *ex) {
+        copyErr(errorMessageOut, [NSString stringWithFormat:@"Objective-C exception while initializing engine: %@ (%@)", ex.name, ex.reason]);
+        return nullptr;
+      } } catch (const std::exception &ex) {
+        copyErr(errorMessageOut, [NSString stringWithFormat:@"C++ exception while initializing engine: %s", ex.what()]);
+        return nullptr;
+      } catch (...) {
+        copyErr(errorMessageOut, @"Unknown C++ exception while initializing engine.");
+        return nullptr;
+      }
     }
 }
 
@@ -766,12 +923,20 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
         copyErr(report.errorMessage, @"Invalid engine handle or null zLqNCHW input.");
         return report;
     }
-    if (bakedTimestepIndex >= engine->numBakedTimesteps) {
-        copyErr(report.errorMessage, [NSString stringWithFormat:@"bakedTimestepIndex %u out of range (%u).", bakedTimestepIndex, engine->numBakedTimesteps]);
+    if (engine->poisonedByTimeout) {
+        copyErr(report.errorMessage, @"Metal 4.1 engine was retired after a GPU timeout; reload the model.");
         return report;
     }
 
     @autoreleasepool {
+        NSString *tsErr = nil;
+        uint32_t resolvedTimestepIndex = 0u;
+        if (!resolveTimestepIndex(engine, timestep, bakedTimestepIndex, resolvedTimestepIndex, &tsErr)) {
+            copyErr(report.errorMessage, tsErr);
+            return report;
+        }
+        bakedTimestepIndex = resolvedTimestepIndex;
+
         report.tierId = engine->tierId;
         report.numBlocks = engine->numBlocks;
         report.heapSizeBytes = engine->heapSizeBytes;
@@ -919,6 +1084,10 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
         NSString *errText = nil;
 
         auto runChunk = [&](void (^encodeWork)(id<MTL4ComputeCommandEncoder>)) -> bool {
+            if (checkEngineCancelled(engine)) {
+                errText = @"Cancelled";
+                return false;
+            }
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
             [engine->cmdBuf useResidencySet:engine->weightResidencySet];
@@ -928,7 +1097,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             [enc endEncoding];
             [engine->cmdBuf endCommandBuffer];
             double ms = 0.0;
-            if (!commitAndWaitSync(engine->queue, engine->cmdBuf, &ms, &errText)) {
+            if (!commitAndWaitEngine(engine, &ms, &errText)) {
                 return false;
             }
             totalDitMs += ms;

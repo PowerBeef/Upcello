@@ -38,6 +38,15 @@ public struct WatchFolderLogEntry: Identifiable, Sendable {
 @MainActor
 @Observable
 final class StudioStore {
+    private enum PrefKeys {
+        static let selectedTierID = "upcello.pref.selectedTierID"
+        static let exportFormat = "upcello.pref.exportFormat"
+        static let exportBitDepth = "upcello.pref.exportBitDepth"
+        static let stripGPS = "upcello.pref.stripGPS"
+        static let useSRGBReference = "upcello.pref.useSRGBReference"
+        static let includeIPTC = "upcello.pref.includeIPTCDigitalSourceType"
+    }
+
     let engineStore: EngineStore
     let viewport = ViewportInspectionState()
 
@@ -52,16 +61,59 @@ final class StudioStore {
     var lastInMemoryResult: UpcelloImagePipeline.InMemoryResult?
     var lastExportURL: URL?
     var isSourceRAW = false
+    var isLoadingImage = false
+    var isExporting = false
 
-    // MARK: - Upscale & Export Controls
+    // MARK: - Upscale & Export Controls (UserDefaults-backed)
     var scale: UpscaleFactor = .x4
     var creativity: CreativityLevel = .balanced
-    var selectedTierID: String = "kandinsky-sr2-studio"
-    var exportFormat: UpcelloImageFormat = .png
-    var exportBitDepth: Int = 8
-    var stripGPS = false
-    var useSRGBReference = false
-    var includeIPTCDigitalSourceType = true
+    var selectedTierID: String = "kandinsky-sr2-studio" {
+        didSet {
+            if !isRestoringPrefs {
+                UserDefaults.standard.set(selectedTierID, forKey: PrefKeys.selectedTierID)
+            }
+        }
+    }
+    var exportFormat: UpcelloImageFormat = .png {
+        didSet {
+            if !isRestoringPrefs {
+                UserDefaults.standard.set(exportFormat.rawValue, forKey: PrefKeys.exportFormat)
+            }
+        }
+    }
+    var exportBitDepth: Int = 8 {
+        didSet {
+            if !isRestoringPrefs {
+                UserDefaults.standard.set(exportBitDepth, forKey: PrefKeys.exportBitDepth)
+            }
+        }
+    }
+    var stripGPS = false {
+        didSet {
+            if !isRestoringPrefs {
+                UserDefaults.standard.set(stripGPS, forKey: PrefKeys.stripGPS)
+            }
+        }
+    }
+    var useSRGBReference = false {
+        didSet {
+            if !isRestoringPrefs {
+                UserDefaults.standard.set(useSRGBReference, forKey: PrefKeys.useSRGBReference)
+                // Re-decode currently open image so color mode takes effect immediately
+                if let url = sourceURL, !isProcessing, !isLoadingImage {
+                    let preservedName = sourceFilename
+                    loadImage(from: url, displayFilenameOverride: preservedName)
+                }
+            }
+        }
+    }
+    var includeIPTCDigitalSourceType = true {
+        didSet {
+            if !isRestoringPrefs {
+                UserDefaults.standard.set(includeIPTCDigitalSourceType, forKey: PrefKeys.includeIPTC)
+            }
+        }
+    }
 
     // MARK: - Active Inference State (drives GatedGlass performance gate)
     var isProcessing = false
@@ -89,12 +141,19 @@ final class StudioStore {
     var batchOutcomes: [BatchItemOutcome] = []
     var watchFolderURL: URL?
     var isWatchingFolder = false
+    var isRunningWatchItem = false
     var watchLog: [WatchFolderLogEntry] = []
 
     // MARK: - History State
     var historyEntries: [UpscaleHistoryEntrySnapshot] = []
 
+    private var isRestoringPrefs = false
+    private var activeJobID: UUID?
+    private var loadGeneration: UInt64 = 0
+    private var lastClipboardTempURL: URL?
     private var activeTask: Task<Void, Never>?
+    private var loadTask: Task<Void, Never>?
+    private var exportTask: Task<Void, Never>?
     private var downloadTask: Task<Void, Never>?
     private var watchTask: Task<Void, Never>?
     private var folderWatcher: FolderWatcher?
@@ -102,9 +161,32 @@ final class StudioStore {
 
     init(engineStore: EngineStore = EngineStore()) {
         self.engineStore = engineStore
-        if case .supported(let defaultTier) = engineStore.eligibility {
+        self.isRestoringPrefs = true
+        let defaults = UserDefaults.standard
+        if let savedTier = defaults.string(forKey: PrefKeys.selectedTierID),
+           ModelCatalog.entry(id: savedTier) != nil {
+            self.selectedTierID = savedTier
+        } else if case .supported(let defaultTier) = engineStore.eligibility {
             self.selectedTierID = defaultTier
         }
+        if let rawFmt = defaults.string(forKey: PrefKeys.exportFormat),
+           let fmt = UpcelloImageFormat(rawValue: rawFmt) {
+            self.exportFormat = fmt
+        }
+        let savedBits = defaults.integer(forKey: PrefKeys.exportBitDepth)
+        if savedBits == 8 || savedBits == 16 {
+            self.exportBitDepth = savedBits
+        }
+        if defaults.object(forKey: PrefKeys.stripGPS) != nil {
+            self.stripGPS = defaults.bool(forKey: PrefKeys.stripGPS)
+        }
+        if defaults.object(forKey: PrefKeys.useSRGBReference) != nil {
+            self.useSRGBReference = defaults.bool(forKey: PrefKeys.useSRGBReference)
+        }
+        if defaults.object(forKey: PrefKeys.includeIPTC) != nil {
+            self.includeIPTCDigitalSourceType = defaults.bool(forKey: PrefKeys.includeIPTC)
+        }
+        self.isRestoringPrefs = false
         self.historyStore = try? UpcelloHistoryStore()
     }
 
@@ -117,7 +199,7 @@ final class StudioStore {
     }
 
     var isAnyGPUWorkActive: Bool {
-        isProcessing || isRunningBatch || engineStore.isRunningSmokeCheck
+        isProcessing || isRunningBatch || isRunningWatchItem || engineStore.isRunningSmokeCheck
     }
 
     var estimatedSecondsPerTile: Double {
@@ -137,7 +219,7 @@ final class StudioStore {
     }
 
     var hasReadyModel: Bool {
-        resolveUsableModelURL() != nil
+        resolveSelectedInstalledModel() != nil
     }
 
     var resolvedColorSpaceBadge: String? {
@@ -173,6 +255,7 @@ final class StudioStore {
 
     func refreshModelStatuses() async {
         modelStatuses = await ModelStore.shared.listStatuses(verifyChecksums: false)
+        reconcileSelectedTierToInstalled()
         activeLeaseOwner = EngineHostLease.currentOwner()
     }
 
@@ -183,26 +266,58 @@ final class StudioStore {
         }
     }
 
-    func resolveUsableModelURL() -> URL? {
+    /// Returns the local URL for `entry` if installed in Application Support or workspace checkout.
+    func installedURL(for entry: ModelCatalogEntry) -> URL? {
         let fm = FileManager.default
-        if let selected = ModelCatalog.entry(id: selectedTierID) {
-            let appSupportURL = ModelStore.defaultModelsDirectory().appendingPathComponent(selected.filename)
-            if fm.fileExists(atPath: appSupportURL.path) { return appSupportURL }
-            let localPacked = URL(fileURLWithPath: fm.currentDirectoryPath)
-                .appendingPathComponent("Models/packed/\(selected.filename)")
-            if fm.fileExists(atPath: localPacked.path) { return localPacked }
-        }
-        for entry in ModelCatalog.entries {
-            let appSupportURL = ModelStore.defaultModelsDirectory().appendingPathComponent(entry.filename)
-            if fm.fileExists(atPath: appSupportURL.path) { return appSupportURL }
-            let localPacked = URL(fileURLWithPath: fm.currentDirectoryPath)
-                .appendingPathComponent("Models/packed/\(entry.filename)")
-            if fm.fileExists(atPath: localPacked.path) { return localPacked }
-        }
+        let appSupportURL = ModelStore.defaultModelsDirectory().appendingPathComponent(entry.filename)
+        if fm.fileExists(atPath: appSupportURL.path) { return appSupportURL }
+        let localPacked = URL(fileURLWithPath: fm.currentDirectoryPath)
+            .appendingPathComponent("Models/packed/\(entry.filename)")
+        if fm.fileExists(atPath: localPacked.path) { return localPacked }
         return nil
     }
 
-    // MARK: - Document Loading (Open, Drop, Paste)
+    func isTierInstalled(_ tierID: String) -> Bool {
+        guard let entry = ModelCatalog.entry(id: tierID) else { return false }
+        return installedURL(for: entry) != nil
+    }
+
+    /// Strict resolver: returns ONLY the currently selected tier if installed (never silently falls back
+    /// to a different quantization tier behind the user's back).
+    func resolveSelectedInstalledModel() -> (entry: ModelCatalogEntry, url: URL)? {
+        guard let entry = ModelCatalog.entry(id: selectedTierID),
+              let url = installedURL(for: entry) else {
+            return nil
+        }
+        return (entry, url)
+    }
+
+    /// If the currently selected tier is not installed, automatically selects an installed tier
+    /// (preferring hardware default tier first) so the UI badge always matches what executes.
+    private func reconcileSelectedTierToInstalled() {
+        if resolveSelectedInstalledModel() != nil { return }
+        if case .supported(let defaultTier) = engineStore.eligibility,
+           let defEntry = ModelCatalog.entry(id: defaultTier),
+           installedURL(for: defEntry) != nil {
+            selectedTierID = defEntry.id
+            return
+        }
+        for entry in ModelCatalog.entries where installedURL(for: entry) != nil {
+            selectedTierID = entry.id
+            return
+        }
+    }
+
+    private static func catalogTierID(for numericTierID: UInt32, fallback: String) -> String {
+        switch numericTierID {
+        case 1: return ComputeTier.compact.rawValue
+        case 2: return ComputeTier.studio.rawValue
+        case 3: return ComputeTier.reference.rawValue
+        default: return fallback
+        }
+    }
+
+    // MARK: - Document Loading (Open, Drop, Paste — Off-MainActor Decode)
 
     func presentOpenPanel() {
         let panel = NSOpenPanel()
@@ -216,35 +331,66 @@ final class StudioStore {
         }
     }
 
-    func loadImage(from url: URL) {
+    func loadImage(from url: URL, displayFilenameOverride: String? = nil, isTemporaryClipboardFile: Bool = false) {
+        cancelInference()
+        loadTask?.cancel()
+        loadGeneration &+= 1
+        let gen = loadGeneration
+
+        if !isTemporaryClipboardFile, let oldClip = lastClipboardTempURL, oldClip != url {
+            try? FileManager.default.removeItem(at: oldClip)
+            lastClipboardTempURL = nil
+        } else if isTemporaryClipboardFile {
+            if let oldClip = lastClipboardTempURL, oldClip != url {
+                try? FileManager.default.removeItem(at: oldClip)
+            }
+            lastClipboardTempURL = url
+        }
+
+        let colorMode = activeMetadataPolicy.colorManagement
+        let rawExt = UpcelloImageIO.supportedRAWExtensions.contains(url.pathExtension.lowercased())
         errorMessage = nil
         statusBanner = nil
-        do {
-            let decoded = try UpcelloImageIO.decode(url: url, colorManagement: activeMetadataPolicy.colorManagement)
-            let cg = try UpcelloImageIO.makeDisplayCGImage(
-                rgbHWC: decoded.rgbHWC,
-                alphaPlane: decoded.alphaPlane,
-                width: decoded.width,
-                height: decoded.height,
-                colorSpace: decoded.resolvedColorSpace()
-            )
-            sourceURL = url
-            sourceFilename = url.lastPathComponent
-            decodedImage = decoded
-            sourceCGImage = cg
-            resultCGImage = nil
-            lastInMemoryResult = nil
-            lastExportURL = nil
-            isSourceRAW = UpcelloImageIO.supportedRAWExtensions.contains(url.pathExtension.lowercased())
-            exportBitDepth = decoded.originalBitDepth >= 16 ? 16 : 8
-            viewport.resetView()
-            viewport.wipePosition = 0.5
-            viewport.isHoldingOriginal = false
-            viewport.isFlickerShowingOriginal = false
-            viewport.showPreviewCropReticle = false
-            selectedDestination = .studio
-        } catch {
-            errorMessage = error.localizedDescription
+        isLoadingImage = true
+        selectedDestination = .studio
+
+        loadTask = Task { [weak self] in
+            do {
+                let (decoded, cg) = try await Task.detached(priority: .userInitiated) {
+                    let dec = try UpcelloImageIO.decode(url: url, colorManagement: colorMode)
+                    let img = try UpcelloImageIO.makeDisplayCGImage(
+                        rgbHWC: dec.rgbHWC,
+                        alphaPlane: dec.alphaPlane,
+                        width: dec.width,
+                        height: dec.height,
+                        colorSpace: dec.resolvedColorSpace()
+                    )
+                    return (dec, img)
+                }.value
+
+                guard let self, self.loadGeneration == gen, !Task.isCancelled else { return }
+                self.sourceURL = url
+                self.sourceFilename = displayFilenameOverride ?? url.lastPathComponent
+                self.decodedImage = decoded
+                self.sourceCGImage = cg
+                self.resultCGImage = nil
+                self.lastInMemoryResult = nil
+                self.lastExportURL = nil
+                self.isSourceRAW = rawExt
+                self.viewport.resetView()
+                self.viewport.wipePosition = 0.5
+                self.viewport.isHoldingOriginal = false
+                self.viewport.isFlickerShowingOriginal = false
+                self.viewport.showPreviewCropReticle = false
+                self.isLoadingImage = false
+            } catch is CancellationError {
+                guard let self, self.loadGeneration == gen else { return }
+                self.isLoadingImage = false
+            } catch {
+                guard let self, self.loadGeneration == gen else { return }
+                self.isLoadingImage = false
+                self.errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -264,11 +410,10 @@ final class StudioStore {
             return
         }
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Upcello-Clipboard-\(Int(Date().timeIntervalSince1970)).png")
+            .appendingPathComponent("Upcello-Clipboard-\(UUID().uuidString).png")
         do {
             try pngData.write(to: tmp, options: .atomic)
-            loadImage(from: tmp)
-            sourceFilename = "Pasted Image.png"
+            loadImage(from: tmp, displayFilenameOverride: "Pasted Image.png", isTemporaryClipboardFile: true)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -276,6 +421,12 @@ final class StudioStore {
 
     func clearDocument() {
         cancelInference()
+        loadTask?.cancel()
+        loadGeneration &+= 1
+        if let oldClip = lastClipboardTempURL {
+            try? FileManager.default.removeItem(at: oldClip)
+            lastClipboardTempURL = nil
+        }
         sourceURL = nil
         sourceFilename = ""
         decodedImage = nil
@@ -285,14 +436,37 @@ final class StudioStore {
         lastExportURL = nil
         statusBanner = nil
         errorMessage = nil
+        isLoadingImage = false
+    }
+
+    func zoomToOneToOne() {
+        guard let decoded = decodedImage else { return }
+        let outSize: CGSize
+        if let plan = currentTilePlan {
+            outSize = CGSize(width: CGFloat(plan.outputSize.width), height: CGFloat(plan.outputSize.height))
+        } else if let res = lastInMemoryResult, !res.isPreviewCrop {
+            outSize = CGSize(width: CGFloat(res.width), height: CGFloat(res.height))
+        } else {
+            outSize = CGSize(width: CGFloat(decoded.width * scale.rawValue), height: CGFloat(decoded.height * scale.rawValue))
+        }
+        let vpSize = (viewport.lastViewportPointSize.width > 10 && viewport.lastViewportPointSize.height > 10)
+            ? viewport.lastViewportPointSize
+            : CGSize(width: 960, height: 640)
+        let backing = max(1.0, viewport.lastBackingScaleFactor)
+        viewport.applyZoomPreset(
+            .oneToOne,
+            imagePixelSize: outSize,
+            viewportPointSize: vpSize,
+            backingScaleFactor: backing
+        )
     }
 
     // MARK: - Studio Inference (Full Upscale & 1-Tile Preview Crop)
 
     func runFullUpscale() {
-        guard !isAnyGPUWorkActive, let decoded = decodedImage else { return }
-        guard let modelURL = resolveUsableModelURL() else {
-            errorMessage = "No UPCM v1 model is installed yet. Open Settings to download a model tier."
+        guard !isAnyGPUWorkActive, !isLoadingImage, let decoded = decodedImage else { return }
+        guard let resolved = resolveSelectedInstalledModel() else {
+            errorMessage = "Selected model tier is not installed. Download or select an installed model in Settings."
             return
         }
         let plan = TileGridPlanner.plan(
@@ -302,9 +476,14 @@ final class StudioStore {
         let inputPath = sourceURL?.path ?? sourceFilename
         let chosenScale = scale
         let chosenCreativity = creativity
-        let chosenTier = selectedTierID
-        let force512 = (chosenTier == ComputeTier.compact.rawValue)
+        let force512 = (resolved.entry.id == ComputeTier.compact.rawValue)
 
+        // Release any previous 8K in-memory RGB buffer before allocating the next upscale output!
+        lastInMemoryResult = nil
+        resultCGImage = nil
+
+        let jobID = UUID()
+        activeJobID = jobID
         errorMessage = nil
         statusBanner = nil
         isProcessing = true
@@ -316,16 +495,21 @@ final class StudioStore {
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.isProcessing = false
-                self.activeTask = nil
+                if self.activeJobID == jobID {
+                    self.isProcessing = false
+                    self.activeTask = nil
+                    self.activeJobID = nil
+                }
                 self.activeLeaseOwner = EngineHostLease.currentOwner()
             }
 
             let lease: EngineHostLease
             do {
-                lease = try EngineHostLease.acquire(hostKind: "UpcelloMac", waitTimeoutSeconds: 0.25)
+                lease = try await EngineHostLease.acquireAsync(hostKind: "UpcelloMac", waitTimeoutSeconds: 0.25)
             } catch {
-                self.errorMessage = error.localizedDescription
+                if self.activeJobID == jobID {
+                    self.errorMessage = error.localizedDescription
+                }
                 return
             }
             defer { lease.release() }
@@ -334,44 +518,49 @@ final class StudioStore {
                 let result = try await UpcelloImagePipeline.upscaleInMemory(
                     decoded: decoded,
                     inputPath: inputPath,
-                    modelURL: modelURL,
+                    modelURL: resolved.url,
                     scale: chosenScale,
                     creativity: chosenCreativity,
                     forceStrip512MiB: force512,
                     onTileProgress: { [weak self = self] completed, total, tileMs in
                         Task { @MainActor in
-                            self?.completedTiles = completed
-                            self?.totalTiles = total
-                            self?.activeTileMs = tileMs
+                            guard let self, self.activeJobID == jobID else { return }
+                            self.completedTiles = completed
+                            self.totalTiles = total
+                            self.activeTileMs = tileMs
                         }
                     }
                 )
-                let cg = try UpcelloImageIO.makeDisplayCGImage(
-                    rgbHWC: result.rgbHWC,
-                    alphaPlane: result.alphaPlane,
-                    width: result.width,
-                    height: result.height,
-                    colorSpace: decoded.resolvedColorSpace()
-                )
+                try Task.checkCancellation()
+                let cg = try await Task.detached(priority: .userInitiated) {
+                    try UpcelloImageIO.makeDisplayCGImage(
+                        rgbHWC: result.rgbHWC,
+                        alphaPlane: result.alphaPlane,
+                        width: result.width,
+                        height: result.height,
+                        colorSpace: decoded.resolvedColorSpace()
+                    )
+                }.value
+                guard self.activeJobID == jobID, !Task.isCancelled else { return }
                 self.lastInMemoryResult = result
                 self.resultCGImage = cg
                 self.viewport.isFlickerShowingOriginal = false
                 let sec = result.summary.totalGpuMilliseconds / 1000.0
                 self.statusBanner = "Rendered \(result.width)×\(result.height) (\(result.summary.totalTiles) \(result.summary.totalTiles == 1 ? "tile" : "tiles")) in \(sec.formatted(.number.precision(.fractionLength(2)))) s GPU · Ready to export."
             } catch is CancellationError {
-                self.statusBanner = "Upscale cancelled."
+                if self.activeJobID == jobID { self.statusBanner = "Upscale cancelled." }
             } catch UpcelloEngineError.cancelled {
-                self.statusBanner = "Upscale cancelled."
+                if self.activeJobID == jobID { self.statusBanner = "Upscale cancelled." }
             } catch {
-                self.errorMessage = error.localizedDescription
+                if self.activeJobID == jobID { self.errorMessage = error.localizedDescription }
             }
         }
     }
 
     func runPreviewCrop() {
-        guard !isAnyGPUWorkActive, let decoded = decodedImage else { return }
-        guard let modelURL = resolveUsableModelURL() else {
-            errorMessage = "No UPCM v1 model is installed yet. Open Settings to download a model tier."
+        guard !isAnyGPUWorkActive, !isLoadingImage, let decoded = decodedImage else { return }
+        guard let resolved = resolveSelectedInstalledModel() else {
+            errorMessage = "Selected model tier is not installed. Download or select an installed model in Settings."
             return
         }
         let crop = viewport.previewCropPixelOrigin(
@@ -382,8 +571,10 @@ final class StudioStore {
         let inputPath = sourceURL?.path ?? sourceFilename
         let chosenScale = scale
         let chosenCreativity = creativity
-        let force512 = (selectedTierID == ComputeTier.compact.rawValue)
+        let force512 = (resolved.entry.id == ComputeTier.compact.rawValue)
 
+        let jobID = UUID()
+        activeJobID = jobID
         errorMessage = nil
         statusBanner = nil
         isProcessing = true
@@ -394,16 +585,21 @@ final class StudioStore {
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.isProcessing = false
-                self.activeTask = nil
+                if self.activeJobID == jobID {
+                    self.isProcessing = false
+                    self.activeTask = nil
+                    self.activeJobID = nil
+                }
                 self.activeLeaseOwner = EngineHostLease.currentOwner()
             }
 
             let lease: EngineHostLease
             do {
-                lease = try EngineHostLease.acquire(hostKind: "UpcelloMac-Preview", waitTimeoutSeconds: 0.25)
+                lease = try await EngineHostLease.acquireAsync(hostKind: "UpcelloMac-Preview", waitTimeoutSeconds: 0.25)
             } catch {
-                self.errorMessage = error.localizedDescription
+                if self.activeJobID == jobID {
+                    self.errorMessage = error.localizedDescription
+                }
                 return
             }
             defer { lease.release() }
@@ -412,20 +608,24 @@ final class StudioStore {
                 let result = try await UpcelloImagePipeline.previewCropInMemory(
                     decoded: decoded,
                     inputPath: inputPath,
-                    modelURL: modelURL,
+                    modelURL: resolved.url,
                     scale: chosenScale,
                     creativity: chosenCreativity,
                     cropOriginX: crop.x,
                     cropOriginY: crop.y,
                     forceStrip512MiB: force512
                 )
-                let cg = try UpcelloImageIO.makeDisplayCGImage(
-                    rgbHWC: result.rgbHWC,
-                    alphaPlane: result.alphaPlane,
-                    width: result.width,
-                    height: result.height,
-                    colorSpace: decoded.resolvedColorSpace()
-                )
+                try Task.checkCancellation()
+                let cg = try await Task.detached(priority: .userInitiated) {
+                    try UpcelloImageIO.makeDisplayCGImage(
+                        rgbHWC: result.rgbHWC,
+                        alphaPlane: result.alphaPlane,
+                        width: result.width,
+                        height: result.height,
+                        colorSpace: decoded.resolvedColorSpace()
+                    )
+                }.value
+                guard self.activeJobID == jobID, !Task.isCancelled else { return }
                 self.lastInMemoryResult = result
                 self.resultCGImage = cg
                 self.viewport.showPreviewCropReticle = true
@@ -433,94 +633,119 @@ final class StudioStore {
                 let sec = result.summary.totalGpuMilliseconds / 1000.0
                 self.statusBanner = "1-Tile Preview (\(result.width)×\(result.height), Creativity \(chosenCreativity.rawValue)) in \(sec.formatted(.number.precision(.fractionLength(2)))) s GPU."
             } catch is CancellationError {
-                self.statusBanner = "Preview cancelled."
+                if self.activeJobID == jobID { self.statusBanner = "Preview cancelled." }
             } catch UpcelloEngineError.cancelled {
-                self.statusBanner = "Preview cancelled."
+                if self.activeJobID == jobID { self.statusBanner = "Preview cancelled." }
             } catch {
-                self.errorMessage = error.localizedDescription
+                if self.activeJobID == jobID { self.errorMessage = error.localizedDescription }
             }
         }
     }
 
     func cancelInference() {
+        activeJobID = nil
         activeTask?.cancel()
+        activeTask = nil
+        isProcessing = false
+        isRunningBatch = false
+        batchActiveItemName = nil
     }
 
-    // MARK: - Atomic Export & Reveal
+    // MARK: - Atomic Export & Reveal (Off-MainActor Encode)
 
     func presentExportPanel() {
-        guard let result = lastInMemoryResult, let decoded = decodedImage else { return }
+        guard !isExporting, let result = lastInMemoryResult, let decoded = decodedImage else { return }
         let panel = NSSavePanel()
         panel.title = result.isPreviewCrop ? "Export 1-Tile Preview" : "Export Upscaled Image"
         let baseName = (sourceURL?.deletingPathExtension().lastPathComponent ?? "Upcello")
-        let suffix = result.isPreviewCrop ? "_preview_\(scale.rawValue)x" : "_\(scale.rawValue)x"
+        let renderedScale = result.summary.scale
+        let suffix = result.isPreviewCrop ? "_preview_\(renderedScale)x" : "_\(renderedScale)x"
         let ext = (exportFormat == .jpeg) ? "jpg" : exportFormat.rawValue
         panel.nameFieldStringValue = "\(baseName)\(suffix).\(ext)"
         panel.allowedContentTypes = [exportFormat.utType]
         panel.canCreateDirectories = true
 
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
-        do {
-            try UpcelloImageIO.encode(
-                rgbHWC: result.rgbHWC,
-                width: result.width,
-                height: result.height,
-                alphaPlane: result.alphaPlane,
-                source: decoded,
-                to: destURL,
-                format: exportFormat,
-                bitDepth: exportBitDepth,
-                upscaledGainMap: result.gainMap,
-                metadataPolicy: activeMetadataPolicy
-            )
-            lastExportURL = destURL
-            statusBanner = "Exported \(destURL.lastPathComponent) (\(exportFormat.rawValue.uppercased()), \(exportBitDepth)-bit)."
 
-            // Record into SwiftData history ledger
-            if let store = historyStore {
-                let s = result.summary
-                let persisted = UpcelloFileUpscaleSummary(
-                    inputPath: sourceURL?.path ?? sourceFilename,
-                    outputPath: destURL.path,
-                    format: exportFormat.rawValue,
-                    bitDepth: exportBitDepth,
-                    inputWidth: s.inputWidth,
-                    inputHeight: s.inputHeight,
-                    workingWidth: s.workingWidth,
-                    workingHeight: s.workingHeight,
-                    outputWidth: result.width,
-                    outputHeight: result.height,
-                    scale: s.scale,
-                    creativity: s.creativity,
-                    creativityLabel: s.creativityLabel,
-                    wasDownscaledForOutputCap: s.wasDownscaledForOutputCap,
-                    preservedICCProfile: s.preservedICCProfile,
-                    preservedAlpha: s.preservedAlpha,
-                    preservedGainMap: s.preservedGainMap,
-                    tierID: s.tierID,
-                    heapMiB: s.heapMiB,
-                    ringBufferMiB: s.ringBufferMiB,
-                    psoArchiveHit: s.psoArchiveHit,
-                    psoCompileMilliseconds: s.psoCompileMilliseconds,
-                    tileRows: s.tileRows,
-                    tileColumns: s.tileColumns,
-                    totalTiles: s.totalTiles,
-                    vaeEncGpuMilliseconds: s.vaeEncGpuMilliseconds,
-                    ditGpuMilliseconds: s.ditGpuMilliseconds,
-                    vaeDecGpuMilliseconds: s.vaeDecGpuMilliseconds,
-                    tilingGpuMilliseconds: s.tilingGpuMilliseconds,
-                    totalGpuMilliseconds: s.totalGpuMilliseconds,
-                    totalWallMilliseconds: s.totalWallMilliseconds
-                )
-                let tier = selectedTierID
-                let gps = stripGPS
-                Task { [weak self] in
-                    _ = try? await store.record(from: persisted, modelTierID: tier, strippedGPS: gps)
-                    await self?.refreshHistory()
-                }
+        let format = exportFormat
+        let bitDepth = exportBitDepth
+        let metaPolicy = activeMetadataPolicy
+        let sourceMeta = decoded.metadata
+        let inputPathForHistory = sourceURL?.path ?? sourceFilename
+        let gps = stripGPS
+        let fallbackTier = selectedTierID
+        isExporting = true
+        errorMessage = nil
+        statusBanner = "Exporting \(destURL.lastPathComponent)…"
+
+        exportTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isExporting = false
+                self.exportTask = nil
             }
-        } catch {
-            errorMessage = error.localizedDescription
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try UpcelloImageIO.encode(
+                        rgbHWC: result.rgbHWC,
+                        width: result.width,
+                        height: result.height,
+                        alphaPlane: result.alphaPlane,
+                        metadata: sourceMeta,
+                        to: destURL,
+                        format: format,
+                        bitDepth: bitDepth,
+                        upscaledGainMap: result.gainMap,
+                        metadataPolicy: metaPolicy
+                    )
+                }.value
+
+                self.lastExportURL = destURL
+                self.statusBanner = "Exported \(destURL.lastPathComponent) (\(format.rawValue.uppercased()), \(bitDepth)-bit)."
+
+                // Record full renders into SwiftData history ledger (skip 1-tile temporary preview crops)
+                if !result.isPreviewCrop, let store = self.historyStore {
+                    let s = result.summary
+                    let actualTier = Self.catalogTierID(for: s.tierID, fallback: fallbackTier)
+                    let persisted = UpcelloFileUpscaleSummary(
+                        inputPath: inputPathForHistory,
+                        outputPath: destURL.path,
+                        format: format.rawValue,
+                        bitDepth: bitDepth,
+                        inputWidth: s.inputWidth,
+                        inputHeight: s.inputHeight,
+                        workingWidth: s.workingWidth,
+                        workingHeight: s.workingHeight,
+                        outputWidth: result.width,
+                        outputHeight: result.height,
+                        scale: s.scale,
+                        creativity: s.creativity,
+                        creativityLabel: s.creativityLabel,
+                        wasDownscaledForOutputCap: s.wasDownscaledForOutputCap,
+                        preservedICCProfile: s.preservedICCProfile,
+                        preservedAlpha: s.preservedAlpha && (format == .png || format == .tiff || format == .heic),
+                        preservedGainMap: (result.gainMap != nil) && (format == .heic || format == .jpeg),
+                        tierID: s.tierID,
+                        heapMiB: s.heapMiB,
+                        ringBufferMiB: s.ringBufferMiB,
+                        psoArchiveHit: s.psoArchiveHit,
+                        psoCompileMilliseconds: s.psoCompileMilliseconds,
+                        tileRows: s.tileRows,
+                        tileColumns: s.tileColumns,
+                        totalTiles: s.totalTiles,
+                        vaeEncGpuMilliseconds: s.vaeEncGpuMilliseconds,
+                        ditGpuMilliseconds: s.ditGpuMilliseconds,
+                        vaeDecGpuMilliseconds: s.vaeDecGpuMilliseconds,
+                        tilingGpuMilliseconds: s.tilingGpuMilliseconds,
+                        totalGpuMilliseconds: s.totalGpuMilliseconds,
+                        totalWallMilliseconds: s.totalWallMilliseconds
+                    )
+                    _ = try? await store.record(from: persisted, modelTierID: actualTier, strippedGPS: gps)
+                    await self.refreshHistory()
+                }
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -605,7 +830,12 @@ final class StudioStore {
     }
 
     func addBatchURLs(_ urls: [URL]) {
-        let discovered = BatchQueueCoordinator.discoverImages(from: urls, recursive: false)
+        guard !isRunningBatch else { return }
+        let discovered = BatchQueueCoordinator.discoverImages(
+            from: urls,
+            recursive: false,
+            excludingDirectory: batchOutputDirectory
+        )
         var existing = Set(batchInputs.map(\.path))
         for u in discovered where existing.insert(u.path).inserted {
             batchInputs.append(u)
@@ -628,26 +858,28 @@ final class StudioStore {
 
     func runBatchQueue() {
         guard !isAnyGPUWorkActive, !batchInputs.isEmpty else { return }
-        guard let modelURL = resolveUsableModelURL() else {
-            errorMessage = "No UPCM v1 model is installed yet. Download one in Settings."
+        guard let resolved = resolveSelectedInstalledModel() else {
+            errorMessage = "Selected model tier is not installed. Download or select one in Settings."
             return
         }
         let outDir = batchOutputDirectory
             ?? batchInputs[0].deletingLastPathComponent().appendingPathComponent("Upcello-Upscaled", isDirectory: true)
         let cfg = BatchUpscaleConfiguration(
-            modelURL: modelURL,
+            modelURL: resolved.url,
             outputDirectory: outDir,
             scale: scale,
             creativity: creativity,
             format: batchFormatOverride,
             bitDepth: nil,
             metadataPolicy: activeMetadataPolicy,
-            forceStrip512MiB: selectedTierID == ComputeTier.compact.rawValue
+            forceStrip512MiB: resolved.entry.id == ComputeTier.compact.rawValue
         )
         let inputs = batchInputs
-        let tier = selectedTierID
+        let fallbackTier = resolved.entry.id
         let gps = stripGPS
 
+        let jobID = UUID()
+        activeJobID = jobID
         isRunningBatch = true
         batchOutcomes = []
         batchCompletedCount = 0
@@ -658,9 +890,13 @@ final class StudioStore {
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.isRunningBatch = false
-                self.activeTask = nil
-                self.batchActiveItemName = nil
+                if self.activeJobID == jobID {
+                    self.isRunningBatch = false
+                    self.activeTask = nil
+                    self.activeJobID = nil
+                    self.batchActiveItemName = nil
+                }
+                self.activeLeaseOwner = EngineHostLease.currentOwner()
             }
             do {
                 let summary = try await BatchQueueCoordinator.run(
@@ -669,7 +905,7 @@ final class StudioStore {
                     hostKind: "UpcelloMac-Batch",
                     onEvent: { [weak self = self] event in
                         Task { @MainActor in
-                            guard let self else { return }
+                            guard let self, self.activeJobID == jobID else { return }
                             switch event {
                             case .started(let total):
                                 self.batchTotalCount = total
@@ -687,17 +923,23 @@ final class StudioStore {
                         }
                     }
                 )
+                guard self.activeJobID == jobID else { return }
                 if let store = self.historyStore {
                     for item in summary.items where item.succeeded {
                         if let s = item.summary {
-                            _ = try? await store.record(from: s, modelTierID: tier, strippedGPS: gps)
+                            let actualTier = Self.catalogTierID(for: s.tierID, fallback: fallbackTier)
+                            _ = try? await store.record(from: s, modelTierID: actualTier, strippedGPS: gps)
                         }
                     }
                     await self.refreshHistory()
                 }
-                self.statusBanner = "Batch finished: \(summary.succeededCount)/\(summary.totalItems) succeeded."
+                self.statusBanner = summary.cancelled
+                    ? "Batch stopped (\(summary.succeededCount)/\(summary.totalItems) completed)."
+                    : "Batch finished: \(summary.succeededCount)/\(summary.totalItems) succeeded."
             } catch {
-                self.errorMessage = error.localizedDescription
+                if self.activeJobID == jobID {
+                    self.errorMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -718,7 +960,7 @@ final class StudioStore {
 
     func startWatchFolder(at directory: URL) {
         stopWatchFolder()
-        guard let modelURL = resolveUsableModelURL() else {
+        guard resolveSelectedInstalledModel() != nil else {
             errorMessage = "Install a model tier in Settings before enabling Watch Folder."
             return
         }
@@ -733,15 +975,40 @@ final class StudioStore {
             watchTask = Task { [weak self] in
                 for await incomingURL in stream {
                     guard let self, !Task.isCancelled else { break }
+
+                    // Wait cleanly if Studio or Batch is currently using the GPU inside this process
+                    while (self.isProcessing || self.isRunningBatch) && !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(250))
+                    }
+                    guard !Task.isCancelled else { break }
+
+                    // Resolve the currently selected installed model dynamically per watch item
+                    guard let resolved = self.resolveSelectedInstalledModel() else {
+                        self.watchLog.insert(
+                            WatchFolderLogEntry(
+                                timestamp: Date(),
+                                filename: incomingURL.lastPathComponent,
+                                message: "Skipped — selected model tier is not installed.",
+                                succeeded: false
+                            ),
+                            at: 0
+                        )
+                        continue
+                    }
+
+                    self.isRunningWatchItem = true
                     let cfg = BatchUpscaleConfiguration(
-                        modelURL: modelURL,
+                        modelURL: resolved.url,
                         outputDirectory: outDir,
                         scale: self.scale,
                         creativity: self.creativity,
                         format: self.batchFormatOverride,
                         metadataPolicy: self.activeMetadataPolicy,
-                        forceStrip512MiB: self.selectedTierID == ComputeTier.compact.rawValue
+                        forceStrip512MiB: resolved.entry.id == ComputeTier.compact.rawValue
                     )
+                    let fallbackTier = resolved.entry.id
+                    let gps = self.stripGPS
+
                     do {
                         let summary = try await BatchQueueCoordinator.run(
                             inputs: [incomingURL],
@@ -757,7 +1024,8 @@ final class StudioStore {
                             at: 0
                         )
                         if ok, let s = summary.items.first?.summary, let store = self.historyStore {
-                            _ = try? await store.record(from: s, modelTierID: self.selectedTierID, strippedGPS: self.stripGPS)
+                            let actualTier = Self.catalogTierID(for: s.tierID, fallback: fallbackTier)
+                            _ = try? await store.record(from: s, modelTierID: actualTier, strippedGPS: gps)
                             await self.refreshHistory()
                         }
                     } catch {
@@ -766,6 +1034,8 @@ final class StudioStore {
                             at: 0
                         )
                     }
+                    self.isRunningWatchItem = false
+                    self.activeLeaseOwner = EngineHostLease.currentOwner()
                 }
             }
         } catch {
@@ -779,6 +1049,7 @@ final class StudioStore {
         folderWatcher?.stop()
         folderWatcher = nil
         isWatchingFolder = false
+        isRunningWatchItem = false
     }
 
     // MARK: - History Actions

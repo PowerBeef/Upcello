@@ -1,5 +1,6 @@
 import SwiftUI
 import UpcelloCore
+import UpcelloEngine
 import UpcelloPolicies
 import UpcelloUI
 
@@ -18,6 +19,13 @@ struct UpcelloiOSApp: App {
                 }
             }
             .preferredColorScheme(.dark)
+            .task {
+                // Enforce App Store Guideline 2.23 backup exclusion on every launch
+                _ = try? await ModelStore.shared.ensureProtectedDirectory()
+                if let psoDir = UpcelloInferenceEngine.defaultPSOArchiveDirectory() {
+                    _ = StorageProtectionPolicy.enforceRecursiveBackupExclusion(at: psoDir)
+                }
+            }
         }
     }
 }

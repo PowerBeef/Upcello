@@ -141,6 +141,19 @@ class UPCMWriter:
         self._payload_cursor = 0  # Relative to payload_start_offset
         self._slabs: list[UPCMSlabEntry] = []
         self._tensors_rel: list[UPCMTensorEntry] = []
+        self._finalized = False
+
+    def __enter__(self) -> UPCMWriter:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close(cleanup_temp=not self._finalized)
+
+    def close(self, cleanup_temp: bool = False) -> None:
+        if not self._payload_fh.closed:
+            self._payload_fh.close()
+        if cleanup_temp:
+            self._tmp_payload_path.unlink(missing_ok=True)
 
     def add_slab(self, group_id: int, tensors: list[_PendingTensor]) -> None:
         """Write one 16 KiB-aligned slab (e.g., Shared, VAE, or DiT block `i`)."""
@@ -216,9 +229,11 @@ class UPCMWriter:
         chunk_table_bytes = chunk_count * 32
         manifest_offset = align_up(chunk_table_offset + chunk_table_bytes, 64)
 
-        # Resolve final payload_start_offset iteratively (2 passes stabilize JSON integer widths)
+        # Resolve final payload_start_offset until exact convergence
         payload_start = align_up(manifest_offset + 65_536, PAGE_ALIGN)
-        for _ in range(3):
+        converged = False
+        manifest_bytes = b""
+        for _ in range(16):
             abs_slabs = [
                 UPCMSlabEntry(group_id=s.group_id, offset=s.offset + payload_start, length=s.length)
                 for s in self._slabs
@@ -255,12 +270,12 @@ class UPCMWriter:
             }
             manifest_bytes = json.dumps(manifest_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
             needed = align_up(manifest_offset + len(manifest_bytes), PAGE_ALIGN)
-            if needed <= payload_start:
-                if needed < payload_start:
-                    payload_start = needed
-                    continue
+            if needed == payload_start:
+                converged = True
                 break
             payload_start = needed
+        if not converged:
+            raise RuntimeError("UPCMWriter failed to converge payload_start_offset.")
 
         # Hash payload in 16 MiB chunks
         chunk_hashes = bytearray()
@@ -325,6 +340,7 @@ class UPCMWriter:
 
         self._tmp_payload_path.unlink(missing_ok=True)
         tmp_final.replace(self.output_path)
+        self._finalized = True
 
         return {
             "path": str(self.output_path),
@@ -366,8 +382,18 @@ def verify_upcm_file(path: Path) -> dict[str, Any]:
             raise ValueError(f"Unsupported UPCM format version: {format_version}")
         if total_bytes != actual_size:
             raise ValueError(f"Header total_bytes ({total_bytes}) != actual size ({actual_size})")
-        if payload_start % PAGE_ALIGN != 0:
-            raise ValueError(f"payload_start ({payload_start}) is not 16 KiB aligned")
+        if payload_start < UPCM_HEADER_SIZE or payload_start > total_bytes or payload_start % PAGE_ALIGN != 0:
+            raise ValueError(f"payload_start ({payload_start}) is invalid or not 16 KiB aligned")
+        if chunk_size == 0:
+            raise ValueError("Invalid UPCM chunk_size == 0")
+        payload_bytes = total_bytes - payload_start
+        expected_chunks = 1 if payload_bytes == 0 else (payload_bytes + chunk_size - 1) // chunk_size
+        if chunk_count != expected_chunks:
+            raise ValueError(f"UPCM chunk_count ({chunk_count}) != expected ({expected_chunks})")
+        if chunk_table_offset < UPCM_HEADER_SIZE or chunk_table_offset + chunk_count * 32 > payload_start:
+            raise ValueError("UPCM chunk table exceeds header/manifest region")
+        if manifest_len == 0 or manifest_offset < UPCM_HEADER_SIZE or manifest_offset + manifest_len > payload_start:
+            raise ValueError("UPCM manifest exceeds header/manifest region")
 
         fh.seek(chunk_table_offset)
         expected_hashes = [fh.read(32) for _ in range(chunk_count)]
@@ -378,20 +404,27 @@ def verify_upcm_file(path: Path) -> dict[str, Any]:
         for slab in manifest["slabs"]:
             if slab["offset"] % PAGE_ALIGN != 0 or slab["length"] % PAGE_ALIGN != 0:
                 raise ValueError(f"Unaligned slab: {slab}")
-            if slab["offset"] + slab["length"] > total_bytes:
-                raise ValueError(f"Slab exceeds EOF: {slab}")
+            if slab["offset"] < payload_start or slab["offset"] + slab["length"] > total_bytes:
+                raise ValueError(f"Slab outside payload bounds: {slab}")
 
         for tensor in manifest["tensors"]:
             if tensor["data_offset"] % TENSOR_ALIGN != 0:
                 raise ValueError(f"Tensor {tensor['name']} data_offset not 128 B aligned")
+            if tensor["data_offset"] < payload_start or tensor["data_offset"] + tensor["data_bytes"] > total_bytes:
+                raise ValueError(f"Tensor {tensor['name']} data span exceeds EOF")
             if tensor["dtype"] == int(MTLTensorDataType.INT4) or tensor["scale_bytes"] > 0:
                 if tensor["data_offset"] % PAGE_ALIGN != 0:
                     raise ValueError(f"INT4 tensor {tensor['name']} data_offset not 16 KiB aligned")
             if tensor["scale_bytes"] > 0:
                 if tensor["scale_offset"] % TENSOR_ALIGN != 0:
                     raise ValueError(f"Tensor {tensor['name']} scale_offset not 128 B aligned")
-            if tensor["fine_scale_bytes"] > 0 and tensor["fine_scale_offset"] % TENSOR_ALIGN != 0:
-                raise ValueError(f"Tensor {tensor['name']} fine_scale_offset not 128 B aligned")
+                if tensor["scale_offset"] < payload_start or tensor["scale_offset"] + tensor["scale_bytes"] > total_bytes:
+                    raise ValueError(f"Tensor {tensor['name']} scale span exceeds EOF")
+            if tensor["fine_scale_bytes"] > 0:
+                if tensor["fine_scale_offset"] % TENSOR_ALIGN != 0:
+                    raise ValueError(f"Tensor {tensor['name']} fine_scale_offset not 128 B aligned")
+                if tensor["fine_scale_offset"] < payload_start or tensor["fine_scale_offset"] + tensor["fine_scale_bytes"] > total_bytes:
+                    raise ValueError(f"Tensor {tensor['name']} fine_scale span exceeds EOF")
 
         fh.seek(payload_start)
         payload_remaining = total_bytes - payload_start
@@ -563,6 +596,7 @@ def pack_kandinsky_checkpoint(
     vae_reader = _ShardedSafetensorsReader(source_dir / "vae")
     cal = calibration_absmax or {}
 
+    writer: UPCMWriter | None = None
     try:
         writer = UPCMWriter(
             output_path=output_path,
@@ -599,7 +633,14 @@ def pack_kandinsky_checkpoint(
             _pending_bf16("out_layer.out_layer.weight", tr_reader.get("out_layer.out_layer.weight"), BLOCK_GROUP_SHARED),
             _pending_bf16("out_layer.out_layer.bias", tr_reader.get("out_layer.out_layer.bias"), BLOCK_GROUP_SHARED),
         ]
-        for rope_name, rope_arr in build_static_rope_tables().items():
+        baked_latent = int(tr_config.get("baked_latent_size", 128))
+        grid_dim = max(1, baked_latent // 2)
+        axes_dims = tuple(int(v) for v in tr_config["axes_dims"])
+        for rope_name, rope_arr in build_static_rope_tables(
+            grid_h=grid_dim,
+            grid_w=grid_dim,
+            axes_dims=(axes_dims[0], axes_dims[1], axes_dims[2]),
+        ).items():
             shared_tensors.append(_pending_fp32(rope_name, rope_arr, BLOCK_GROUP_SHARED))
 
         # Pre-bake all block conditioning tables into the shared region (`[num_blocks, T, 7, D]` FP32)
@@ -704,5 +745,7 @@ def pack_kandinsky_checkpoint(
 
         return writer.finalize()
     finally:
+        if writer is not None and not writer._finalized:
+            writer.close(cleanup_temp=True)
         tr_reader.close()
         vae_reader.close()

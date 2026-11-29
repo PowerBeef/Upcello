@@ -983,7 +983,7 @@ NUMBERS = (
     ("56.3T", "FLOPs per 1024² tile", "DiT 40.9T + VAE 15.4T", PRISM),
     ("2.2 ms", "warm PSO load", "34 Metal 4.1 kernels cached", GOLD),
     ("512 MiB", "iOS activation heap", "0.000000 strip seam diff", GLACIER),
-    ("−2.32 GB", "offline AdaLN pre-bake", "26 timesteps, 0.0 error", LAVENDER),
+    ("−2.29 GB", "offline AdaLN pre-bake", "26 timesteps, 0.0 error", LAVENDER),
     ("19.3T", "BF16 MPP Conv2D", "Measured on live Apple M6", PRISM),
     ("0", "Python at runtime", "Swift 6 + MSL 4.1 native", GOLD),
 )
@@ -1011,7 +1011,7 @@ def numbers(*, narrow: bool = False) -> str:
         height,
         "Upcello engineering by the numbers",
         "56.3 TFLOPs per tile, 2.2 ms warm PSO load, 512 MiB iOS heap with 0.000000 seam diff, "
-        "minus 2.32 GB offline pre-baking, 19.3 TFLOPS BF16 Conv2D, and zero Python at runtime.",
+        "minus 2.29 GB offline pre-baking, 19.3 TFLOPS BF16 Conv2D, and zero Python at runtime.",
         body,
         defs,
     )

@@ -37,8 +37,8 @@ public struct HardwareProfile: Codable, Equatable, Sendable {
     public static func current() -> HardwareProfile {
         let raw = upcello_probe_hardware()
         let name = withUnsafePointer(to: raw.deviceName) { ptr in
-            ptr.withMemoryRebound(to: CChar.self, capacity: 128) { cstr in
-                String(cString: cstr)
+            unsafe ptr.withMemoryRebound(to: CChar.self, capacity: 128) { cstr in
+                unsafe String(cString: cstr)
             }
         }
         return HardwareProfile(

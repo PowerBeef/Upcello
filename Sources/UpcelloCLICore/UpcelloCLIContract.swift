@@ -12,6 +12,7 @@ public enum UpcelloExitCode: Int32, Sendable {
     case tempFail = 75      // e.g. GPU EngineHostLease held by another Upcello process
     case noPerm = 77
     case cancelled = 130
+    case terminated = 143
 }
 
 public struct CLIResponseMeta: Codable, Equatable, Sendable {
@@ -45,6 +46,38 @@ public struct CLIEnvelope<T: Codable & Sendable>: Codable, Sendable {
         version: String = UpcelloCLIRunner.productVersion
     ) {
         self.schemaVersion = schemaVersion
+        self.ok = ok
+        self.command = command
+        self.requestID = requestID
+        self.result = result
+        self.error = error
+        self.warnings = warnings
+        self.meta = CLIResponseMeta(version: version)
+    }
+}
+
+public struct CLINDJSONResultEnvelope<T: Codable & Sendable>: Codable, Sendable {
+    public let event: String
+    public let schemaVersion: Int
+    public let ok: Bool
+    public let command: String
+    public let requestID: String
+    public let result: T?
+    public let error: String?
+    public let warnings: [String]
+    public let meta: CLIResponseMeta
+
+    public init(
+        ok: Bool,
+        command: String,
+        requestID: String,
+        result: T?,
+        error: String? = nil,
+        warnings: [String] = [],
+        version: String = UpcelloCLIRunner.productVersion
+    ) {
+        self.event = "result"
+        self.schemaVersion = 1
         self.ok = ok
         self.command = command
         self.requestID = requestID
@@ -144,7 +177,7 @@ public enum UpcelloCommandTree {
         ),
         CLICommandSpec(
             name: "preview",
-            usage: "upcello preview <input> -o <output> [--crop <x,y>] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--json]",
+            usage: "upcello preview <input> -o <output> [--crop <x,y>] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--strip-gps] [--srgb-reference] [--json]",
             summary: "Render a single 1024x1024 preview crop tile before committing to a full render",
             options: [
                 CLIOptionSpec(flags: ["-o", "--out", "--output"], valueHint: "<path>", summary: "Output preview image path"),
@@ -152,6 +185,8 @@ public enum UpcelloCommandTree {
                 CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|tier>", summary: "UPCM v1 file or installed tier ID"),
                 CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
                 CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (default: 4)"),
+                CLIOptionSpec(flags: ["--strip-gps"], valueHint: nil, summary: "Strip GPS location metadata on export"),
+                CLIOptionSpec(flags: ["--srgb-reference"], valueHint: nil, summary: "Force strict sRGB color space"),
                 CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),
             ]
         ),
@@ -189,10 +224,12 @@ public enum UpcelloCommandTree {
         ),
         CLICommandSpec(
             name: "bench",
-            usage: "upcello bench [<model-or-tier>] [--runs N] [--strip-512] [--no-pso-cache] [--json]",
-            summary: "Measure MTL4Archive PSO startup and 1024x1024 end-to-end GPU latency",
+            usage: "upcello bench [<model-or-tier>] [--runs N] [--resolution WxH] [--scale 1|2|4] [--strip-512] [--no-pso-cache] [--json]",
+            summary: "Measure MTL4Archive PSO startup and Metal 4.1 GPU inference latency",
             options: [
-                CLIOptionSpec(flags: ["--runs", "--iterations"], valueHint: "<N>", summary: "Number of timed 1024x1024 tile runs (default: 2)"),
+                CLIOptionSpec(flags: ["--runs", "--iterations"], valueHint: "<N>", summary: "Number of timed runs (default: 2)"),
+                CLIOptionSpec(flags: ["--resolution"], valueHint: "<WxH>", summary: "Optional input resolution (e.g. 512x512) for tiled upscale benchmark"),
+                CLIOptionSpec(flags: ["--scale", "-s"], valueHint: "1|2|4", summary: "Upscale factor when --resolution is set (default: 4)"),
                 CLIOptionSpec(flags: ["--strip-512"], valueHint: nil, summary: "Force 512 MiB strip-tiled VAE mode"),
                 CLIOptionSpec(flags: ["--no-pso-cache"], valueHint: nil, summary: "Bypass MTL4Archive disk cache for cold compile measurement"),
                 CLIOptionSpec(flags: ["--json"], valueHint: nil, summary: "Emit v1 JSON envelope"),

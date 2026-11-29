@@ -37,8 +37,15 @@ static_assert(sizeof(UPCMFileHeader) == 64, "UPCM header must be exactly 64 byte
 inline uint16_t floatToBF16(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return 0x7FC0u;
+    }
     uint32_t bias = 0x7FFFu + ((u >> 16) & 1u);
     return static_cast<uint16_t>((u + bias) >> 16);
+}
+
+inline bool checkSpan(uint64_t off, uint64_t len, uint64_t limit) {
+    return off <= limit && len <= (limit - off);
 }
 
 inline float bf16ToFloat(uint16_t b) {
@@ -132,14 +139,32 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
             copyErr(report.errorMessage, @"Invalid UPCM v1 magic or version.");
             return report;
         }
-        if (header.totalFileBytes != fileSize || (header.payloadStartOffset % 16384u) != 0) {
+        if (header.totalFileBytes != fileSize ||
+            header.payloadStartOffset < sizeof(UPCMFileHeader) ||
+            header.payloadStartOffset > fileSize ||
+            (header.payloadStartOffset % 16384u) != 0 ||
+            header.chunkSize == 0u ||
+            header.chunkSize > (64u * 1024u * 1024u) ||
+            header.chunkCount == 0u ||
+            !checkSpan(header.chunkTableOffset, static_cast<uint64_t>(header.chunkCount) * 32ull, header.payloadStartOffset) ||
+            header.manifestLength == 0ull ||
+            header.manifestLength > (64ull * 1024ull * 1024ull) ||
+            !checkSpan(header.manifestOffset, header.manifestLength, header.payloadStartOffset)) {
             unmapNow();
-            copyErr(report.errorMessage, @"UPCM file size or 16 KiB payload alignment mismatch.");
+            copyErr(report.errorMessage, @"UPCM header offsets, alignment, or chunk table bounds invalid.");
             return report;
         }
 
-        // Verify chunk SHA-256 table against mapped payload
+        // Verify chunk SHA-256 table covers the entire mapped payload exactly
         size_t payloadRemaining = fileSize - static_cast<size_t>(header.payloadStartOffset);
+        const uint64_t expectedChunkCount = (payloadRemaining == 0)
+            ? 1ull
+            : ((static_cast<uint64_t>(payloadRemaining) + header.chunkSize - 1ull) / header.chunkSize);
+        if (header.chunkCount != expectedChunkCount) {
+            unmapNow();
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"UPCM chunkCount mismatch (header=%u, expected=%llu).", header.chunkCount, expectedChunkCount]);
+            return report;
+        }
         size_t payloadCursor = static_cast<size_t>(header.payloadStartOffset);
         for (uint32_t c = 0; c < header.chunkCount; ++c) {
             size_t len = std::min(static_cast<size_t>(header.chunkSize), payloadRemaining);
@@ -153,6 +178,11 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
             }
             payloadCursor += len;
             payloadRemaining -= len;
+        }
+        if (payloadRemaining != 0) {
+            unmapNow();
+            copyErr(report.errorMessage, @"Trailing unverified bytes remain after UPCM chunk table.");
+            return report;
         }
 
         // Parse JSON manifest
@@ -240,12 +270,23 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
                 return report;
             }
             testedAny = true;
-            NSArray<NSNumber *> *shape = meta[@"shape"]; // [K, N]
+            id rawShape = meta[@"shape"]; // [K, N]
+            if (![rawShape isKindOfClass:[NSArray class]] || [(NSArray *)rawShape count] != 2) {
+                copyErr(report.errorMessage, @"Invalid W8A8 tensor shape in UPCM manifest.");
+                return report;
+            }
+            NSArray<NSNumber *> *shape = rawShape;
             const NSInteger K = shape[0].integerValue;
             const NSInteger N = shape[1].integerValue;
             const NSInteger M = 64;
             const NSUInteger dataOff = [meta[@"data_offset"] unsignedLongValue];
             const NSUInteger fineOff = [meta[@"fine_scale_offset"] unsignedLongValue];
+            if (K <= 0 || N <= 0 || (K % 64) != 0 || (N % 64) != 0 ||
+                !checkSpan(dataOff, static_cast<uint64_t>(K) * static_cast<uint64_t>(N), fileSize) ||
+                !checkSpan(fineOff, static_cast<uint64_t>(N) * sizeof(float), fileSize)) {
+                copyErr(report.errorMessage, @"W8A8 tensor dimensions or offsets out of UPCM file bounds.");
+                return report;
+            }
 
             MTLTensorDescriptor *tdB = [[MTLTensorDescriptor alloc] init];
             tdB.dataType = MTLTensorDataTypeInt8;
@@ -358,7 +399,12 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
                 return report;
             }
             testedAny = true;
-            NSArray<NSNumber *> *shape = meta[@"shape"]; // [K, N]
+            id rawShape = meta[@"shape"]; // [K, N]
+            if (![rawShape isKindOfClass:[NSArray class]] || [(NSArray *)rawShape count] != 2) {
+                copyErr(report.errorMessage, @"Invalid INT4 tensor shape in UPCM manifest.");
+                return report;
+            }
+            NSArray<NSNumber *> *shape = rawShape;
             const NSInteger K = shape[0].integerValue;
             const NSInteger N = shape[1].integerValue;
             const NSInteger M = 64;
@@ -367,12 +413,21 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
             const NSUInteger scaleBytes = [meta[@"scale_bytes"] unsignedLongValue];
             const NSUInteger fineOff = [meta[@"fine_scale_offset"] unsignedLongValue];
 
-            if ((dataOff % 16384u) != 0) {
-                copyErr(report.errorMessage, @"INT4 data_offset must be 16 KiB aligned.");
+            if (K <= 0 || N <= 0 || (K % 64) != 0 || (N % 64) != 0 || (dataOff % 16384u) != 0) {
+                copyErr(report.errorMessage, @"INT4 tensor dimensions invalid or data_offset not 16 KiB aligned.");
                 return report;
             }
             const NSUInteger rawTensorBytes = (static_cast<NSUInteger>(K) * static_cast<NSUInteger>(N)) / 2u;
             const NSUInteger subLen = ((rawTensorBytes + 16383u) / 16384u) * 16384u;
+            const uint64_t reqScaleBytes = (scaleBytes > 0) ? (static_cast<uint64_t>(N) * static_cast<uint64_t>(K / 32)) : 0ull;
+            if (!checkSpan(dataOff, subLen, pageAlignedSize) ||
+                !checkSpan(dataOff, rawTensorBytes, fileSize) ||
+                !checkSpan(fineOff, static_cast<uint64_t>(N) * sizeof(float), fileSize) ||
+                (scaleBytes > 0 && (scaleOff < dataOff || !checkSpan(scaleOff, reqScaleBytes, fileSize) ||
+                                    !checkSpan(scaleOff - dataOff, reqScaleBytes, subLen)))) {
+                copyErr(report.errorMessage, @"INT4 tensor or scale offsets exceed UPCM bounds.");
+                return report;
+            }
             id<MTLBuffer> ownerRef = mmapBuf;
             id<MTLBuffer> w4SliceBuf = [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(bytes + dataOff)
                                                                  length:subLen

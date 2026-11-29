@@ -64,11 +64,12 @@ public enum StorageProtectionPolicy {
     }
 
     public static func availableStorageBytes(at url: URL) -> UInt64 {
-        let target: URL
-        if FileManager.default.fileExists(atPath: url.path) {
-            target = url
-        } else {
-            target = url.deletingLastPathComponent()
+        let fm = FileManager.default
+        var target = url.standardizedFileURL
+        while !fm.fileExists(atPath: target.path) {
+            let parent = target.deletingLastPathComponent()
+            if parent.path == target.path { break }
+            target = parent
         }
         let keys: Set<URLResourceKey> = [
             .volumeAvailableCapacityForImportantUsageKey,

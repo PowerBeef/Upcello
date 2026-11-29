@@ -131,9 +131,9 @@ Never fabricate or extrapolate benchmarks in `README.md`, docs, or `benchmarks/H
 
 | Tier (`UPCM` v1) | Disk Size | Quantization Scheme | Activation Heap | Verified Apple M6 End-to-End `1024²` Tile (`VAE Enc + 50-Blk DiT + VAE Dec`, vs. Golden BF16) |
 |---|---:|---|---:|---|
-| **`kandinsky-sr2-compact`** | `3.05 GB` | Attn (all 50) + Boundary FFNs (`0..2, 47..49`) SmoothQuant `W8A8`; Bulk FFNs (`3..46`) `FWHT-128` Clip-`W4A8` (`i8 × i4 → i32`); BF16 VAE | `512 MiB` | `5,586 ms` (`937` Enc + `2,958` DiT + `1,692` Dec) · `36.13 dB` PSNR · `0.97371` SSIM (`0.000000` strip seam err) |
-| **`kandinsky-sr2-studio`** | `4.20 GB` | All 50 blocks SmoothQuant `W8A8` (`i8 × i8 → i32`); BF16 VAE | `768 MiB` | `5,527 ms` (`894` Enc + `2,976` DiT + `1,656` Dec) · `44.08 dB` PSNR · `0.99449` SSIM |
-| **`kandinsky-sr2-reference`** | `8.13 GB` | Lossless pre-baked `BF16` (`26` baked timesteps); BF16 VAE | `768 MiB` | `8,137 ms` (`882` Enc + `5,592` DiT + `1,663` Dec) · `48.42 dB` PSNR · `0.99704` SSIM |
+| **`kandinsky-sr2-compact`** | `3.05 GB` | Attn (all 50) + Boundary FFNs (`0..2, 47..49`) SmoothQuant `W8A8`; Bulk FFNs (`3..46`) `FWHT-128` Clip-`W4A8` (`i8 × i4 → i32`); BF16 VAE | `512 MiB` | `5,665 ms` (`938` Enc + `3,031` DiT + `1,695` Dec) · `36.13 dB` PSNR · `0.97371` SSIM (`0.000000` strip seam err) |
+| **`kandinsky-sr2-studio`** | `4.20 GB` | All 50 blocks SmoothQuant `W8A8` (`i8 × i8 → i32`); BF16 VAE | `768 MiB` | `5,603 ms` (`886` Enc + `3,046` DiT + `1,671` Dec) · `44.08 dB` PSNR · `0.99449` SSIM |
+| **`kandinsky-sr2-reference`** | `8.13 GB` | Lossless pre-baked `BF16` (`26` baked timesteps); BF16 VAE | `768 MiB` | `8,304 ms` (`893` Enc + `5,755` DiT + `1,655` Dec) · `48.42 dB` PSNR · `0.99704` SSIM |
 
 ---
 

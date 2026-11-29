@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 public struct EngineHostLeaseDescriptor: Codable, Equatable, Sendable {
     public let hostKind: String
@@ -47,12 +48,12 @@ public enum EngineHostLeaseError: Error, LocalizedError, Sendable {
 public final class EngineHostLease: @unchecked Sendable {
     public let descriptor: EngineHostLeaseDescriptor
     public let lockFileURL: URL
-    private var fd: Int32
+    private let fdLock: OSAllocatedUnfairLock<Int32>
 
     private init(descriptor: EngineHostLeaseDescriptor, lockFileURL: URL, fd: Int32) {
         self.descriptor = descriptor
         self.lockFileURL = lockFileURL
-        self.fd = fd
+        self.fdLock = OSAllocatedUnfairLock(initialState: fd)
     }
 
     deinit {
@@ -60,23 +61,27 @@ public final class EngineHostLease: @unchecked Sendable {
     }
 
     public func release() {
-        if fd >= 0 {
-            _ = flock(fd, LOCK_UN)
-            close(fd)
-            fd = -1
+        let rawFD = fdLock.withLock { current -> Int32 in
+            let prev = current
+            current = -1
+            return prev
+        }
+        if rawFD >= 0 {
+            _ = flock(rawFD, LOCK_UN)
+            close(rawFD)
         }
     }
 
-    /// Acquires an exclusive cross-process lease (`LOCK_EX | LOCK_NB`), retrying briefly up to `waitTimeoutSeconds`.
-    public static func acquire(
+    /// Non-blocking async acquisition (`LOCK_EX | LOCK_NB`) using `Task.sleep` so Swift's
+    /// cooperative thread pool is never blocked while waiting for another Upcello process.
+    public static func acquireAsync(
         hostKind: String,
         leaseDirectory: URL = EngineHostLeaseDescriptor.defaultLeaseDirectory(),
         waitTimeoutSeconds: TimeInterval = 0
-    ) throws -> EngineHostLease {
+    ) async throws -> EngineHostLease {
         let fm = FileManager.default
         try fm.createDirectory(at: leaseDirectory, withIntermediateDirectories: true)
         let lockURL = leaseDirectory.appendingPathComponent("active-gpu-engine.lock", isDirectory: false)
-        let metaURL = leaseDirectory.appendingPathComponent("active-gpu-engine.json", isDirectory: false)
 
         let rawFD = unsafe open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         guard rawFD >= 0 else {
@@ -90,16 +95,52 @@ public final class EngineHostLease: @unchecked Sendable {
             }
             if CFAbsoluteTimeGetCurrent() >= deadline {
                 close(rawFD)
-                let owner = readOwnerDescriptor(at: metaURL)
+                let owner = readOwnerDescriptor(at: lockURL)
+                throw EngineHostLeaseError.leaseBusy(owner: owner)
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(50))
+            } catch {
+                close(rawFD)
+                throw error
+            }
+        }
+
+        let descriptor = EngineHostLeaseDescriptor(hostKind: hostKind)
+        writeOwnerDescriptor(descriptor, toLockedFD: rawFD)
+        return EngineHostLease(descriptor: descriptor, lockFileURL: lockURL, fd: rawFD)
+    }
+
+    /// Synchronous exclusive lease acquisition (`LOCK_EX | LOCK_NB`), retrying briefly up to `waitTimeoutSeconds`.
+    public static func acquire(
+        hostKind: String,
+        leaseDirectory: URL = EngineHostLeaseDescriptor.defaultLeaseDirectory(),
+        waitTimeoutSeconds: TimeInterval = 0
+    ) throws -> EngineHostLease {
+        let fm = FileManager.default
+        try fm.createDirectory(at: leaseDirectory, withIntermediateDirectories: true)
+        let lockURL = leaseDirectory.appendingPathComponent("active-gpu-engine.lock", isDirectory: false)
+
+        let rawFD = unsafe open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard rawFD >= 0 else {
+            throw EngineHostLeaseError.lockFileOpenFailed(lockURL.path, errno)
+        }
+
+        let deadline = CFAbsoluteTimeGetCurrent() + max(0, waitTimeoutSeconds)
+        while true {
+            if flock(rawFD, LOCK_EX | LOCK_NB) == 0 {
+                break
+            }
+            if CFAbsoluteTimeGetCurrent() >= deadline {
+                close(rawFD)
+                let owner = readOwnerDescriptor(at: lockURL)
                 throw EngineHostLeaseError.leaseBusy(owner: owner)
             }
             Thread.sleep(forTimeInterval: 0.05)
         }
 
         let descriptor = EngineHostLeaseDescriptor(hostKind: hostKind)
-        if let data = try? JSONEncoder().encode(descriptor) {
-            try? data.write(to: metaURL, options: .atomic)
-        }
+        writeOwnerDescriptor(descriptor, toLockedFD: rawFD)
         return EngineHostLease(descriptor: descriptor, lockFileURL: lockURL, fd: rawFD)
     }
 
@@ -107,20 +148,28 @@ public final class EngineHostLease: @unchecked Sendable {
         leaseDirectory: URL = EngineHostLeaseDescriptor.defaultLeaseDirectory()
     ) -> EngineHostLeaseDescriptor? {
         let lockURL = leaseDirectory.appendingPathComponent("active-gpu-engine.lock", isDirectory: false)
-        let metaURL = leaseDirectory.appendingPathComponent("active-gpu-engine.json", isDirectory: false)
         guard FileManager.default.fileExists(atPath: lockURL.path) else { return nil }
         let probeFD = unsafe open(lockURL.path, O_RDWR)
-        guard probeFD >= 0 else { return readOwnerDescriptor(at: metaURL) }
+        guard probeFD >= 0 else { return readOwnerDescriptor(at: lockURL) }
         defer { close(probeFD) }
         if flock(probeFD, LOCK_EX | LOCK_NB) == 0 {
             _ = flock(probeFD, LOCK_UN)
             return nil // Lock is free (previous owner exited cleanly or crashed)
         }
-        return readOwnerDescriptor(at: metaURL)
+        return readOwnerDescriptor(at: lockURL)
     }
 
-    private static func readOwnerDescriptor(at metaURL: URL) -> EngineHostLeaseDescriptor? {
-        guard let data = try? Data(contentsOf: metaURL) else { return nil }
+    private static func writeOwnerDescriptor(_ descriptor: EngineHostLeaseDescriptor, toLockedFD fd: Int32) {
+        guard let data = try? JSONEncoder().encode(descriptor) else { return }
+        _ = ftruncate(fd, 0)
+        unsafe data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            _ = unsafe pwrite(fd, base, buf.count, 0)
+        }
+    }
+
+    private static func readOwnerDescriptor(at lockURL: URL) -> EngineHostLeaseDescriptor? {
+        guard let data = try? Data(contentsOf: lockURL), !data.isEmpty else { return nil }
         return try? JSONDecoder().decode(EngineHostLeaseDescriptor.self, from: data)
     }
 }

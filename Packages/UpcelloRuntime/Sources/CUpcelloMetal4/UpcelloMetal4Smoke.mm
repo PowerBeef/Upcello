@@ -19,6 +19,9 @@ namespace {
 inline uint16_t floatToBF16(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return 0x7FC0u;
+    }
     // Round to nearest even
     uint32_t roundingBias = 0x7FFFu + ((u >> 16) & 1u);
     return static_cast<uint16_t>((u + roundingBias) >> 16);
@@ -517,7 +520,11 @@ UpcelloMetal4SmokeReport upcello_run_metal4_smoke(
                     [enc endEncoding];
                     [commandBuffer endCommandBuffer];
                     DispatchFeedback fb = commitAndWait(queue, commandBuffer);
-                    if (fb.ok && iter > 0 && fb.gpuSeconds > 0.0) {
+                    if (!fb.ok) {
+                        copyError(report.errorMessage, [NSString stringWithFormat:@"W8A8 benchmark dispatch failed: %@", fb.errorText]);
+                        break;
+                    }
+                    if (iter > 0 && fb.gpuSeconds > 0.0) {
                         bestSec = std::min(bestSec, fb.gpuSeconds);
                     }
                 }
@@ -586,7 +593,11 @@ UpcelloMetal4SmokeReport upcello_run_metal4_smoke(
                     [enc endEncoding];
                     [commandBuffer endCommandBuffer];
                     DispatchFeedback fb = commitAndWait(queue, commandBuffer);
-                    if (fb.ok && iter > 0 && fb.gpuSeconds > 0.0) {
+                    if (!fb.ok) {
+                        copyError(report.errorMessage, [NSString stringWithFormat:@"W4A16 benchmark dispatch failed: %@", fb.errorText]);
+                        break;
+                    }
+                    if (iter > 0 && fb.gpuSeconds > 0.0) {
                         bestSec = std::min(bestSec, fb.gpuSeconds);
                     }
                 }
@@ -598,7 +609,7 @@ UpcelloMetal4SmokeReport upcello_run_metal4_smoke(
             }
         }
 
-        report.succeeded = report.w8a8BitExact && report.w4a16UE8M0BitExact && report.erfGeluExact;
+        report.succeeded = report.w8a8BitExact && report.w4a16UE8M0BitExact && report.erfGeluExact && (report.errorMessage[0] == '\0');
         if (!report.succeeded && report.errorMessage[0] == '\0') {
             copyError(
                 report.errorMessage,
