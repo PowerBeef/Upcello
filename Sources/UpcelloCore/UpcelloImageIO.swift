@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreImage
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 import UpcelloEngine
 import UpcelloPolicies
@@ -41,6 +42,7 @@ public enum UpcelloImageIOError: Error, LocalizedError, Sendable {
     case encodeDestinationFailed(URL)
     case encodeFinalizeFailed(URL)
     case thermalPauseRequired
+    case thermalPaused(checkpointID: UUID?, completedTiles: Int, totalTiles: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -62,6 +64,8 @@ public enum UpcelloImageIOError: Error, LocalizedError, Sendable {
             "Failed finalizing ImageIO output file at \(u.path)."
         case .thermalPauseRequired:
             "Paused due to critical device temperature. Wait briefly for the device to cool down before resuming."
+        case .thermalPaused(_, let done, let total):
+            "Paused to cool down (\(done) of \(total) tiles saved). Resume once the device cools down."
         }
     }
 }
@@ -1406,6 +1410,72 @@ public enum UpcelloImagePipeline {
         }
     }
 
+    /// Builds a synchronous per-tile boundary callback handling atomic disk checkpointing,
+    /// `.serious` thermal cooldown pacing, and `.critical` thermal auto-pause at tile boundaries.
+    public static func makeTileBoundaryHandler(
+        checkpointStore: UpcelloTileCheckpointStore?,
+        initialManifest: TileCheckpointManifest?,
+        shouldCancel: @escaping @Sendable () -> Bool,
+        thermalLevelProvider: @escaping @Sendable () -> ThermalLevel = { ThermalLevel(systemState: ProcessInfo.processInfo.thermalState) },
+        lowPowerProvider: @escaping @Sendable () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled },
+        onThermalBanner: (@Sendable (String?) -> Void)? = nil,
+        onCheckpointSaved: (@Sendable (TileCheckpointManifest) -> Void)? = nil
+    ) -> @Sendable (TileBoundarySnapshot) -> TileBoundaryAction {
+        let manifestLock = OSAllocatedUnfairLock<TileCheckpointManifest?>(initialState: initialManifest)
+        return { snap in
+            let guidance = ThermalPolicy.guidance(
+                level: thermalLevelProvider(),
+                isLowPowerModeEnabled: lowPowerProvider()
+            )
+            onThermalBanner?(guidance.userBannerText)
+
+            let cancelled = shouldCancel()
+            let shouldPauseThermal = guidance.shouldPauseAtTileBoundary && (snap.completedTiles < snap.totalTiles)
+
+            if let store = checkpointStore, snap.totalTiles > 1 {
+                let updated: TileCheckpointManifest? = manifestLock.withLock { m in
+                    guard var cur = m else { return nil }
+                    cur.completedTiles = snap.completedTiles
+                    cur.emittedRows = snap.emittedRows
+                    cur.ringBufferBytes = UInt64(snap.ringBufferData?.count ?? 0)
+                    cur.accumulatedTileGpuMilliseconds += snap.tileGpuMilliseconds
+                    cur.pauseReason = shouldPauseThermal ? "thermal_critical" : (cancelled ? "interrupted" : nil)
+                    cur.updatedAt = Date()
+                    m = cur
+                    return cur
+                }
+                if let updated, snap.completedTiles < snap.totalTiles {
+                    try? store.saveBoundary(
+                        manifest: updated,
+                        newlyEmittedStartRow: snap.newlyEmittedStartRow,
+                        newlyEmittedRowCount: snap.newlyEmittedRowCount,
+                        newlyEmittedRGBData: snap.newlyEmittedRGBData,
+                        ringBufferData: snap.ringBufferData
+                    )
+                    onCheckpointSaved?(updated)
+                }
+            }
+
+            if cancelled {
+                return .cancel
+            }
+            if shouldPauseThermal {
+                return .pauseThermal
+            }
+            if guidance.interCommandBufferCooldownMs > 0 && snap.completedTiles < snap.totalTiles {
+                // Sleep in 20 ms slices so cancellation stays responsive during thermal pacing
+                var remainingMs = guidance.interCommandBufferCooldownMs
+                while remainingMs > 0 {
+                    if shouldCancel() { return .cancel }
+                    let slice = min(20, remainingMs)
+                    Thread.sleep(forTimeInterval: Double(slice) / 1000.0)
+                    remainingMs -= slice
+                }
+            }
+            return .continueRunning
+        }
+    }
+
     public static func upscaleFile(
         inputURL: URL,
         outputURL: URL,
@@ -1416,7 +1486,11 @@ public enum UpcelloImagePipeline {
         requestedFormat: UpcelloImageFormat? = nil,
         metadataPolicy: MetadataExportPolicy = .default,
         forceStrip512MiB: Bool = false,
+        checkpointStore: UpcelloTileCheckpointStore? = nil,
+        resumeManifest: TileCheckpointManifest? = nil,
+        modelTierID: String = "kandinsky-sr2-studio",
         engine: UpcelloInferenceEngine = .shared,
+        onThermalBanner: (@Sendable (String?) -> Void)? = nil,
         onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
     ) async throws -> UpcelloFileUpscaleSummary {
         let wallStart = CFAbsoluteTimeGetCurrent()
@@ -1425,6 +1499,8 @@ public enum UpcelloImagePipeline {
         // Decode inside an inner scope so `decoded.rgbHWC` is freed BEFORE encoding the 8K output!
         let sourceMeta: UpcelloSourceMetadata
         let plan: TileGridPlan
+        let jobID = resumeManifest?.jobID ?? UUID()
+        let format = requestedFormat ?? UpcelloImageFormat.infer(from: outputURL)
         let turn: (
             loadStats: EngineLoadStats,
             upscaled: ImageUpscaleOutput,
@@ -1439,26 +1515,72 @@ public enum UpcelloImagePipeline {
                 inputSize: PixelSize(width: decoded.width, height: decoded.height),
                 scale: scale.rawValue
             )
-            let gm = decoded.gainMap
-            let rawTurn = try await engine.runCompleteUpscaleTurn(
-                modelURL: modelURL,
-                srcRGBHWC: decoded.rgbHWC,
-                srcWidth: decoded.width,
-                srcHeight: decoded.height,
-                workingWidth: plan.workingInputSize.width,
-                workingHeight: plan.workingInputSize.height,
-                wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
-                alphaPlane: decoded.alphaPlane,
-                gainMapPlane: gm?.plane,
-                gainMapWidth: gm?.width ?? 0,
-                gainMapHeight: gm?.height ?? 0,
-                gainMapChannels: gm?.channels ?? 0,
-                scale: scale,
-                creativity: creativity,
-                forceStrip512MiB: forceStrip512MiB,
-                onTileProgress: onTileProgress,
-                shouldCancel: { Task.isCancelled }
+            let resumeState: TileResumeState?
+            if let resumeManifest, let store = checkpointStore {
+                resumeState = try store.loadResumeState(for: resumeManifest)
+            } else {
+                resumeState = nil
+            }
+            let manifest: TileCheckpointManifest? = (checkpointStore != nil && plan.totalTiles > 1)
+                ? (resumeManifest ?? TileCheckpointManifest(
+                    jobID: jobID,
+                    inputPath: inputURL.path,
+                    inputFilename: inputURL.lastPathComponent,
+                    outputPath: outputURL.path,
+                    modelTierID: modelTierID,
+                    scale: scale.rawValue,
+                    creativity: creativity.rawValue,
+                    inputWidth: decoded.width,
+                    inputHeight: decoded.height,
+                    workingWidth: plan.workingInputSize.width,
+                    workingHeight: plan.workingInputSize.height,
+                    outputWidth: plan.outputSize.width,
+                    outputHeight: plan.outputSize.height,
+                    tileRows: plan.rows,
+                    tileColumns: plan.columns,
+                    totalTiles: plan.totalTiles,
+                    exportFormat: format.rawValue,
+                    exportBitDepth: requestedBitDepth ?? ((format == .png || format == .tiff) ? decoded.originalBitDepth : 8),
+                    stripGPS: metadataPolicy.stripGPS,
+                    useSRGBReference: metadataPolicy.colorManagement == .sRGBReference,
+                    includeIPTCDigitalSourceType: metadataPolicy.includeIPTCDigitalSourceType
+                ))
+                : nil
+
+            let boundaryHandler = makeTileBoundaryHandler(
+                checkpointStore: checkpointStore,
+                initialManifest: manifest,
+                shouldCancel: { Task.isCancelled },
+                onThermalBanner: onThermalBanner
             )
+
+            let gm = decoded.gainMap
+            let rawTurn: (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?)
+            do {
+                rawTurn = try await engine.runCompleteUpscaleTurn(
+                    modelURL: modelURL,
+                    srcRGBHWC: decoded.rgbHWC,
+                    srcWidth: decoded.width,
+                    srcHeight: decoded.height,
+                    workingWidth: plan.workingInputSize.width,
+                    workingHeight: plan.workingInputSize.height,
+                    wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
+                    alphaPlane: decoded.alphaPlane,
+                    gainMapPlane: gm?.plane,
+                    gainMapWidth: gm?.width ?? 0,
+                    gainMapHeight: gm?.height ?? 0,
+                    gainMapChannels: gm?.channels ?? 0,
+                    scale: scale,
+                    creativity: creativity,
+                    forceStrip512MiB: forceStrip512MiB,
+                    resumeState: resumeState,
+                    onTileProgress: onTileProgress,
+                    onTileBoundary: boundaryHandler,
+                    shouldCancel: { Task.isCancelled }
+                )
+            } catch UpcelloEngineError.pausedForThermal(let done, let total) {
+                throw UpcelloImageIOError.thermalPaused(checkpointID: manifest?.jobID, completedTiles: done, totalTiles: total)
+            }
             let outGM: UpcelloGainMapData?
             if let gm, let resized = rawTurn.outputGainMap {
                 outGM = UpcelloGainMapData(
@@ -1478,7 +1600,6 @@ public enum UpcelloImagePipeline {
 
         try Task.checkCancellation()
 
-        let format = requestedFormat ?? UpcelloImageFormat.infer(from: outputURL)
         let bitDepth = requestedBitDepth ?? ((format == .png || format == .tiff) ? sourceMeta.originalBitDepth : 8)
 
         try UpcelloImageIO.encode(
@@ -1493,6 +1614,7 @@ public enum UpcelloImagePipeline {
             upscaledGainMap: turn.outputGainMap,
             metadataPolicy: metadataPolicy
         )
+        checkpointStore?.removeCheckpoint(jobID: jobID)
 
         let wallMs = (CFAbsoluteTimeGetCurrent() - wallStart) * 1000.0
         let preservedGM = (turn.outputGainMap != nil) && (format == .heic || format == .jpeg)
@@ -1666,15 +1788,24 @@ public enum UpcelloImagePipeline {
         public let summary: UpcelloFileUpscaleSummary
     }
 
-    /// Runs full super-resolution in memory for interactive darkroom inspection prior to explicit export.
+    /// Runs full super-resolution in memory for interactive darkroom inspection prior to explicit export,
+    /// with optional per-tile disk checkpointing and live thermal pacing/auto-pause.
     public static func upscaleInMemory(
         decoded: UpcelloDecodedImage,
         inputPath: String,
+        inputFilename: String? = nil,
         modelURL: URL,
+        modelTierID: String = "kandinsky-sr2-studio",
         scale: UpscaleFactor,
         creativity: CreativityLevel = .balanced,
         forceStrip512MiB: Bool = false,
+        checkpointStore: UpcelloTileCheckpointStore? = nil,
+        resumeManifest: TileCheckpointManifest? = nil,
+        exportFormat: UpcelloImageFormat = .heic,
+        exportBitDepth: Int = 8,
+        metadataPolicy: MetadataExportPolicy = .default,
         engine: UpcelloInferenceEngine = .shared,
+        onThermalBanner: (@Sendable (String?) -> Void)? = nil,
         onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
     ) async throws -> InMemoryResult {
         let wallStart = CFAbsoluteTimeGetCurrent()
@@ -1684,26 +1815,74 @@ public enum UpcelloImagePipeline {
             inputSize: PixelSize(width: decoded.width, height: decoded.height),
             scale: scale.rawValue
         )
-        let gm = decoded.gainMap
-        let rawTurn = try await engine.runCompleteUpscaleTurn(
-            modelURL: modelURL,
-            srcRGBHWC: decoded.rgbHWC,
-            srcWidth: decoded.width,
-            srcHeight: decoded.height,
-            workingWidth: plan.workingInputSize.width,
-            workingHeight: plan.workingInputSize.height,
-            wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
-            alphaPlane: decoded.alphaPlane,
-            gainMapPlane: gm?.plane,
-            gainMapWidth: gm?.width ?? 0,
-            gainMapHeight: gm?.height ?? 0,
-            gainMapChannels: gm?.channels ?? 0,
-            scale: scale,
-            creativity: creativity,
-            forceStrip512MiB: forceStrip512MiB,
-            onTileProgress: onTileProgress,
-            shouldCancel: { Task.isCancelled }
+        let jobID = resumeManifest?.jobID ?? UUID()
+        let resumeState: TileResumeState?
+        if let resumeManifest, let store = checkpointStore {
+            resumeState = try store.loadResumeState(for: resumeManifest)
+        } else {
+            resumeState = nil
+        }
+        let manifest: TileCheckpointManifest? = (checkpointStore != nil && plan.totalTiles > 1)
+            ? (resumeManifest ?? TileCheckpointManifest(
+                jobID: jobID,
+                inputPath: inputPath,
+                inputFilename: inputFilename ?? URL(fileURLWithPath: inputPath).lastPathComponent,
+                outputPath: nil,
+                modelTierID: modelTierID,
+                scale: scale.rawValue,
+                creativity: creativity.rawValue,
+                inputWidth: decoded.width,
+                inputHeight: decoded.height,
+                workingWidth: plan.workingInputSize.width,
+                workingHeight: plan.workingInputSize.height,
+                outputWidth: plan.outputSize.width,
+                outputHeight: plan.outputSize.height,
+                tileRows: plan.rows,
+                tileColumns: plan.columns,
+                totalTiles: plan.totalTiles,
+                exportFormat: exportFormat.rawValue,
+                exportBitDepth: exportBitDepth,
+                stripGPS: metadataPolicy.stripGPS,
+                useSRGBReference: metadataPolicy.colorManagement == .sRGBReference,
+                includeIPTCDigitalSourceType: metadataPolicy.includeIPTCDigitalSourceType
+            ))
+            : nil
+
+        let boundaryHandler = makeTileBoundaryHandler(
+            checkpointStore: checkpointStore,
+            initialManifest: manifest,
+            shouldCancel: { Task.isCancelled },
+            onThermalBanner: onThermalBanner
         )
+
+        let gm = decoded.gainMap
+        let rawTurn: (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?)
+        do {
+            rawTurn = try await engine.runCompleteUpscaleTurn(
+                modelURL: modelURL,
+                srcRGBHWC: decoded.rgbHWC,
+                srcWidth: decoded.width,
+                srcHeight: decoded.height,
+                workingWidth: plan.workingInputSize.width,
+                workingHeight: plan.workingInputSize.height,
+                wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
+                alphaPlane: decoded.alphaPlane,
+                gainMapPlane: gm?.plane,
+                gainMapWidth: gm?.width ?? 0,
+                gainMapHeight: gm?.height ?? 0,
+                gainMapChannels: gm?.channels ?? 0,
+                scale: scale,
+                creativity: creativity,
+                forceStrip512MiB: forceStrip512MiB,
+                resumeState: resumeState,
+                onTileProgress: onTileProgress,
+                onTileBoundary: boundaryHandler,
+                shouldCancel: { Task.isCancelled }
+            )
+        } catch UpcelloEngineError.pausedForThermal(let done, let total) {
+            throw UpcelloImageIOError.thermalPaused(checkpointID: manifest?.jobID, completedTiles: done, totalTiles: total)
+        }
+        checkpointStore?.removeCheckpoint(jobID: jobID)
 
         let outputGainMap: UpcelloGainMapData?
         if let gm, let resized = rawTurn.outputGainMap {

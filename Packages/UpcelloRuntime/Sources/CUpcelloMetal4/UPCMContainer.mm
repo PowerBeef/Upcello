@@ -1,4 +1,7 @@
 #import "CUpcelloMetal4.h"
+#import <TargetConditionals.h>
+
+#if !TARGET_OS_SIMULATOR
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -658,3 +661,24 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
     }
     return report;
 }
+
+#else /* TARGET_OS_SIMULATOR */
+
+#include <cstdio>
+
+UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
+    const char * /* upcmFilePathUTF8 */,
+    const char * /* mslSourceUTF8 */,
+    const char * /* w8a8TensorNameUTF8 */,
+    const char * /* w4a16TensorNameUTF8 */
+) {
+    UpcelloUPCMRoundtripReport report{};
+    std::snprintf(
+        report.errorMessage,
+        sizeof(report.errorMessage),
+        "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+    );
+    return report;
+}
+
+#endif /* !TARGET_OS_SIMULATOR */

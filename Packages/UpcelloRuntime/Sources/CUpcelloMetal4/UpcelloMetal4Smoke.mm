@@ -3,7 +3,10 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <TargetConditionals.h>
-#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+
+#if !TARGET_OS_SIMULATOR
+
+#if TARGET_OS_IPHONE
 #import <os/proc.h>
 #endif
 
@@ -620,3 +623,46 @@ UpcelloMetal4SmokeReport upcello_run_metal4_smoke(
     }
     return report;
 }
+
+#else /* TARGET_OS_SIMULATOR */
+
+#include <cstdio>
+
+UpcelloHardwareProbeResult upcello_probe_hardware(void) {
+    UpcelloHardwareProbeResult result{};
+    @autoreleasepool {
+        result.physicalMemoryBytes = [NSProcessInfo processInfo].physicalMemory;
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device != nil) {
+            result.hasDefaultDevice = true;
+            result.recommendedMaxWorkingSetBytes = device.recommendedMaxWorkingSetSize;
+            result.availableProcMemoryBytes = device.recommendedMaxWorkingSetSize;
+            const char *name = device.name.UTF8String;
+            if (name != nullptr) {
+                std::snprintf(result.deviceName, sizeof(result.deviceName), "%s", name);
+            }
+        } else {
+            std::snprintf(result.deviceName, sizeof(result.deviceName), "iOS Simulator");
+        }
+        // iOS Simulator does not expose Metal 4.1 or Apple10 GPU hardware.
+        result.supportsApple10 = false;
+        result.supportsApple11 = false;
+        result.supportsMetal4 = false;
+    }
+    return result;
+}
+
+UpcelloMetal4SmokeReport upcello_run_metal4_smoke(
+    const char * /* mslSourceUTF8 */,
+    bool /* runBenchmarks */
+) {
+    UpcelloMetal4SmokeReport report{};
+    std::snprintf(
+        report.errorMessage,
+        sizeof(report.errorMessage),
+        "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+    );
+    return report;
+}
+
+#endif /* !TARGET_OS_SIMULATOR */

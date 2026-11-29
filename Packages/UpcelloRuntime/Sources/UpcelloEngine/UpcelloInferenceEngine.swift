@@ -10,6 +10,7 @@ public enum UpcelloEngineError: Error, LocalizedError, Sendable {
     case executionFailed(String)
     case invalidInputShape(String)
     case cancelled
+    case pausedForThermal(completedTiles: Int, totalTiles: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -18,7 +19,65 @@ public enum UpcelloEngineError: Error, LocalizedError, Sendable {
         case .executionFailed(let msg): "Metal 4.1 inference execution failed: \(msg)"
         case .invalidInputShape(let msg): "Invalid tensor input shape: \(msg)"
         case .cancelled: "Upscale operation was cancelled."
+        case .pausedForThermal(let done, let total):
+            "Paused due to high device temperature (\(done) of \(total) tiles saved). Resume once cooled down."
         }
+    }
+}
+
+public enum TileBoundaryAction: Sendable {
+    case continueRunning
+    case pauseThermal
+    case cancel
+}
+
+public struct TileBoundarySnapshot: Sendable {
+    public let completedTiles: Int
+    public let totalTiles: Int
+    public let emittedRows: Int
+    public let newlyEmittedStartRow: Int
+    public let newlyEmittedRowCount: Int
+    public let newlyEmittedRGBData: Data?
+    public let ringBufferData: Data?
+    public let tileGpuMilliseconds: Double
+
+    public init(
+        completedTiles: Int,
+        totalTiles: Int,
+        emittedRows: Int,
+        newlyEmittedStartRow: Int,
+        newlyEmittedRowCount: Int,
+        newlyEmittedRGBData: Data?,
+        ringBufferData: Data?,
+        tileGpuMilliseconds: Double
+    ) {
+        self.completedTiles = completedTiles
+        self.totalTiles = totalTiles
+        self.emittedRows = emittedRows
+        self.newlyEmittedStartRow = newlyEmittedStartRow
+        self.newlyEmittedRowCount = newlyEmittedRowCount
+        self.newlyEmittedRGBData = newlyEmittedRGBData
+        self.ringBufferData = ringBufferData
+        self.tileGpuMilliseconds = tileGpuMilliseconds
+    }
+}
+
+public struct TileResumeState: Sendable {
+    public let completedTiles: Int
+    public let emittedRows: Int
+    public let emittedRGBData: Data
+    public let ringBufferData: Data
+
+    public init(
+        completedTiles: Int,
+        emittedRows: Int,
+        emittedRGBData: Data,
+        ringBufferData: Data
+    ) {
+        self.completedTiles = completedTiles
+        self.emittedRows = emittedRows
+        self.emittedRGBData = emittedRGBData
+        self.ringBufferData = ringBufferData
     }
 }
 
@@ -177,16 +236,24 @@ private final class EngineHandleBox: @unchecked Sendable {
     deinit { unsafe upcello_engine_destroy(raw) }
 }
 
+@safe
 private final class UpscaleCallbackBridge: @unchecked Sendable {
     let onProgress: (@Sendable (Int, Int, Double) -> Void)?
     let shouldCancel: (@Sendable () -> Bool)?
+    let onBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)?
+    let outWidth: Int
+    var outRGBBase: UnsafePointer<Float>?
 
     init(
         onProgress: (@Sendable (Int, Int, Double) -> Void)?,
-        shouldCancel: (@Sendable () -> Bool)?
+        shouldCancel: (@Sendable () -> Bool)?,
+        onBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)? = nil,
+        outWidth: Int = 0
     ) {
         self.onProgress = onProgress
         self.shouldCancel = shouldCancel
+        self.onBoundary = onBoundary
+        self.outWidth = outWidth
     }
 }
 
@@ -431,7 +498,9 @@ public actor UpcelloInferenceEngine {
         scale: UpscaleFactor,
         creativity: CreativityLevel = .balanced,
         forceStrip512MiB: Bool = false,
+        resumeState: TileResumeState? = nil,
         onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil,
+        onTileBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> ImageUpscaleOutput {
         guard let h = unsafe handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
@@ -448,11 +517,26 @@ public actor UpcelloInferenceEngine {
             throw UpcelloEngineError.invalidInputShape("Expected \(expectedIn) FP32 RGB elements, got \(srcRGBHWC.count).")
         }
         var outRGB = [Float](repeating: 0, count: outW * outH * 3)
+        if let resumeState, resumeState.emittedRows > 0 {
+            let clampedRows = min(resumeState.emittedRows, outH)
+            let copyBytes = clampedRows * outW * 3 * MemoryLayout<Float>.stride
+            guard resumeState.emittedRGBData.count >= copyBytes else {
+                throw UpcelloEngineError.invalidInputShape("Checkpoint output row data truncated (\(resumeState.emittedRGBData.count) < \(copyBytes) bytes).")
+            }
+            _ = outRGB.withUnsafeMutableBytes { dst in
+                unsafe resumeState.emittedRGBData.copyBytes(to: dst, count: copyBytes)
+            }
+        }
 
         let timestep = creativity.timestep(for: scale)
         let tIdx = UInt32(creativity.bakedIndex(for: scale))
 
-        let bridge = UpscaleCallbackBridge(onProgress: onTileProgress, shouldCancel: shouldCancel)
+        let bridge = UpscaleCallbackBridge(
+            onProgress: onTileProgress,
+            shouldCancel: shouldCancel,
+            onBoundary: onTileBoundary,
+            outWidth: outW
+        )
         let unmanaged = unsafe Unmanaged.passRetained(bridge)
         defer { unsafe unmanaged.release() }
         let userData = unsafe unmanaged.toOpaque()
@@ -467,24 +551,119 @@ public actor UpcelloInferenceEngine {
             let b = unsafe Unmanaged<UpscaleCallbackBridge>.fromOpaque(ctx).takeUnretainedValue()
             return b.shouldCancel?() ?? false
         }
+        let boundaryFn: UpcelloTileBoundaryCallback = { completed, total, emittedRows, newStart, newCount, ringPtr, ringLen, tileMs, ctx in
+            guard let ctx = unsafe ctx else { return UPCELLO_TILE_ACTION_CONTINUE }
+            let b = unsafe Unmanaged<UpscaleCallbackBridge>.fromOpaque(ctx).takeUnretainedValue()
+            guard let handler = b.onBoundary else { return UPCELLO_TILE_ACTION_CONTINUE }
+            var newlyData: Data? = nil
+            if newCount > 0, let base = unsafe b.outRGBBase {
+                let startElem = Int(newStart) * b.outWidth * 3
+                let byteCount = Int(newCount) * b.outWidth * 3 * MemoryLayout<Float>.stride
+                newlyData = unsafe Data(bytes: base.advanced(by: startElem), count: byteCount)
+            }
+            var ringData: Data? = nil
+            if let ringPtr = unsafe ringPtr, ringLen > 0 {
+                ringData = unsafe Data(bytes: ringPtr, count: Int(ringLen))
+            }
+            let snap = TileBoundarySnapshot(
+                completedTiles: Int(completed),
+                totalTiles: Int(total),
+                emittedRows: Int(emittedRows),
+                newlyEmittedStartRow: Int(newStart),
+                newlyEmittedRowCount: Int(newCount),
+                newlyEmittedRGBData: newlyData,
+                ringBufferData: ringData,
+                tileGpuMilliseconds: tileMs
+            )
+            switch handler(snap) {
+            case .continueRunning: return UPCELLO_TILE_ACTION_CONTINUE
+            case .pauseThermal: return UPCELLO_TILE_ACTION_PAUSE_THERMAL
+            case .cancel: return UPCELLO_TILE_ACTION_CANCEL
+            }
+        }
 
         let raw: UpcelloImageUpscaleReport = srcRGBHWC.withUnsafeBufferPointer { inPtr in
             outRGB.withUnsafeMutableBufferPointer { outPtr in
-                unsafe upcello_engine_upscale_rgb_image(
-                    h,
-                    inPtr.baseAddress,
-                    UInt32(srcWidth),
-                    UInt32(srcHeight),
-                    UInt32(scale.rawValue),
-                    timestep,
-                    tIdx,
-                    forceStrip512MiB,
-                    outPtr.baseAddress,
-                    progressFn,
-                    cancelFn,
-                    userData
-                )
+                unsafe bridge.outRGBBase = UnsafePointer(outPtr.baseAddress)
+                defer { unsafe bridge.outRGBBase = nil }
+
+                if let resumeState {
+                    return unsafe resumeState.ringBufferData.withUnsafeBytes { ringBuf in
+                        var cfg = unsafe UpcelloTileResumeConfig(
+                            resumeCompletedTiles: UInt32(max(0, resumeState.completedTiles)),
+                            resumeEmittedRows: UInt32(max(0, resumeState.emittedRows)),
+                            resumeRingBytes: ringBuf.baseAddress,
+                            resumeRingLength: UInt64(resumeState.ringBufferData.count),
+                            boundaryCallback: onTileBoundary != nil ? boundaryFn : nil,
+                            boundaryUserData: userData
+                        )
+                        return withUnsafePointer(to: &cfg) { cfgPtr in
+                            unsafe upcello_engine_upscale_rgb_image_resumable(
+                                h,
+                                inPtr.baseAddress,
+                                UInt32(srcWidth),
+                                UInt32(srcHeight),
+                                UInt32(scale.rawValue),
+                                timestep,
+                                tIdx,
+                                forceStrip512MiB,
+                                outPtr.baseAddress,
+                                progressFn,
+                                cancelFn,
+                                userData,
+                                cfgPtr
+                            )
+                        }
+                    }
+                } else if onTileBoundary != nil {
+                    var cfg = unsafe UpcelloTileResumeConfig(
+                        resumeCompletedTiles: 0,
+                        resumeEmittedRows: 0,
+                        resumeRingBytes: nil,
+                        resumeRingLength: 0,
+                        boundaryCallback: boundaryFn,
+                        boundaryUserData: userData
+                    )
+                    return withUnsafePointer(to: &cfg) { cfgPtr in
+                        unsafe upcello_engine_upscale_rgb_image_resumable(
+                            h,
+                            inPtr.baseAddress,
+                            UInt32(srcWidth),
+                            UInt32(srcHeight),
+                            UInt32(scale.rawValue),
+                            timestep,
+                            tIdx,
+                            forceStrip512MiB,
+                            outPtr.baseAddress,
+                            progressFn,
+                            cancelFn,
+                            userData,
+                            cfgPtr
+                        )
+                    }
+                } else {
+                    return unsafe upcello_engine_upscale_rgb_image(
+                        h,
+                        inPtr.baseAddress,
+                        UInt32(srcWidth),
+                        UInt32(srcHeight),
+                        UInt32(scale.rawValue),
+                        timestep,
+                        tIdx,
+                        forceStrip512MiB,
+                        outPtr.baseAddress,
+                        progressFn,
+                        cancelFn,
+                        userData
+                    )
+                }
             }
+        }
+        if raw.pausedForThermal {
+            throw UpcelloEngineError.pausedForThermal(
+                completedTiles: Int(raw.completedTiles),
+                totalTiles: Int(raw.totalTiles)
+            )
         }
         if raw.cancelled {
             throw UpcelloEngineError.cancelled
@@ -534,7 +713,9 @@ public actor UpcelloInferenceEngine {
         scale: UpscaleFactor,
         creativity: CreativityLevel = .balanced,
         forceStrip512MiB: Bool = false,
+        resumeState: TileResumeState? = nil,
         onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil,
+        onTileBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?) {
         let loadStats = try loadModel(at: modelURL, activationHeapMiB: activationHeapMiB)
@@ -576,7 +757,9 @@ public actor UpcelloInferenceEngine {
             scale: scale,
             creativity: creativity,
             forceStrip512MiB: forceStrip512MiB,
+            resumeState: resumeState,
             onTileProgress: onTileProgress,
+            onTileBoundary: onTileBoundary,
             shouldCancel: shouldCancel
         )
 

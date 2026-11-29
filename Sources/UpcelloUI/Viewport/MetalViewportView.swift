@@ -555,36 +555,67 @@ public struct DarkroomCanvasView: View {
                 }
 
                 // Top-left Before / Top-right Upcello corner tags (compact, never obstructing image center)
-                VStack {
-                    HStack(alignment: .top) {
-                        if afterImage != nil {
-                            if state.isShowingOriginalOnly {
-                                cornerPill("Original (\(state.baselineFilter.rawValue))", tint: UpcelloTheme.Brand.glacier)
-                            } else {
-                                cornerPill("Original", tint: UpcelloTheme.Text.secondary)
+                let isNarrowViewport = vpSize.width < 520
+                VStack(spacing: 8) {
+                    if isNarrowViewport {
+                        inspectionHUD(viewportSize: vpSize, outputPixelSize: effectiveOutputSize, compact: true)
+                            .padding(.horizontal, 12)
+                            .padding(.top, 10)
+
+                        HStack(alignment: .center) {
+                            if afterImage != nil {
+                                if state.isShowingOriginalOnly {
+                                    cornerPill("Original (\(state.baselineFilter.rawValue))", tint: UpcelloTheme.Brand.glacier)
+                                } else {
+                                    cornerPill("Original", tint: UpcelloTheme.Text.secondary)
+                                }
+                            } else if beforeImage != nil {
+                                cornerPill("Source", tint: UpcelloTheme.Text.secondary)
                             }
-                        } else if beforeImage != nil {
-                            cornerPill("Source", tint: UpcelloTheme.Text.secondary)
+                            Spacer()
+                            if isProcessing && totalTiles > 0 {
+                                processingProgressPill
+                            } else if afterImage != nil && !state.isShowingOriginalOnly {
+                                cornerPill(
+                                    isPreviewOverlay ? "1-Tile Preview · Upcello" : "Upcello",
+                                    tint: UpcelloTheme.Brand.prism
+                                )
+                            }
                         }
+                        .padding(.horizontal, 14)
+                    } else {
+                        HStack(alignment: .top) {
+                            if afterImage != nil {
+                                if state.isShowingOriginalOnly {
+                                    cornerPill("Original (\(state.baselineFilter.rawValue))", tint: UpcelloTheme.Brand.glacier)
+                                } else {
+                                    cornerPill("Original", tint: UpcelloTheme.Text.secondary)
+                                }
+                            } else if beforeImage != nil {
+                                cornerPill("Source", tint: UpcelloTheme.Text.secondary)
+                            }
 
-                        Spacer()
+                            Spacer()
 
-                        inspectionHUD(viewportSize: vpSize, outputPixelSize: effectiveOutputSize)
+                            inspectionHUD(viewportSize: vpSize, outputPixelSize: effectiveOutputSize, compact: false)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
 
                     Spacer()
 
                     // Live processing progress pill or mini-map navigator
                     HStack(alignment: .bottom) {
-                        if isProcessing && totalTiles > 0 {
-                            processingProgressPill
-                        } else if afterImage != nil && !state.isShowingOriginalOnly {
-                            cornerPill(
-                                isPreviewOverlay ? "1-Tile Preview · Upcello" : "Upcello",
-                                tint: UpcelloTheme.Brand.prism
-                            )
+                        if !isNarrowViewport {
+                            if isProcessing && totalTiles > 0 {
+                                processingProgressPill
+                            } else if afterImage != nil && !state.isShowingOriginalOnly {
+                                cornerPill(
+                                    isPreviewOverlay ? "1-Tile Preview · Upcello" : "Upcello",
+                                    tint: UpcelloTheme.Brand.prism
+                                )
+                            }
                         }
                         Spacer()
                         if state.zoomScale > 1.25 {
@@ -760,8 +791,8 @@ public struct DarkroomCanvasView: View {
         )
     }
 
-    private func inspectionHUD(viewportSize: CGSize, outputPixelSize: CGSize) -> some View {
-        HStack(spacing: 4) {
+    private func inspectionHUD(viewportSize: CGSize, outputPixelSize: CGSize, compact: Bool = false) -> some View {
+        HStack(spacing: compact ? 2 : 4) {
             ForEach(ViewportZoomPreset.allCases, id: \.self) { preset in
                 let active = (state.zoomPreset == preset)
                 Button {
@@ -775,8 +806,10 @@ public struct DarkroomCanvasView: View {
                     Text(preset.rawValue)
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(active ? UpcelloTheme.Text.primary : UpcelloTheme.Text.secondary)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, compact ? 6 : 8)
                         .padding(.vertical, 5)
                         .background(
                             active ? UpcelloTheme.Brand.prism.opacity(0.24) : Color.clear,

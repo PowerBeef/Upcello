@@ -1,5 +1,7 @@
 #import "UpcelloMetal4EngineInternal.h"
 
+#if !TARGET_OS_SIMULATOR
+
 using namespace upcello;
 
 namespace {
@@ -1562,3 +1564,58 @@ UpcelloEngineRunReport upcello_engine_run_full_tile(
     report.totalGpuMilliseconds = encRep.vaeEncGpuMilliseconds + ditRep.ditGpuMilliseconds + decRep.vaeDecGpuMilliseconds;
     return report;
 }
+
+#else /* TARGET_OS_SIMULATOR */
+
+#include <cstdio>
+
+UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
+    UpcelloEngineRef /* engine */,
+    const float * /* rgbInNCHW */,
+    bool /* forceStrip512MiB */,
+    float * /* zLqOutNCHW */,
+    float * /* diagMidAttnOut */
+) {
+    UpcelloEngineRunReport report{};
+    std::snprintf(
+        report.errorMessage,
+        sizeof(report.errorMessage),
+        "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+    );
+    return report;
+}
+
+UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
+    UpcelloEngineRef /* engine */,
+    const float * /* zHrInNCHW */,
+    bool /* forceStrip512MiB */,
+    float * /* rgbOutNCHW */,
+    float * /* diagMidAttnOut */
+) {
+    UpcelloEngineRunReport report{};
+    std::snprintf(
+        report.errorMessage,
+        sizeof(report.errorMessage),
+        "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+    );
+    return report;
+}
+
+UpcelloEngineRunReport upcello_engine_run_full_tile(
+    UpcelloEngineRef /* engine */,
+    const float * /* rgbInNCHW */,
+    float /* timestep */,
+    uint32_t /* bakedTimestepIndex */,
+    bool /* forceStrip512MiB */,
+    float * /* rgbOutNCHW */
+) {
+    UpcelloEngineRunReport report{};
+    std::snprintf(
+        report.errorMessage,
+        sizeof(report.errorMessage),
+        "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+    );
+    return report;
+}
+
+#endif /* !TARGET_OS_SIMULATOR */

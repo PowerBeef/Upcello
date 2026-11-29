@@ -1,6 +1,9 @@
 #pragma once
 
 #import "CUpcelloMetal4.h"
+#import <TargetConditionals.h>
+
+#if !TARGET_OS_SIMULATOR
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -874,3 +877,5 @@ bool initTiling(
 );
 
 } // namespace upcello
+
+#endif /* !TARGET_OS_SIMULATOR */

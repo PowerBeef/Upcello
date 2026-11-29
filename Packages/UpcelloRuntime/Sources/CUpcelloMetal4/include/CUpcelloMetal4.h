@@ -140,15 +140,44 @@ typedef void (*UpcelloTileProgressCallback)(
 
 typedef bool (*UpcelloCancelCheckCallback)(void *userData);
 
+typedef enum {
+    UPCELLO_TILE_ACTION_CONTINUE = 0,
+    UPCELLO_TILE_ACTION_PAUSE_THERMAL = 1,
+    UPCELLO_TILE_ACTION_CANCEL = 2
+} UpcelloTileBoundaryAction;
+
+typedef UpcelloTileBoundaryAction (*UpcelloTileBoundaryCallback)(
+    uint32_t completedTiles,
+    uint32_t totalTiles,
+    uint32_t emittedRows,
+    uint32_t newlyEmittedStartRow,
+    uint32_t newlyEmittedRowCount,
+    const void *ringBufferBytes,
+    uint64_t ringBufferLength,
+    double tileGpuMilliseconds,
+    void *userData
+);
+
+typedef struct {
+    uint32_t resumeCompletedTiles;
+    uint32_t resumeEmittedRows;
+    const void *resumeRingBytes;
+    uint64_t resumeRingLength;
+    UpcelloTileBoundaryCallback boundaryCallback;
+    void *boundaryUserData;
+} UpcelloTileResumeConfig;
+
 typedef struct {
     bool succeeded;
     bool cancelled;
+    bool pausedForThermal;
     uint32_t outputWidth;
     uint32_t outputHeight;
     uint32_t tileRows;
     uint32_t tileColumns;
     uint32_t totalTiles;
     uint32_t completedTiles;
+    uint32_t emittedRows;
     double vaeEncGpuMilliseconds;
     double ditGpuMilliseconds;
     double vaeDecGpuMilliseconds;
@@ -242,6 +271,23 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
     UpcelloTileProgressCallback progressCallback,
     UpcelloCancelCheckCallback cancelCheckCallback,
     void *callbackUserData
+);
+
+/// Resumable variant supporting bit-exact per-tile Hann ring checkpointing and per-tile thermal pacing/pause.
+UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
+    UpcelloEngineRef engine,
+    const float *srcRGBHWC,
+    uint32_t srcWidth,
+    uint32_t srcHeight,
+    uint32_t scale,
+    float timestep,
+    uint32_t bakedTimestepIndex,
+    bool forceStrip512MiB,
+    float *outRGBHWC,
+    UpcelloTileProgressCallback progressCallback,
+    UpcelloCancelCheckCallback cancelCheckCallback,
+    void *callbackUserData,
+    const UpcelloTileResumeConfig *resumeConfig
 );
 
 /// GPU Keys Bicubic (`a = -0.75`, `align_corners = false`) resize for `[srcH, srcW, C]` -> `[dstH, dstW, C]` (`C in 1..4`).

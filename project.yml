@@ -64,7 +64,27 @@ schemes:
       config: Release
     test:
       config: Release
-      targets: []
+      targets:
+        - UpcelloiOSTests
+        - UpcelloiOSUITests
+    profile:
+      config: Release
+    analyze:
+      config: Release
+    archive:
+      config: Release
+
+  UpcelloiOSUITests:
+    build:
+      targets:
+        UpcelloiOS: all
+        UpcelloiOSUITests: [test]
+    run:
+      config: Release
+    test:
+      config: Release
+      targets:
+        - UpcelloiOSUITests
     profile:
       config: Release
     analyze:
@@ -305,6 +325,78 @@ targets:
         embed: false
       - package: UpcelloRuntime
         product: UpcelloEngine
+      - target: UpcelloShare
+        embed: true
+      - target: UpcelloWidgets
+        embed: true
+
+  UpcelloShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Sources/UpcelloShare
+        excludes:
+          - Info.plist
+          - UpcelloShare.entitlements
+      - path: Sources/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.share
+        PRODUCT_NAME: UpcelloShare
+        PRODUCT_MODULE_NAME: UpcelloShare
+        SWIFT_VERSION: "6"
+        IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Sources/UpcelloShare/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/UpcelloShare/UpcelloShare.entitlements
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: $(UPCELLO_DEVELOPMENT_TEAM)
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    dependencies:
+      - target: UpcelloCore
+        embed: false
+      - target: UpcelloPolicies
+        embed: false
+      - package: UpcelloRuntime
+        product: UpcelloEngine
+
+  UpcelloWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Sources/UpcelloWidgets
+        excludes:
+          - Info.plist
+          - UpcelloWidgets.entitlements
+      - path: Sources/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.widgets
+        PRODUCT_NAME: UpcelloWidgets
+        PRODUCT_MODULE_NAME: UpcelloWidgets
+        SWIFT_VERSION: "6"
+        IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Sources/UpcelloWidgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/UpcelloWidgets/UpcelloWidgets.entitlements
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: $(UPCELLO_DEVELOPMENT_TEAM)
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    dependencies:
+      - target: UpcelloCore
+        embed: false
+      - target: UpcelloPolicies
+        embed: false
+      - package: UpcelloRuntime
+        product: UpcelloEngine
 
   UpcelloCoreTests:
     type: bundle.unit-test
@@ -350,4 +442,51 @@ targets:
         SWIFT_VERSION: "6"
         MACOSX_DEPLOYMENT_TARGET: "27.0"
         CODE_SIGN_IDENTITY: "-"
+        GENERATE_INFOPLIST_FILE: YES
+
+  UpcelloiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/UpcelloiOSTests
+    dependencies:
+      - target: UpcelloiOS
+      - target: UpcelloPolicies
+        embed: false
+      - target: UpcelloCore
+        embed: false
+      - package: UpcelloRuntime
+        product: UpcelloEngine
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.ios.tests
+        PRODUCT_NAME: UpcelloiOSTests
+        PRODUCT_MODULE_NAME: UpcelloiOSTests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Upcello.app/Upcello"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        SWIFT_VERSION: "6"
+        IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: $(UPCELLO_DEVELOPMENT_TEAM)
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+
+  UpcelloiOSUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: Tests/UpcelloiOSUITests
+    dependencies:
+      - target: UpcelloiOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.ios.uitests
+        PRODUCT_NAME: UpcelloiOSUITests
+        PRODUCT_MODULE_NAME: UpcelloiOSUITests
+        TEST_TARGET_NAME: UpcelloiOS
+        SWIFT_VERSION: "6"
+        IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: $(UPCELLO_DEVELOPMENT_TEAM)
+        TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES

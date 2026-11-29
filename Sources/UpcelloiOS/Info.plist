@@ -41,6 +41,21 @@
     <false/>
     <key>LSSupportsGameMode</key>
     <false/>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.patricedery.upcello</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>upcello</string>
+            </array>
+        </dict>
+    </array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
         <string>com.patricedery.upcello.upscale.*</string>

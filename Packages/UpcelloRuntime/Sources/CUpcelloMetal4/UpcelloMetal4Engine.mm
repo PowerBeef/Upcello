@@ -1,5 +1,7 @@
 #import "UpcelloMetal4EngineInternal.h"
 
+#if !TARGET_OS_SIMULATOR
+
 #import <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -1273,3 +1275,66 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
         return report;
     }
 }
+
+#else /* TARGET_OS_SIMULATOR */
+
+#include <cstdio>
+
+UpcelloEngineRef upcello_engine_create(
+    const char * /* upcmFilePathUTF8 */,
+    const char * /* ditMslSourceUTF8 */,
+    const char * /* vaeMslSourceUTF8 */,
+    const char * /* tilingMslSourceUTF8 */,
+    const char * /* psoArchivePathUTF8 */,
+    uint64_t /* activationHeapMiB */,
+    char errorMessageOut[512]
+) {
+    if (errorMessageOut != nullptr) {
+        std::snprintf(
+            errorMessageOut,
+            512,
+            "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+        );
+    }
+    return nullptr;
+}
+
+void upcello_engine_destroy(UpcelloEngineRef /* engine */) {}
+uint32_t upcello_engine_tier_id(UpcelloEngineRef /* engine */) { return 0; }
+uint32_t upcello_engine_num_blocks(UpcelloEngineRef /* engine */) { return 0; }
+uint32_t upcello_engine_baked_timestep_count(UpcelloEngineRef /* engine */) { return 0; }
+
+UpcelloEngineStats upcello_engine_get_stats(UpcelloEngineRef /* engine */) {
+    UpcelloEngineStats stats{};
+    return stats;
+}
+
+void upcello_engine_set_profiling(UpcelloEngineRef /* engine */, bool /* enabled */) {}
+
+UpcelloKernelProfileReport upcello_engine_get_last_profile(UpcelloEngineRef /* engine */) {
+    UpcelloKernelProfileReport report{};
+    return report;
+}
+
+UpcelloEngineRunReport upcello_engine_run_dit_tile(
+    UpcelloEngineRef /* engine */,
+    const float * /* zLqNCHW */,
+    float /* timestep */,
+    uint32_t /* bakedTimestepIndex */,
+    float * /* predOutNCHW */,
+    float * /* zHrOutNCHW */,
+    float * /* diagPatchOut */,
+    float * /* diagBlk0Out */,
+    float * /* diagBlk25Out */,
+    float * /* diagBlk49Out */
+) {
+    UpcelloEngineRunReport report{};
+    std::snprintf(
+        report.errorMessage,
+        sizeof(report.errorMessage),
+        "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+    );
+    return report;
+}
+
+#endif /* !TARGET_OS_SIMULATOR */

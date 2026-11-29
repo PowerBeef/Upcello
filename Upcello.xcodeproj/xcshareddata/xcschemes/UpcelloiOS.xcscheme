@@ -39,6 +39,28 @@
          </BuildableReference>
       </MacroExpansion>
       <Testables>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "DAF58FC3099A91F5500214B3"
+               BuildableName = "UpcelloiOSTests.xctest"
+               BlueprintName = "UpcelloiOSTests"
+               ReferencedContainer = "container:Upcello.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "797BF74420BC9F0F7460CF2C"
+               BuildableName = "UpcelloiOSUITests.xctest"
+               BlueprintName = "UpcelloiOSUITests"
+               ReferencedContainer = "container:Upcello.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
       <CommandLineArguments>
       </CommandLineArguments>

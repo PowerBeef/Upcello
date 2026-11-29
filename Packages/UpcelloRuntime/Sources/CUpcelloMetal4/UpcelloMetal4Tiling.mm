@@ -1,5 +1,7 @@
 #import "UpcelloMetal4EngineInternal.h"
 
+#if !TARGET_OS_SIMULATOR
+
 using namespace upcello;
 
 namespace {
@@ -155,6 +157,38 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
     UpcelloCancelCheckCallback cancelCheckCallback,
     void *callbackUserData
 ) {
+    return upcello_engine_upscale_rgb_image_resumable(
+        engine,
+        srcRGBHWC,
+        srcWidth,
+        srcHeight,
+        scale,
+        timestep,
+        bakedTimestepIndex,
+        forceStrip512MiB,
+        outRGBHWC,
+        progressCallback,
+        cancelCheckCallback,
+        callbackUserData,
+        nullptr
+    );
+}
+
+UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
+    UpcelloEngineRef engine,
+    const float *srcRGBHWC,
+    uint32_t srcWidth,
+    uint32_t srcHeight,
+    uint32_t scale,
+    float timestep,
+    uint32_t bakedTimestepIndex,
+    bool forceStrip512MiB,
+    float *outRGBHWC,
+    UpcelloTileProgressCallback progressCallback,
+    UpcelloCancelCheckCallback cancelCheckCallback,
+    void *callbackUserData,
+    const UpcelloTileResumeConfig *resumeConfig
+) {
     UpcelloImageUpscaleReport rep{};
     if (!engine || !engine->hasVAE || !engine->hasTiling || !srcRGBHWC || !outRGBHWC) {
         copyErr(rep.errorMessage, @"Engine VAE/tiling not initialized or null image buffer.");
@@ -197,6 +231,14 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
         rep.totalTiles = totalTiles;
         rep.heapSizeBytes = engine->heapSizeBytes;
 
+        const uint32_t resumeCompleted = resumeConfig ? resumeConfig->resumeCompletedTiles : 0u;
+        if (resumeCompleted >= totalTiles) {
+            rep.succeeded = true;
+            rep.completedTiles = totalTiles;
+            rep.emittedRows = outH;
+            return rep;
+        }
+
         // Transient GPU buffers for this upscale job (released immediately upon completion!)
         const NSUInteger lqCropBytes = static_cast<NSUInteger>(lqTileSize) * lqTileSize * 3u * sizeof(float);
         id<MTLBuffer> bufLQTile = [engine->device newBufferWithLength:lqCropBytes options:MTLResourceStorageModeShared];
@@ -207,18 +249,31 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
 
         id<MTLBuffer> bufRing = nil;
         id<MTLBuffer> bufEmitStrip = nil;
+        NSUInteger ringBytes = 0u;
         constexpr uint32_t kMaxEmitChunkRows = 256u;
         const uint32_t emitChunkRows = std::min<uint32_t>(kMaxEmitChunkRows, outH);
         if (multiTile) {
-            const NSUInteger ringBytes = 1024u * static_cast<NSUInteger>(outW) * 4u * sizeof(float); // <= 128 MiB at 8K!
+            ringBytes = 1024u * static_cast<NSUInteger>(outW) * 4u * sizeof(float); // <= 128 MiB at 8K!
             const NSUInteger stripBytes = static_cast<NSUInteger>(emitChunkRows) * outW * 3u * sizeof(float); // <= 24 MiB!
-            bufRing = [engine->device newBufferWithLength:ringBytes options:MTLResourceStorageModePrivate];
+            // Shared storage on unified Apple Silicon memory enables zero-copy CPU checkpointing of the Hann ring.
+            bufRing = [engine->device newBufferWithLength:ringBytes options:MTLResourceStorageModeShared];
             bufEmitStrip = [engine->device newBufferWithLength:stripBytes options:MTLResourceStorageModeShared];
             if (!bufRing || !bufEmitStrip) {
                 copyErr(rep.errorMessage, @"Failed allocating row-streaming Hann ring accumulator.");
                 return rep;
             }
             rep.ringBufferBytes = ringBytes;
+        }
+
+        const bool hasValidRingResume =
+            multiTile &&
+            resumeConfig != nullptr &&
+            resumeCompleted > 0u &&
+            resumeConfig->resumeRingBytes != nullptr &&
+            resumeConfig->resumeRingLength == ringBytes;
+        if (resumeCompleted > 0u && multiTile && !hasValidRingResume) {
+            copyErr(rep.errorMessage, @"Invalid tile checkpoint ring buffer length for resumable upscale.");
+            return rep;
         }
 
         NSError *err = nil;
@@ -274,34 +329,46 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
             return true;
         };
 
-        // Zero-initialize row-streaming ring once before first tile
-        if (multiTile) {
-            const uint32_t ringElems = 1024u * outW;
-            if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
-                uint64_t pGPU = pushTilingParam(engine, ringElems);
-                [engine->argTable setAddress:bufRing.gpuAddress atIndex:0];
-                [engine->argTable setAddress:pGPU atIndex:1];
-                [enc setComputePipelineState:engine->psoTilingClearRing];
-                [enc setArgumentTable:engine->argTable];
-                [enc dispatchThreadgroups:MTLSizeMake((ringElems + 255u) / 256u, 1u, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-            })) {
-                copyErr(rep.errorMessage, [NSString stringWithFormat:@"Ring clear failed: %@", errText]);
-                return rep;
-            }
-        }
-
         uint32_t emittedY = 0u;
         uint32_t completedTiles = 0u;
+
+        // Restore Hann ring from disk checkpoint OR zero-initialize ring once before first tile
+        if (multiTile) {
+            if (hasValidRingResume) {
+                std::memcpy(bufRing.contents, resumeConfig->resumeRingBytes, ringBytes);
+                emittedY = std::min<uint32_t>(resumeConfig->resumeEmittedRows, outH);
+            } else {
+                const uint32_t ringElems = 1024u * outW;
+                if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                    uint64_t pGPU = pushTilingParam(engine, ringElems);
+                    [engine->argTable setAddress:bufRing.gpuAddress atIndex:0];
+                    [engine->argTable setAddress:pGPU atIndex:1];
+                    [enc setComputePipelineState:engine->psoTilingClearRing];
+                    [enc setArgumentTable:engine->argTable];
+                    [enc dispatchThreadgroups:MTLSizeMake((ringElems + 255u) / 256u, 1u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                })) {
+                    copyErr(rep.errorMessage, [NSString stringWithFormat:@"Ring clear failed: %@", errText]);
+                    return rep;
+                }
+            }
+        }
 
         for (uint32_t r = 0u; r < rows; ++r) {
             const uint32_t lqY0 = ys[r];
             const uint32_t hrY0 = lqY0 * clampedScale;
 
             for (uint32_t c = 0u; c < cols; ++c) {
+                const uint32_t tileLinearIdx = r * cols + c;
+                if (tileLinearIdx < resumeCompleted) {
+                    completedTiles = tileLinearIdx + 1u;
+                    continue;
+                }
+
                 if (cancelCheckCallback && cancelCheckCallback(callbackUserData)) {
                     rep.cancelled = true;
                     rep.completedTiles = completedTiles;
+                    rep.emittedRows = emittedY;
                     return rep;
                 }
 
@@ -346,6 +413,7 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                     if (engine->activeCancelled) {
                         rep.cancelled = true;
                         rep.completedTiles = completedTiles;
+                        rep.emittedRows = emittedY;
                         return rep;
                     }
                     copyErr(rep.errorMessage, [NSString stringWithFormat:@"Tile (%u,%u) bicubic failed: %@", r, c, errText]);
@@ -364,6 +432,7 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                 if (engine->activeCancelled) {
                     rep.cancelled = true;
                     rep.completedTiles = completedTiles;
+                    rep.emittedRows = emittedY;
                     return rep;
                 }
                 if (!tileRep.succeeded) {
@@ -373,6 +442,9 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                 rep.vaeEncGpuMilliseconds += tileRep.vaeEncGpuMilliseconds;
                 rep.ditGpuMilliseconds    += tileRep.ditGpuMilliseconds;
                 rep.vaeDecGpuMilliseconds += tileRep.vaeDecGpuMilliseconds;
+
+                uint32_t newlyEmittedStartRow = emittedY;
+                uint32_t newlyEmittedRowCount = 0u;
 
                 // 4. Accumulate into row-streaming Hann ring (multi-tile) OR direct crop-out (single-tile)
                 if (multiTile) {
@@ -395,10 +467,50 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                         if (engine->activeCancelled) {
                             rep.cancelled = true;
                             rep.completedTiles = completedTiles;
+                            rep.emittedRows = emittedY;
                             return rep;
                         }
                         copyErr(rep.errorMessage, [NSString stringWithFormat:@"Tile (%u,%u) Hann blend failed: %@", r, c, errText]);
                         return rep;
+                    }
+
+                    // 5. Row-streaming flush at end of tile row `r` BEFORE checkpoint boundary callback!
+                    if (c + 1u == cols) {
+                        const uint32_t emitEndY = (r + 1u < rows)
+                            ? std::min<uint32_t>(ys[r + 1u] * clampedScale, outH)
+                            : outH;
+                        while (emittedY < emitEndY) {
+                            const uint32_t chunkRows = std::min<uint32_t>(emitChunkRows, emitEndY - emittedY);
+                            const uint32_t startY = emittedY;
+                            if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_ROW_FINALIZE);
+                                TilingFinalizeParams p{outW, startY, chunkRows, 0u};
+                                uint64_t pGPU = pushTilingParam(engine, p);
+                                [engine->argTable setAddress:bufRing.gpuAddress atIndex:0];
+                                [engine->argTable setAddress:bufEmitStrip.gpuAddress atIndex:1];
+                                [engine->argTable setAddress:pGPU atIndex:2];
+                                [enc setComputePipelineState:engine->psoTilingFinalizeRows];
+                                [enc setArgumentTable:engine->argTable];
+                                [enc dispatchThreadgroups:MTLSizeMake((outW + 15u) / 16u, (chunkRows + 15u) / 16u, 1u)
+                                    threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+                            })) {
+                                if (engine->activeCancelled) {
+                                    rep.cancelled = true;
+                                    rep.completedTiles = completedTiles;
+                                    rep.emittedRows = emittedY;
+                                    return rep;
+                                }
+                                copyErr(rep.errorMessage, [NSString stringWithFormat:@"Ring row finalize [%u..%u) failed: %@", startY, startY + chunkRows, errText]);
+                                return rep;
+                            }
+                            std::memcpy(
+                                outRGBHWC + static_cast<size_t>(startY) * outW * 3u,
+                                bufEmitStrip.contents,
+                                static_cast<size_t>(chunkRows) * outW * 3u * sizeof(float)
+                            );
+                            emittedY += chunkRows;
+                        }
+                        newlyEmittedRowCount = emittedY - newlyEmittedStartRow;
                     }
                 } else {
                     // Single tile: directly copy top-left [outH, outW] NCHW -> HWC!
@@ -413,6 +525,9 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                             dstRow[x * 3u + 2u] = std::clamp(tileNCHW[2u * kTileHW + pix], 0.0f, 1.0f);
                         }
                     }
+                    newlyEmittedStartRow = 0u;
+                    newlyEmittedRowCount = outH;
+                    emittedY = outH;
                 }
 
                 completedTiles += 1u;
@@ -420,49 +535,117 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                 if (progressCallback) {
                     progressCallback(completedTiles, totalTiles, tileTotalMs, callbackUserData);
                 }
-            }
 
-            // 5. Row-streaming flush: finalize every output row guaranteed complete after tile row `r`!
-            if (multiTile) {
-                const uint32_t emitEndY = (r + 1u < rows)
-                    ? std::min<uint32_t>(ys[r + 1u] * clampedScale, outH)
-                    : outH;
-                while (emittedY < emitEndY) {
-                    const uint32_t chunkRows = std::min<uint32_t>(emitChunkRows, emitEndY - emittedY);
-                    const uint32_t startY = emittedY;
-                    if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
-                        ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_ROW_FINALIZE);
-                        TilingFinalizeParams p{outW, startY, chunkRows, 0u};
-                        uint64_t pGPU = pushTilingParam(engine, p);
-                        [engine->argTable setAddress:bufRing.gpuAddress atIndex:0];
-                        [engine->argTable setAddress:bufEmitStrip.gpuAddress atIndex:1];
-                        [engine->argTable setAddress:pGPU atIndex:2];
-                        [enc setComputePipelineState:engine->psoTilingFinalizeRows];
-                        [enc setArgumentTable:engine->argTable];
-                        [enc dispatchThreadgroups:MTLSizeMake((outW + 15u) / 16u, (chunkRows + 15u) / 16u, 1u)
-                            threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
-                    })) {
-                        if (engine->activeCancelled) {
-                            rep.cancelled = true;
-                            rep.completedTiles = completedTiles;
-                            return rep;
-                        }
-                        copyErr(rep.errorMessage, [NSString stringWithFormat:@"Ring row finalize [%u..%u) failed: %@", startY, startY + chunkRows, errText]);
+                // 6. Per-tile checkpoint & thermal pacing/pause boundary hook
+                if (resumeConfig && resumeConfig->boundaryCallback) {
+                    const UpcelloTileBoundaryAction action = resumeConfig->boundaryCallback(
+                        completedTiles,
+                        totalTiles,
+                        emittedY,
+                        newlyEmittedStartRow,
+                        newlyEmittedRowCount,
+                        bufRing ? bufRing.contents : nullptr,
+                        static_cast<uint64_t>(ringBytes),
+                        tileTotalMs,
+                        resumeConfig->boundaryUserData
+                    );
+                    if (action == UPCELLO_TILE_ACTION_PAUSE_THERMAL) {
+                        rep.pausedForThermal = true;
+                        rep.completedTiles = completedTiles;
+                        rep.emittedRows = emittedY;
+                        rep.totalGpuMilliseconds = rep.vaeEncGpuMilliseconds + rep.ditGpuMilliseconds + rep.vaeDecGpuMilliseconds + rep.tilingGpuMilliseconds;
                         return rep;
                     }
-                    std::memcpy(
-                        outRGBHWC + static_cast<size_t>(startY) * outW * 3u,
-                        bufEmitStrip.contents,
-                        static_cast<size_t>(chunkRows) * outW * 3u * sizeof(float)
-                    );
-                    emittedY += chunkRows;
+                    if (action == UPCELLO_TILE_ACTION_CANCEL) {
+                        rep.cancelled = true;
+                        rep.completedTiles = completedTiles;
+                        rep.emittedRows = emittedY;
+                        rep.totalGpuMilliseconds = rep.vaeEncGpuMilliseconds + rep.ditGpuMilliseconds + rep.vaeDecGpuMilliseconds + rep.tilingGpuMilliseconds;
+                        return rep;
+                    }
                 }
             }
         }
 
         rep.succeeded = true;
         rep.completedTiles = completedTiles;
+        rep.emittedRows = emittedY;
         rep.totalGpuMilliseconds = rep.vaeEncGpuMilliseconds + rep.ditGpuMilliseconds + rep.vaeDecGpuMilliseconds + rep.tilingGpuMilliseconds;
         return rep;
     }
 }
+
+#else /* TARGET_OS_SIMULATOR */
+
+#include <cstdio>
+
+UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
+    UpcelloEngineRef /* engine */,
+    const float * /* srcRGBHWC */,
+    uint32_t /* srcWidth */,
+    uint32_t /* srcHeight */,
+    uint32_t /* scale */,
+    float /* timestep */,
+    uint32_t /* bakedTimestepIndex */,
+    bool /* forceStrip512MiB */,
+    float * /* outRGBHWC */,
+    UpcelloTileProgressCallback /* progressCallback */,
+    UpcelloCancelCheckCallback /* cancelCheckCallback */,
+    void * /* callbackUserData */
+) {
+    UpcelloImageUpscaleReport report{};
+    std::snprintf(
+        report.errorMessage,
+        sizeof(report.errorMessage),
+        "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+    );
+    return report;
+}
+
+UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image_resumable(
+    UpcelloEngineRef /* engine */,
+    const float * /* srcRGBHWC */,
+    uint32_t /* srcWidth */,
+    uint32_t /* srcHeight */,
+    uint32_t /* scale */,
+    float /* timestep */,
+    uint32_t /* bakedTimestepIndex */,
+    bool /* forceStrip512MiB */,
+    float * /* outRGBHWC */,
+    UpcelloTileProgressCallback /* progressCallback */,
+    UpcelloCancelCheckCallback /* cancelCheckCallback */,
+    void * /* callbackUserData */,
+    const UpcelloTileResumeConfig * /* resumeConfig */
+) {
+    UpcelloImageUpscaleReport report{};
+    std::snprintf(
+        report.errorMessage,
+        sizeof(report.errorMessage),
+        "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+    );
+    return report;
+}
+
+bool upcello_engine_bicubic_resize_hwc(
+    UpcelloEngineRef /* engine */,
+    const float * /* srcHWC */,
+    uint32_t /* srcWidth */,
+    uint32_t /* srcHeight */,
+    uint32_t /* channels */,
+    uint32_t /* dstWidth */,
+    uint32_t /* dstHeight */,
+    bool /* clamp01 */,
+    float * /* dstHWC */,
+    char errorMessageOut[512]
+) {
+    if (errorMessageOut != nullptr) {
+        std::snprintf(
+            errorMessageOut,
+            512,
+            "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+        );
+    }
+    return false;
+}
+
+#endif /* !TARGET_OS_SIMULATOR */
