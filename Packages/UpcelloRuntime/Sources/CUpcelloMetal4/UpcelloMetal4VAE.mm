@@ -333,6 +333,10 @@ id<MTLComputePipelineState> conv3x3PSOFor(UpcelloMetal4EngineOpaque *eng, uint32
     return nil;
 }
 
+inline uint32_t vaeBucket(const UpcelloMetal4EngineOpaque *eng, uint32_t encBucket, uint32_t decBucket) {
+    return (eng && eng->activeVaeStage == 1u) ? decBucket : encBucket;
+}
+
 void encodeGNStatsPartial(
     UpcelloMetal4EngineOpaque *eng,
     id<MTL4ComputeCommandEncoder> enc,
@@ -343,14 +347,17 @@ void encodeGNStatsPartial(
     uint32_t srcRowOffset,
     uint32_t blockOffset
 ) {
-    GNParams p{W, H, C, blockOffset, 0u, 0u, srcRowOffset, 0u, 0, 0};
-    uint64_t pGPU = pushVaeParam(eng, p);
-    [eng->argTable setAddress:inBuf.gpuAddress atIndex:0];
-    [eng->argTable setAddress:eng->vaeBufGNPartials.gpuAddress atIndex:1];
-    [eng->argTable setAddress:pGPU atIndex:2];
-    [enc setComputePipelineState:eng->psoVaeGNPartial];
-    [enc setArgumentTable:eng->argTable];
-    [enc dispatchThreadgroups:MTLSizeMake(32u, H / 16u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    {
+        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_GROUPNORM, UPCELLO_PROF_VAE_DEC_GROUPNORM));
+        GNParams p{W, H, C, blockOffset, 0u, 0u, srcRowOffset, 0u, 0, 0};
+        uint64_t pGPU = pushVaeParam(eng, p);
+        [eng->argTable setAddress:inBuf.gpuAddress atIndex:0];
+        [eng->argTable setAddress:eng->vaeBufGNPartials.gpuAddress atIndex:1];
+        [eng->argTable setAddress:pGPU atIndex:2];
+        [enc setComputePipelineState:eng->psoVaeGNPartial];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake(32u, H / 16u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    }
     encodeBarrier(enc);
 }
 
@@ -361,15 +368,18 @@ void encodeGNStatsFinalize(
     id<MTLBuffer> invStdBuf,
     uint32_t totalBlocks
 ) {
-    GNParams p{0u, 0u, 0u, 0u, totalBlocks, 0u, 0u, 0u, 0, 0};
-    uint64_t pGPU = pushVaeParam(eng, p);
-    [eng->argTable setAddress:eng->vaeBufGNPartials.gpuAddress atIndex:0];
-    [eng->argTable setAddress:meanBuf.gpuAddress atIndex:1];
-    [eng->argTable setAddress:invStdBuf.gpuAddress atIndex:2];
-    [eng->argTable setAddress:pGPU atIndex:3];
-    [enc setComputePipelineState:eng->psoVaeGNFinalize];
-    [enc setArgumentTable:eng->argTable];
-    [enc dispatchThreadgroups:MTLSizeMake(32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+    {
+        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_GROUPNORM, UPCELLO_PROF_VAE_DEC_GROUPNORM));
+        GNParams p{0u, 0u, 0u, 0u, totalBlocks, 0u, 0u, 0u, 0, 0};
+        uint64_t pGPU = pushVaeParam(eng, p);
+        [eng->argTable setAddress:eng->vaeBufGNPartials.gpuAddress atIndex:0];
+        [eng->argTable setAddress:meanBuf.gpuAddress atIndex:1];
+        [eng->argTable setAddress:invStdBuf.gpuAddress atIndex:2];
+        [eng->argTable setAddress:pGPU atIndex:3];
+        [enc setComputePipelineState:eng->psoVaeGNFinalize];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake(32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+    }
     encodeBarrier(enc);
 }
 
@@ -389,20 +399,23 @@ void encodeGNApply(
     int32_t globalYStart = 0,
     int32_t globalH = 0
 ) {
-    const uint64_t mmapGPU = eng->mmapBuf.gpuAddress;
-    GNParams p{W, H, norm.channels, 0u, 0u, applySiLU, srcRowOffset, dstRowOffset, globalYStart, globalH};
-    uint64_t pGPU = pushVaeParam(eng, p);
-    [eng->argTable setAddress:inBuf.gpuAddress atIndex:0];
-    [eng->argTable setAddress:outBuf.gpuAddress atIndex:1];
-    [eng->argTable setAddress:meanBuf.gpuAddress atIndex:2];
-    [eng->argTable setAddress:invStdBuf.gpuAddress atIndex:3];
-    [eng->argTable setAddress:(mmapGPU + norm.weightOffset) atIndex:4];
-    [eng->argTable setAddress:(mmapGPU + norm.biasOffset) atIndex:5];
-    [eng->argTable setAddress:pGPU atIndex:6];
-    [enc setComputePipelineState:eng->psoVaeGNApply];
-    [enc setArgumentTable:eng->argTable];
-    [enc dispatchThreadgroups:MTLSizeMake((norm.channels + 31u) / 32u, (W + 7u) / 8u, H)
-        threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+    {
+        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_GROUPNORM, UPCELLO_PROF_VAE_DEC_GROUPNORM));
+        const uint64_t mmapGPU = eng->mmapBuf.gpuAddress;
+        GNParams p{W, H, norm.channels, 0u, 0u, applySiLU, srcRowOffset, dstRowOffset, globalYStart, globalH};
+        uint64_t pGPU = pushVaeParam(eng, p);
+        [eng->argTable setAddress:inBuf.gpuAddress atIndex:0];
+        [eng->argTable setAddress:outBuf.gpuAddress atIndex:1];
+        [eng->argTable setAddress:meanBuf.gpuAddress atIndex:2];
+        [eng->argTable setAddress:invStdBuf.gpuAddress atIndex:3];
+        [eng->argTable setAddress:(mmapGPU + norm.weightOffset) atIndex:4];
+        [eng->argTable setAddress:(mmapGPU + norm.biasOffset) atIndex:5];
+        [eng->argTable setAddress:pGPU atIndex:6];
+        [enc setComputePipelineState:eng->psoVaeGNApply];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake((norm.channels + 31u) / 32u, (W + 7u) / 8u, H)
+            threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+    }
     encodeBarrier(enc);
 }
 
@@ -460,10 +473,13 @@ void encodeConv3x3(
     if (!convPSO) {
         __builtin_trap();
     }
-    [enc setComputePipelineState:convPSO];
-    [enc setArgumentTable:eng->argTable];
-    [enc dispatchThreadgroups:MTLSizeMake((conv.outCh + 31u) / 32u, (dstW + 7u) / 8u, (dstH + 7u) / 8u)
-        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    {
+        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_CONV3X3, UPCELLO_PROF_VAE_DEC_CONV3X3));
+        [enc setComputePipelineState:convPSO];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake((conv.outCh + 31u) / 32u, (dstW + 7u) / 8u, (dstH + 7u) / 8u)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    }
     encodeBarrier(enc);
 }
 
@@ -485,10 +501,13 @@ void encodeConv1x1(
     [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
     [eng->argTable setAddress:(eng->mmapBuf.gpuAddress + sc.biasOffset) atIndex:3];
     [eng->argTable setAddress:pGPU atIndex:4];
-    [enc setComputePipelineState:eng->psoVaeConv1x1];
-    [enc setArgumentTable:eng->argTable];
-    [enc dispatchThreadgroups:MTLSizeMake((sc.outCh + 63u) / 64u, (numPixels + 63u) / 64u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    {
+        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_CONV1X1, UPCELLO_PROF_VAE_DEC_CONV1X1));
+        [enc setComputePipelineState:eng->psoVaeConv1x1];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake((sc.outCh + 63u) / 64u, (numPixels + 63u) / 64u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    }
     encodeBarrier(enc);
 }
 
@@ -508,10 +527,13 @@ void encodeUpsample2x(
     [eng->argTable setAddress:srcBuf.gpuAddress atIndex:0];
     [eng->argTable setAddress:dstBuf.gpuAddress atIndex:1];
     [eng->argTable setAddress:pGPU atIndex:2];
-    [enc setComputePipelineState:eng->psoVaeUpsample2x];
-    [enc setArgumentTable:eng->argTable];
-    [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (srcW * 2u + 7u) / 8u, dstRows)
-        threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+    {
+        ScopedGpuProfile _prof(eng, enc, UPCELLO_PROF_VAE_DEC_UPSAMPLE_STRIP);
+        [enc setComputePipelineState:eng->psoVaeUpsample2x];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (srcW * 2u + 7u) / 8u, dstRows)
+            threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+    }
     encodeBarrier(enc);
 }
 
@@ -535,10 +557,13 @@ void encodeGatherStrip(
     [eng->argTable setAddress:savedPrev.gpuAddress atIndex:1];
     [eng->argTable setAddress:dstStrip.gpuAddress atIndex:2];
     [eng->argTable setAddress:pGPU atIndex:3];
-    [enc setComputePipelineState:eng->psoVaeGatherStrip];
-    [enc setArgumentTable:eng->argTable];
-    [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (W + 7u) / 8u, gatherRows)
-        threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+    {
+        ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_IO_RGB, UPCELLO_PROF_VAE_DEC_UPSAMPLE_STRIP));
+        [enc setComputePipelineState:eng->psoVaeGatherStrip];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (W + 7u) / 8u, gatherRows)
+            threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+    }
     encodeBarrier(enc);
 }
 
@@ -656,8 +681,10 @@ void encodeMidAttention(
     encodeGNFull(eng, enc, xBuf, eng->vaeMidNorm, attn.groupNorm, 128u, 128u, 0u);
 
     // 2. Fused QKV Linear [16384, 512] x [1536, 512]^T -> vaeMidQKV [32..80]
+    const uint32_t midBucket = vaeBucket(eng, UPCELLO_PROF_VAE_ENC_MID_ATTN, UPCELLO_PROF_VAE_DEC_MID_ATTN);
     id<MTLTensor> tNorm = getOrRegisterTensor2D(eng, eng->vaeMidNorm, 512u, 16384u, &err);
     {
+        ScopedGpuProfile _prof(eng, enc, midBucket);
         VaeMatmulParams p{16384u, 1536u, 0u, 0u};
         uint64_t pGPU = pushVaeParam(eng, p);
         [eng->argTable setResource:tNorm.gpuResourceID atBufferIndex:0];
@@ -668,11 +695,12 @@ void encodeMidAttention(
         [enc setComputePipelineState:eng->psoVaeLinear];
         [enc setArgumentTable:eng->argTable];
         [enc dispatchThreadgroups:MTLSizeMake(1536u / 64u, 16384u / 64u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-        encodeBarrier(enc);
     }
+    encodeBarrier(enc);
 
     // 3. Split QKV -> Q [80..96], K [96..112], V [112..128]
     {
+        ScopedGpuProfile _prof(eng, enc, midBucket);
         [eng->argTable setAddress:eng->vaeMidQKV.gpuAddress atIndex:0];
         [eng->argTable setAddress:eng->vaeMidQ.gpuAddress atIndex:1];
         [eng->argTable setAddress:eng->vaeMidK.gpuAddress atIndex:2];
@@ -680,11 +708,12 @@ void encodeMidAttention(
         [enc setComputePipelineState:eng->psoVaeSplitQKV512];
         [enc setArgumentTable:eng->argTable];
         [enc dispatchThreadgroups:MTLSizeMake(512u / 32u, 16384u / 8u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-        encodeBarrier(enc);
     }
+    encodeBarrier(enc);
 
     // 4. FlashAttention (H=1, D=512, S=16384) -> vaeMidOut [128..144]
     {
+        ScopedGpuProfile _prof(eng, enc, midBucket);
         id<MTLTensor> tQ = getOrRegisterTensor2D(eng, eng->vaeMidQ, 512u, 16384u, &err);
         id<MTLTensor> tK = getOrRegisterTensor2D(eng, eng->vaeMidK, 512u, 16384u, &err);
         id<MTLTensor> tV = getOrRegisterTensor2D(eng, eng->vaeMidV, 512u, 16384u, &err);
@@ -695,11 +724,12 @@ void encodeMidAttention(
         [enc setComputePipelineState:eng->psoVaeMidFlashAttn];
         [enc setArgumentTable:eng->argTable];
         [enc dispatchThreadgroups:MTLSizeMake(16384u / 64u, 4u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-        encodeBarrier(enc);
     }
+    encodeBarrier(enc);
 
     // 5. to_out.0 Linear + In-Place Residual Add into xBuf [0..16]
     {
+        ScopedGpuProfile _prof(eng, enc, midBucket);
         id<MTLTensor> tOut = getOrRegisterTensor2D(eng, eng->vaeMidOut, 512u, 16384u, &err);
         VaeMatmulParams p{16384u, 512u, 1u, 0u};
         uint64_t pGPU = pushVaeParam(eng, p);
@@ -711,8 +741,8 @@ void encodeMidAttention(
         [enc setComputePipelineState:eng->psoVaeLinear];
         [enc setArgumentTable:eng->argTable];
         [enc dispatchThreadgroups:MTLSizeMake(512u / 64u, 16384u / 64u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-        encodeBarrier(enc);
     }
+    encodeBarrier(enc);
 }
 
 bool snapshotMid128x512NCHW(UpcelloMetal4EngineOpaque *eng, id<MTLBuffer> nhwcBuf, float *dstNCHW, NSString **outErr) {
@@ -1000,6 +1030,8 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
     }
 
     @autoreleasepool {
+        ProfileSessionScope profileSession(engine, "VAE_Encode");
+        engine->activeVaeStage = 0u;
         report.tierId = engine->tierId;
         report.numBlocks = engine->numBlocks;
         report.heapSizeBytes = engine->heapSizeBytes;
@@ -1024,11 +1056,14 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
             [engine->cmdBuf useResidencySet:engine->weightResidencySet];
             [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
             id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            beginCBProfile(engine, enc);
             work(enc);
+            endCBProfile(engine, enc);
             [enc endEncoding];
             [engine->cmdBuf endCommandBuffer];
             double ms = 0.0;
             if (!commitAndWaitEngine(engine, &ms, &errText)) return false;
+            resolveCBProfile(engine, ms);
             totalMs += ms;
             return true;
         };
@@ -1037,6 +1072,7 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
         if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
             // rgb -> vaeBuf2_128M [256..262 MiB]
             {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB);
                 VaeRgbParams p{1024u, 1024u};
                 uint64_t pGPU = pushVaeParam(engine, p);
                 [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:0];
@@ -1045,10 +1081,11 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
                 [enc setComputePipelineState:engine->psoVaeRgbToNhwc];
                 [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(1024u / 16u, 1024u / 16u, 1u) threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
-                encodeBarrier(enc);
             }
+            encodeBarrier(enc);
             // conv_in: vaeBuf2_128M -> vaeBuf0_256M [0..256 MiB]
             {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB);
                 VaeSmallConvParams p{1024u, 1024u, 3u, 128u, 1.0f, 0u};
                 uint64_t pGPU = pushVaeParam(engine, p);
                 [engine->argTable setAddress:engine->vaeBuf2_128M.gpuAddress atIndex:0];
@@ -1059,8 +1096,8 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
                 [enc setComputePipelineState:engine->psoVaeConv3x3In3];
                 [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(1024u / 8u, 1024u / 8u, 128u / 16u) threadsPerThreadgroup:MTLSizeMake(8u, 8u, 4u)];
-                encodeBarrier(enc, true);
             }
+            encodeBarrier(enc, true);
             if (!useStrip) {
                 encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeEnc.downRes[0][0], 1024u, 1024u);
                 encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeEnc.downRes[0][1], 1024u, 1024u);
@@ -1135,16 +1172,19 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
             encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.midRes[1], 128u, 128u);
             encodeGNFull(engine, enc, engine->vaeBuf0_16M, engine->vaeBuf0_16M, engine->vaeEnc.convNormOut, 128u, 128u, 1u);
 
-            VaeSmallConvParams p{128u, 128u, 512u, 16u, kVAEScalingFactor, 0u};
-            uint64_t pGPU = pushVaeParam(engine, p);
-            [engine->argTable setAddress:engine->vaeBuf0_16M.gpuAddress atIndex:0];
-            [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeEnc.convOut.weightOffset) atIndex:1];
-            [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeEnc.convOut.biasOffset) atIndex:2];
-            [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:3];
-            [engine->argTable setAddress:pGPU atIndex:4];
-            [enc setComputePipelineState:engine->psoVaeEncConvOut16];
-            [enc setArgumentTable:engine->argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(128u, 128u, 16u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+            {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB);
+                VaeSmallConvParams p{128u, 128u, 512u, 16u, kVAEScalingFactor, 0u};
+                uint64_t pGPU = pushVaeParam(engine, p);
+                [engine->argTable setAddress:engine->vaeBuf0_16M.gpuAddress atIndex:0];
+                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeEnc.convOut.weightOffset) atIndex:1];
+                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeEnc.convOut.biasOffset) atIndex:2];
+                [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:3];
+                [engine->argTable setAddress:pGPU atIndex:4];
+                [enc setComputePipelineState:engine->psoVaeEncConvOut16];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(128u, 128u, 16u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+            }
         })) {
             copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Enc CB2 failed: %@", errText]);
             return report;
@@ -1179,6 +1219,8 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
     }
 
     @autoreleasepool {
+        ProfileSessionScope profileSession(engine, "VAE_Decode");
+        engine->activeVaeStage = 1u;
         report.tierId = engine->tierId;
         report.numBlocks = engine->numBlocks;
         report.heapSizeBytes = engine->heapSizeBytes;
@@ -1240,11 +1282,14 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             [engine->cmdBuf useResidencySet:engine->weightResidencySet];
             [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
             id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            beginCBProfile(engine, enc);
             work(enc);
+            endCBProfile(engine, enc);
             [enc endEncoding];
             [engine->cmdBuf endCommandBuffer];
             double ms = 0.0;
             if (!commitAndWaitEngine(engine, &ms, &errText)) return false;
+            resolveCBProfile(engine, ms);
             totalMs += ms;
             return true;
         };
@@ -1409,16 +1454,19 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
                 encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeDec.upRes[3][2], 1024u, 1024u);
                 encodeGNFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf0_256M, engine->vaeDec.convNormOut, 1024u, 1024u, 1u);
 
-                VaeSmallConvParams p{1024u, 1024u, 128u, 3u, 1.0f, 0u};
-                uint64_t pGPU = pushVaeParam(engine, p);
-                [engine->argTable setAddress:engine->vaeBuf0_256M.gpuAddress atIndex:0];
-                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.weightOffset) atIndex:1];
-                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.biasOffset) atIndex:2];
-                [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:3];
-                [engine->argTable setAddress:pGPU atIndex:4];
-                [enc setComputePipelineState:engine->psoVaeDecConvOutRgb];
-                [enc setArgumentTable:engine->argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(1024u, 1024u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                {
+                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_DEC_IO_RGB);
+                    VaeSmallConvParams p{1024u, 1024u, 128u, 3u, 1.0f, 0u};
+                    uint64_t pGPU = pushVaeParam(engine, p);
+                    [engine->argTable setAddress:engine->vaeBuf0_256M.gpuAddress atIndex:0];
+                    [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.weightOffset) atIndex:1];
+                    [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.biasOffset) atIndex:2];
+                    [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:3];
+                    [engine->argTable setAddress:pGPU atIndex:4];
+                    [enc setComputePipelineState:engine->psoVaeDecConvOutRgb];
+                    [enc setArgumentTable:engine->argTable];
+                    [enc dispatchThreadgroups:MTLSizeMake(1024u, 1024u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                }
             })) {
                 copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB4 (768 MiB) failed: %@", errText]);
                 return report;
@@ -1436,16 +1484,19 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
                 encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][2]);
                 encodeGNFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf0_256M, engine->vaeDec.convNormOut, 1024u, 1024u, 1u);
 
-                VaeSmallConvParams p{1024u, 1024u, 128u, 3u, 1.0f, 0u};
-                uint64_t pGPU = pushVaeParam(engine, p);
-                [engine->argTable setAddress:engine->vaeBuf0_256M.gpuAddress atIndex:0];
-                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.weightOffset) atIndex:1];
-                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.biasOffset) atIndex:2];
-                [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:3];
-                [engine->argTable setAddress:pGPU atIndex:4];
-                [enc setComputePipelineState:engine->psoVaeDecConvOutRgb];
-                [enc setArgumentTable:engine->argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(1024u, 1024u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                {
+                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_DEC_IO_RGB);
+                    VaeSmallConvParams p{1024u, 1024u, 128u, 3u, 1.0f, 0u};
+                    uint64_t pGPU = pushVaeParam(engine, p);
+                    [engine->argTable setAddress:engine->vaeBuf0_256M.gpuAddress atIndex:0];
+                    [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.weightOffset) atIndex:1];
+                    [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.biasOffset) atIndex:2];
+                    [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:3];
+                    [engine->argTable setAddress:pGPU atIndex:4];
+                    [enc setComputePipelineState:engine->psoVaeDecConvOutRgb];
+                    [enc setArgumentTable:engine->argTable];
+                    [enc dispatchThreadgroups:MTLSizeMake(1024u, 1024u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                }
             })) {
                 copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB4b (512 MiB res2+out) failed: %@", errText]);
                 return report;
@@ -1480,6 +1531,8 @@ UpcelloEngineRunReport upcello_engine_run_full_tile(
         copyErr(report.errorMessage, @"Metal 4.1 engine was retired after a GPU timeout; reload the model.");
         return report;
     }
+
+    ProfileSessionScope profileSession(engine, "Full_Tile_E2E");
 
     // Stage 1: VAE Encoder -> writes z_lq directly into engine->bufZLqShared
     UpcelloEngineRunReport encRep = upcello_engine_run_vae_encode_tile(engine, rgbInNCHW, forceStrip512MiB, nullptr, nullptr);

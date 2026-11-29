@@ -673,47 +673,41 @@ kernel void vae_mid_flash_attention_d512(
     tensor<device bfloat, dextents<int32_t, 2>> V_all [[buffer(2)]], // [512, 16384]
     device bfloat*                              O_out [[buffer(3)]], // [16384, 512]
     uint2 tgid [[threadgroup_position_in_grid]],                     // (qBlock in 0..255, outChunk in 0..3)
-    uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]])
 {
     constexpr int32_t S = 16384;
+    constexpr int32_t Bk = 64;
     constexpr float kScaleLog2E = 0.04419417382415922f * 1.4426950408889634f; // (1/sqrt(512)) * log2(e)
 
     const int32_t qBase = int32_t(tgid.x) * 64 + int32_t(sg) * 16;
     const int32_t dOutBase = int32_t(tgid.y) * 128;
 
-    // 20 KiB total TG memory: tgK (8 KiB) + tgV (8 KiB) + tgP[4] (4 KiB)
-    threadgroup bfloat tgK[32 * 128];
-    threadgroup bfloat tgV[32 * 128];
-    threadgroup bfloat tgP[4][16 * 32];
-
-    auto tK_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgK, dextents<int32_t, 2>(128, 32));
-    auto tV_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgV, dextents<int32_t, 2>(128, 32));
-    auto tP_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgP[sg], dextents<int32_t, 2>(32, 16));
+    // 8 KiB total TG memory: per-SIMD tgP[4][16 * 64] BF16 (zero manual K/V TG copy, zero cross-SIMD barriers!)
+    threadgroup bfloat tgP[4][16 * Bk];
+    auto tP_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgP[sg], dextents<int32_t, 2>(Bk, 16));
 
     constexpr auto descQK = matmul2d_descriptor(
-        16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+        16, Bk, 512, false, true, false, matmul2d_descriptor::mode::multiply
     );
     constexpr auto descPV = matmul2d_descriptor(
-        16, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate
+        16, 128, Bk, false, false, false, matmul2d_descriptor::mode::multiply_accumulate
     );
 
     matmul2d<descQK, execution_simdgroup> opQK;
     matmul2d<descPV, execution_simdgroup> opPV;
 
-    auto tQ0 = Q_all.slice<128, 16>(0,   qBase);
-    auto tQ1 = Q_all.slice<128, 16>(128, qBase);
-    auto tQ2 = Q_all.slice<128, 16>(256, qBase);
-    auto tQ3 = Q_all.slice<128, 16>(384, qBase);
+    auto tQ = Q_all.slice<512, 16>(0, qBase);
+    auto kSlice0 = K_all.slice<512, Bk>(0, 0);
+    auto vSlice0 = V_all.slice<128, Bk>(dOutBase, 0);
 
-    auto sT       = opQK.get_destination_cooperative_tensor<decltype(tQ0), decltype(tK_tg), float>();
-    auto mTile    = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ0), decltype(tK_tg), float>();
-    auto lTile    = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ0), decltype(tK_tg), float>();
-    auto mRunning = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ0), decltype(tK_tg), float>();
-    auto lRunning = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ0), decltype(tK_tg), float>();
-    auto scaleRow = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ0), decltype(tK_tg), float>();
+    auto sT       = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto mTile    = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto lTile    = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto mRunning = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto lRunning = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto scaleRow = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
 
-    auto oAcc = opPV.get_destination_cooperative_tensor<decltype(tP_tg), decltype(tV_tg), float>();
+    auto oAcc = opPV.get_destination_cooperative_tensor<decltype(tP_tg), decltype(vSlice0), float>();
 
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < mRunning.get_capacity(); ++i) {
@@ -733,64 +727,12 @@ kernel void vae_mid_flash_attention_d512(
     threadgroup float tgRowMax[4][16];
     threadgroup float tgRowInvL[4][16];
 
-    for (int32_t kStart = 0; kStart < S; kStart += 32) {
-        // Zero sT before accumulating all 4x128 chunks
-        #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < sT.get_capacity(); ++i) {
-            if (sT.is_valid_element(i)) {
-                sT[i] = 0.0f;
-            }
-        }
-        // 1. Accumulate S = sum_{c=0..3} Q_c @ K_c^T -> [16, 32] FP32
-        // Chunk 0 + load V slice for our output chunk simultaneously
-        {
-            auto kSlice = K_all.slice<128, 32>(0, kStart);
-            auto vSlice = V_all.slice<128, 32>(dOutBase, kStart);
-            for (uint idx = tid; idx < 32u * 128u; idx += 128u) {
-                int32_t d = int32_t(idx & 127u);
-                int32_t r = int32_t(idx >> 7);
-                tgK[idx] = kSlice[d, r];
-                tgV[idx] = vSlice[d, r];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            opQK.run(tQ0, tK_tg, sT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        // Chunk 1
-        {
-            auto kSlice = K_all.slice<128, 32>(128, kStart);
-            for (uint idx = tid; idx < 32u * 128u; idx += 128u) {
-                int32_t d = int32_t(idx & 127u);
-                int32_t r = int32_t(idx >> 7);
-                tgK[idx] = kSlice[d, r];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            opQK.run(tQ1, tK_tg, sT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        // Chunk 2
-        {
-            auto kSlice = K_all.slice<128, 32>(256, kStart);
-            for (uint idx = tid; idx < 32u * 128u; idx += 128u) {
-                int32_t d = int32_t(idx & 127u);
-                int32_t r = int32_t(idx >> 7);
-                tgK[idx] = kSlice[d, r];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            opQK.run(tQ2, tK_tg, sT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        // Chunk 3
-        {
-            auto kSlice = K_all.slice<128, 32>(384, kStart);
-            for (uint idx = tid; idx < 32u * 128u; idx += 128u) {
-                int32_t d = int32_t(idx & 127u);
-                int32_t r = int32_t(idx >> 7);
-                tgK[idx] = kSlice[d, r];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            opQK.run(tQ3, tK_tg, sT);
-        }
+    for (int32_t kStart = 0; kStart < S; kStart += Bk) {
+        auto kSlice = K_all.slice<512, Bk>(0, kStart);
+        auto vSlice = V_all.slice<128, Bk>(dOutBase, kStart);
+
+        // 1. S = Q @ K^T -> [16, 64] FP32 in a single direct hardware-accelerated matmul (K = 512)
+        opQK.run(tQ, kSlice, sT);
 
         // 2. Online Softmax with RANK-1 midx[0]!
         reduce_rows(sT, mTile, reduction_operation::max, reduction_operation_identity<float>::max_identity);
@@ -826,7 +768,7 @@ kernel void vae_mid_flash_attention_d512(
                 float rowMax = tgRowMax[sg][sidx[1]];
                 float p = (rowMax == -INFINITY) ? 0.0f : exp2(sT[i] * kScaleLog2E - rowMax);
                 sT[i] = p;
-                tgP[sg][uint32_t(sidx[1]) * 32u + uint32_t(sidx[0])] = bfloat(p);
+                tgP[sg][uint32_t(sidx[1]) * uint32_t(Bk) + uint32_t(sidx[0])] = bfloat(p);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -839,9 +781,8 @@ kernel void vae_mid_flash_attention_d512(
             }
         }
 
-        // 5. O_acc += P_tg * V_tg (tgV already loaded during Chunk 0!)
-        opPV.run(tP_tg, tV_tg, oAcc);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // 5. O_acc += P_tg * V_dev (direct hardware tensor DMA)
+        opPV.run(tP_tg, vSlice, oAcc);
     }
 
     // Final normalization -> O_out[token, dOutBase + d]

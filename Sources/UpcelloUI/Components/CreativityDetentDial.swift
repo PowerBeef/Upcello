@@ -113,6 +113,7 @@ public struct CreativityDetentDial: View {
         }
         .opacity(isDisabled ? 0.55 : 1.0)
         .accessibilityElement(children: .ignore)
+        .accessibilityIdentifier("creativity_dial")
         .accessibilityLabel("Creativity")
         .accessibilityValue("\(level), \(creativity.semanticLabel)")
         .accessibilityAdjustableAction { direction in

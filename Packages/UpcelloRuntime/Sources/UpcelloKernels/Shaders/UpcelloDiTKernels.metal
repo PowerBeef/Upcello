@@ -602,9 +602,10 @@ kernel void dit_qk_rmsnorm_rope_split(
 // Verified MSL 4.1 contract:
 //   - 4 SIMD groups per TG (128 threads, requiredThreadsPerThreadgroup = (128, 1, 1))
 //   - Each SIMD group handles 16 query rows (`Bq = 16`, 64 query rows per TG)
-//   - Loops over `Bk = 32` K/V tiles (`128` iterations for S=4096) in TG memory (`16 KiB`)
+//   - Direct hardware-accelerated MTLTensor slices (`Bk = 64`, 64 iterations for S=4096)
+//     with zero manual TG copy loops and zero cross-SIMD threadgroup barriers!
+//   - Only `8.3 KiB` TG memory (`tgP[4][16 * 64]`) -> high core occupancy
 //   - `reduce_rows` with explicit `reduction_operation_identity<float>::max_identity`!
-//   - `opPV.get_destination_cooperative_tensor<remove_addrspace_t<decltype(pLeft)>, ...>()`!
 //   - Writes directly to token-major `O_out [4096, 2560]` BF16 (fusing head concat!)
 // Grid: threadgroups = (S / 64 = 64, H = 20, 1), threadsPerThreadgroup = (128, 1, 1)
 kernel void dit_flash_attention_d128(
@@ -613,53 +614,48 @@ kernel void dit_flash_attention_d128(
     tensor<device bfloat, dextents<int32_t, 2>> V_all [[buffer(2)]], // [128, H*S]
     device bfloat*                              O_out [[buffer(3)]], // [S, 2560] token-major BF16!
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]])
 {
     constexpr int32_t S = 4096;
+    constexpr int32_t Bk = 64;
     constexpr float kScaleLog2E = 0.08838834764831845f * 1.4426950408889634f; // (1/sqrt(128)) * log2(e)
 
     const int32_t head = int32_t(tgid.y);
     const int32_t qBase = head * S + int32_t(tgid.x) * 64 + int32_t(sg) * 16;
     const int32_t kvHeadBase = head * S;
 
-    // Shared K/V staging tile in TG memory: [32, 128] BF16 each = 8 KiB + 8 KiB = 16 KiB
-    // Plus per-SIMD-group P staging tile: 4 x [16, 32] BF16 = 4 KiB (total 20 KiB TG memory;
-    // 100% layout-agnostic for opPV without cooperative_tensor layout conversion assumptions!)
-    threadgroup bfloat tgK[32 * 128];
-    threadgroup bfloat tgV[32 * 128];
-    threadgroup bfloat tgP[4][16 * 32];
-
-    auto tK_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgK, dextents<int32_t, 2>(128, 32));
-    auto tV_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgV, dextents<int32_t, 2>(128, 32));
-    auto tP_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgP[sg], dextents<int32_t, 2>(32, 16));
+    // Per-SIMD-group P staging tile: 4 x [16, 64] BF16 = 8 KiB total TG memory (layout-agnostic for opPV)
+    threadgroup bfloat tgP[4][16 * Bk];
+    auto tP_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgP[sg], dextents<int32_t, 2>(Bk, 16));
 
     constexpr auto descQK = matmul2d_descriptor(
-        16, 32, 128,
+        16, Bk, 128,
         /*transpose_left=*/false, /*transpose_right=*/true,
         /*relaxed_precision=*/false, matmul2d_descriptor::mode::multiply
     );
     matmul2d<descQK, execution_simdgroup> opQK;
 
     constexpr auto descPV = matmul2d_descriptor(
-        16, 128, 32,
+        16, 128, Bk,
         /*transpose_left=*/false, /*transpose_right=*/false,
         /*relaxed_precision=*/false, matmul2d_descriptor::mode::multiply_accumulate
     );
     matmul2d<descPV, execution_simdgroup> opPV;
 
     auto tQ = Q_all.slice<128, 16>(0, qBase);
+    auto kSlice0 = K_all.slice<128, Bk>(0, kvHeadBase);
+    auto vSlice0 = V_all.slice<128, Bk>(0, kvHeadBase);
 
     // Cooperative tensors for online softmax state & output accumulator
-    auto sT  = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
-    auto mTile = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
-    auto lTile = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
+    auto sT  = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto mTile = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto lTile = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
 
-    auto mRunning = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
-    auto lRunning = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
-    auto scaleRow = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
+    auto mRunning = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto lRunning = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto scaleRow = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
 
-    auto oAcc = opPV.get_destination_cooperative_tensor<decltype(tP_tg), decltype(tV_tg), float>();
+    auto oAcc = opPV.get_destination_cooperative_tensor<decltype(tP_tg), decltype(vSlice0), float>();
 
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < mRunning.get_capacity(); ++i) {
@@ -681,20 +677,12 @@ kernel void dit_flash_attention_d128(
     threadgroup float tgRowMax[4][16];
     threadgroup float tgRowInvL[4][16];
 
-    for (int32_t kStart = 0; kStart < S; kStart += 32) {
-        // Cooperatively load K[kStart..+32, 0..128] and V[kStart..+32, 0..128] (128 threads x 32 elems)
-        auto kSlice = K_all.slice<128, 32>(0, kvHeadBase + kStart);
-        auto vSlice = V_all.slice<128, 32>(0, kvHeadBase + kStart);
-        for (uint idx = tid; idx < 32u * 128u; idx += 128u) {
-            int32_t d = int32_t(idx & 127u);
-            int32_t r = int32_t(idx >> 7);
-            tgK[idx] = kSlice[d, r];
-            tgV[idx] = vSlice[d, r];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int32_t kStart = 0; kStart < S; kStart += Bk) {
+        auto kSlice = K_all.slice<128, Bk>(0, kvHeadBase + kStart);
+        auto vSlice = V_all.slice<128, Bk>(0, kvHeadBase + kStart);
 
-        // 1. S = Q * K^T -> [16, 32] FP32
-        opQK.run(tQ, tK_tg, sT);
+        // 1. S = Q * K^T -> [16, 64] FP32 (direct hardware tensor DMA from L1/L2)
+        opQK.run(tQ, kSlice, sT);
 
         // 2. Row max in FP32 with explicit -INFINITY/lowest identity!
         reduce_rows(sT, mTile, reduction_operation::max, reduction_operation_identity<float>::max_identity);
@@ -724,7 +712,7 @@ kernel void dit_flash_attention_d128(
             }
         }
 
-        // 5. P = exp2(S * scale_log2e - mNew) -> FP32 (for sum) & BF16 into tgP[sg][row*32 + col]
+        // 5. P = exp2(S * scale_log2e - mNew) -> FP32 (for sum) & BF16 into tgP[sg][row*Bk + col]
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < sT.get_capacity(); ++i) {
             if (sT.is_valid_element(i)) {
@@ -732,7 +720,7 @@ kernel void dit_flash_attention_d128(
                 float rowMax = tgRowMax[sg][sidx[1]];
                 float p = (rowMax == -INFINITY) ? 0.0f : exp2(sT[i] * kScaleLog2E - rowMax);
                 sT[i] = p;
-                tgP[sg][uint32_t(sidx[1]) * 32u + uint32_t(sidx[0])] = bfloat(p);
+                tgP[sg][uint32_t(sidx[1]) * uint32_t(Bk) + uint32_t(sidx[0])] = bfloat(p);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -746,10 +734,8 @@ kernel void dit_flash_attention_d128(
             }
         }
 
-        // 7. O_acc += P_tg * V_tg
-        opPV.run(tP_tg, tV_tg, oAcc);
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // 7. O_acc += P_tg * V_dev (direct hardware tensor DMA from L1/L2)
+        opPV.run(tP_tg, vSlice, oAcc);
     }
 
     // Publish 1 / lRunning[row] for final normalization

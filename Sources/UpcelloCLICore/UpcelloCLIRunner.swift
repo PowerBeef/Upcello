@@ -21,7 +21,7 @@ public struct CLIDoctorPayload: Codable, Sendable {
 }
 
 public enum UpcelloCLIRunner {
-    public static let productVersion = "0.1.0"
+    public static let productVersion = "1.0.0"
 
     public static func doctorPayload(hardware: HardwareProfile = HardwareProfile.current()) -> CLIDoctorPayload {
         let eligibility = DeviceProfilePolicy.evaluate(
@@ -931,10 +931,19 @@ public enum UpcelloCLIRunner {
                 }
                 return nil
             }
-            let benchValueFlags: Set<String> = ["--model", "-m", "--runs", "--iterations", "--resolution", "--scale", "-s"]
+            let benchValueFlags: Set<String> = [
+                "--model", "-m", "--runs", "--iterations", "--warmup",
+                "--resolution", "--scale", "-s",
+                "--save-baseline", "--compare", "--max-regression-pct",
+            ]
             let benchPositionals = extractPositionals(from: args, startingAt: 1, valueFlags: benchValueFlags)
             let positionalModel: String? = benchPositionals.first ?? bFlag("--model", "-m")
-            let runs = max(1, bFlag("--runs", "--iterations").flatMap(Int.init) ?? 2)
+            let runs = max(1, bFlag("--runs", "--iterations").flatMap(Int.init) ?? 3)
+            let warmupRuns = max(0, bFlag("--warmup").flatMap(Int.init) ?? 1)
+            let wantProfile = args.contains("--profile")
+            let saveBaselinePath = bFlag("--save-baseline")
+            let compareBaselinePath = bFlag("--compare")
+            let maxRegressionPct = bFlag("--max-regression-pct").flatMap(Double.init)
             let forceStrip = args.contains("--strip-512")
             let useCache = !args.contains("--no-pso-cache")
             let scaleInt = bFlag("--scale", "-s").flatMap(Int.init) ?? 4
@@ -951,6 +960,23 @@ public enum UpcelloCLIRunner {
                 customRes = (parts[0], parts[1])
             }
 
+            struct BenchDeltaEntry: Codable, Sendable {
+                let metric: String
+                let baselineMs: Double
+                let currentMs: Double
+                let deltaMs: Double
+                let deltaPercent: Double
+            }
+
+            struct BenchComparisonSummary: Codable, Sendable {
+                let baselinePath: String
+                let totalDeltaMs: Double
+                let totalDeltaPercent: Double
+                let regressed: Bool
+                let stageDeltas: [BenchDeltaEntry]
+                let topKernelDeltas: [BenchDeltaEntry]
+            }
+
             struct BenchPayload: Codable, Sendable {
                 let modelPath: String
                 let deviceName: String
@@ -960,14 +986,33 @@ public enum UpcelloCLIRunner {
                 let psoArchiveHit: Bool
                 let psoCompileMilliseconds: Double
                 let totalInitMilliseconds: Double
+                let warmupRuns: Int
                 let runs: Int
                 let tilesPerRun: Int
                 let meanVaeEncMs: Double
                 let meanDitMs: Double
                 let meanVaeDecMs: Double
                 let meanTotalMs: Double
+                let medianTotalMs: Double
+                let p95TotalMs: Double
                 let bestTotalMs: Double
+                let worstTotalMs: Double
+                let stddevTotalMs: Double
+                let cvPercent: Double
                 let effectiveTFLOPS: Double
+                let perRunTotalMs: [Double]
+                let kernelProfile: EngineKernelProfile?
+                let comparison: BenchComparisonSummary?
+            }
+
+            func percentile(_ sorted: [Double], p: Double) -> Double {
+                guard !sorted.isEmpty else { return 0 }
+                if sorted.count == 1 { return sorted[0] }
+                let idx = max(0.0, min(Double(sorted.count - 1), p * Double(sorted.count - 1)))
+                let lo = Int(floor(idx))
+                let hi = Int(ceil(idx))
+                let frac = idx - Double(lo)
+                return sorted[lo] * (1.0 - frac) + sorted[hi] * frac
             }
 
             do {
@@ -981,8 +1026,8 @@ public enum UpcelloCLIRunner {
                 var sumEnc = 0.0
                 var sumDit = 0.0
                 var sumDec = 0.0
-                var sumTot = 0.0
-                var bestTot = Double.greatestFiniteMagnitude
+                var runTotals: [Double] = []
+                runTotals.reserveCapacity(runs)
                 var tilesPerRun = 1
 
                 if let res = customRes {
@@ -999,6 +1044,20 @@ public enum UpcelloCLIRunner {
                             synthHWC[d + 2] = 0.5
                         }
                     }
+                    // Warmup runs (profiling off so timed runs stay unbiased)
+                    await engine.setProfilingEnabled(false)
+                    for _ in 0..<warmupRuns {
+                        try Task.checkCancellation()
+                        _ = try await engine.upscaleRGBImage(
+                            srcRGBHWC: synthHWC,
+                            srcWidth: workW,
+                            srcHeight: workH,
+                            scale: benchScale,
+                            creativity: .balanced,
+                            forceStrip512MiB: forceStrip,
+                            shouldCancel: { Task.isCancelled }
+                        )
+                    }
                     for _ in 0..<runs {
                         try Task.checkCancellation()
                         let out = try await engine.upscaleRGBImage(
@@ -1014,8 +1073,7 @@ public enum UpcelloCLIRunner {
                         sumEnc += out.vaeEncGpuMilliseconds
                         sumDit += out.ditGpuMilliseconds
                         sumDec += out.vaeDecGpuMilliseconds
-                        sumTot += out.totalGpuMilliseconds
-                        bestTot = min(bestTot, out.totalGpuMilliseconds)
+                        runTotals.append(out.totalGpuMilliseconds)
                     }
                 } else {
                     var synthRGB = [Float](repeating: 0.5, count: 3 * 1024 * 1024)
@@ -1028,6 +1086,16 @@ public enum UpcelloCLIRunner {
                             synthRGB[2 * 1024 * 1024 + pix] = 0.5
                         }
                     }
+                    await engine.setProfilingEnabled(false)
+                    for _ in 0..<warmupRuns {
+                        try Task.checkCancellation()
+                        _ = try await engine.runFullTile(
+                            rgbInNCHW: synthRGB,
+                            timestep: 0.244,
+                            bakedTimestepIndex: 19,
+                            forceStrip512MiB: forceStrip
+                        )
+                    }
                     for _ in 0..<runs {
                         try Task.checkCancellation()
                         let out = try await engine.runFullTile(
@@ -1039,12 +1107,108 @@ public enum UpcelloCLIRunner {
                         sumEnc += out.vaeEncGpuMilliseconds
                         sumDit += out.ditGpuMilliseconds
                         sumDec += out.vaeDecGpuMilliseconds
-                        sumTot += out.totalGpuMilliseconds
-                        bestTot = min(bestTot, out.totalGpuMilliseconds)
+                        runTotals.append(out.totalGpuMilliseconds)
                     }
                 }
-                let meanTot = sumTot / Double(runs)
+
+                // Separate hardware-timestamped profile pass when --profile is requested
+                // so precise GPU timestamps never distort uninstrumented latency numbers!
+                var capturedProfile: EngineKernelProfile? = await engine.lastKernelProfile()
+                if wantProfile {
+                    await engine.setProfilingEnabled(true)
+                    defer { Task { await engine.setProfilingEnabled(false) } }
+                    if let res = customRes {
+                        let plan = TileGridPlanner.plan(inputSize: PixelSize(width: res.w, height: res.h), scale: benchScale.rawValue)
+                        let workW = plan.workingInputSize.width
+                        let workH = plan.workingInputSize.height
+                        let synthHWC = [Float](repeating: 0.5, count: workW * workH * 3)
+                        _ = try await engine.upscaleRGBImage(
+                            srcRGBHWC: synthHWC,
+                            srcWidth: workW,
+                            srcHeight: workH,
+                            scale: benchScale,
+                            creativity: .balanced,
+                            forceStrip512MiB: forceStrip,
+                            shouldCancel: { Task.isCancelled }
+                        )
+                    } else {
+                        let synthRGB = [Float](repeating: 0.5, count: 3 * 1024 * 1024)
+                        _ = try await engine.runFullTile(
+                            rgbInNCHW: synthRGB,
+                            timestep: 0.244,
+                            bakedTimestepIndex: 19,
+                            forceStrip512MiB: forceStrip
+                        )
+                    }
+                    capturedProfile = await engine.lastKernelProfile()
+                    await engine.setProfilingEnabled(false)
+                }
+
+                let sortedTotals = runTotals.sorted()
+                let meanTot = runTotals.reduce(0.0, +) / Double(runs)
+                let medianTot = percentile(sortedTotals, p: 0.50)
+                let p95Tot = percentile(sortedTotals, p: 0.95)
+                let bestTot = sortedTotals.first ?? 0.0
+                let worstTot = sortedTotals.last ?? 0.0
+                let variance = runTotals.reduce(0.0) { acc, v in
+                    let d = v - meanTot
+                    return acc + d * d
+                } / Double(max(1, runs - 1))
+                let stddevTot = runs > 1 ? sqrt(variance) : 0.0
+                let cvPct = meanTot > 1e-6 ? (stddevTot / meanTot) * 100.0 : 0.0
                 let tflops = (56.279 * Double(tilesPerRun)) / (max(1e-6, meanTot) / 1000.0)
+                let meanEnc = sumEnc / Double(runs)
+                let meanDit = sumDit / Double(runs)
+                let meanDec = sumDec / Double(runs)
+
+                var comparisonSummary: BenchComparisonSummary?
+                var regressionFailed = false
+                if let comparePath = compareBaselinePath {
+                    let baseURL = URL(fileURLWithPath: (comparePath as NSString).expandingTildeInPath)
+                    let baseData = try Data(contentsOf: baseURL)
+                    let decoder = JSONDecoder()
+                    let basePayload: BenchPayload
+                    if let wrapped = try? decoder.decode(CLIEnvelope<BenchPayload>.self, from: baseData),
+                       let inner = wrapped.result {
+                        basePayload = inner
+                    } else {
+                        basePayload = try decoder.decode(BenchPayload.self, from: baseData)
+                    }
+                    func makeDelta(_ name: String, _ baseVal: Double, _ curVal: Double) -> BenchDeltaEntry {
+                        let dMs = curVal - baseVal
+                        let dPct = baseVal > 1e-6 ? (dMs / baseVal) * 100.0 : 0.0
+                        return BenchDeltaEntry(metric: name, baselineMs: baseVal, currentMs: curVal, deltaMs: dMs, deltaPercent: dPct)
+                    }
+                    let stages = [
+                        makeDelta("vae_enc", basePayload.meanVaeEncMs, meanEnc),
+                        makeDelta("dit_50blk", basePayload.meanDitMs, meanDit),
+                        makeDelta("vae_dec", basePayload.meanVaeDecMs, meanDec),
+                        makeDelta("total", basePayload.meanTotalMs, meanTot),
+                    ]
+                    var kernelDeltas: [BenchDeltaEntry] = []
+                    if let curProf = capturedProfile, let baseProf = basePayload.kernelProfile {
+                        let baseMap = Dictionary(uniqueKeysWithValues: baseProf.buckets.map { ($0.id, $0.gpuMilliseconds) })
+                        for b in curProf.buckets {
+                            if let baseMs = baseMap[b.id] {
+                                kernelDeltas.append(makeDelta(b.id, baseMs, b.gpuMilliseconds))
+                            }
+                        }
+                        kernelDeltas.sort { abs($0.deltaMs) > abs($1.deltaMs) }
+                    }
+                    let totDeltaMs = meanTot - basePayload.meanTotalMs
+                    let totDeltaPct = basePayload.meanTotalMs > 1e-6 ? (totDeltaMs / basePayload.meanTotalMs) * 100.0 : 0.0
+                    let regressed = maxRegressionPct.map { totDeltaPct > $0 } ?? false
+                    regressionFailed = regressed
+                    comparisonSummary = BenchComparisonSummary(
+                        baselinePath: baseURL.path,
+                        totalDeltaMs: totDeltaMs,
+                        totalDeltaPercent: totDeltaPct,
+                        regressed: regressed,
+                        stageDeltas: stages,
+                        topKernelDeltas: Array(kernelDeltas.prefix(10))
+                    )
+                }
+
                 let payload = BenchPayload(
                     modelPath: modelURL.path,
                     deviceName: hw.deviceName,
@@ -1054,24 +1218,73 @@ public enum UpcelloCLIRunner {
                     psoArchiveHit: stats.psoArchiveHit,
                     psoCompileMilliseconds: stats.psoCompileMilliseconds,
                     totalInitMilliseconds: stats.totalInitMilliseconds,
+                    warmupRuns: warmupRuns,
                     runs: runs,
                     tilesPerRun: tilesPerRun,
-                    meanVaeEncMs: sumEnc / Double(runs),
-                    meanDitMs: sumDit / Double(runs),
-                    meanVaeDecMs: sumDec / Double(runs),
+                    meanVaeEncMs: meanEnc,
+                    meanDitMs: meanDit,
+                    meanVaeDecMs: meanDec,
                     meanTotalMs: meanTot,
+                    medianTotalMs: medianTot,
+                    p95TotalMs: p95Tot,
                     bestTotalMs: bestTot,
-                    effectiveTFLOPS: tflops
+                    worstTotalMs: worstTot,
+                    stddevTotalMs: stddevTot,
+                    cvPercent: cvPct,
+                    effectiveTFLOPS: tflops,
+                    perRunTotalMs: runTotals,
+                    kernelProfile: capturedProfile,
+                    comparison: comparisonSummary
                 )
-                if wantJSON {
-                    emitJSON(CLIEnvelope(ok: true, command: "bench", requestID: requestID, result: payload))
-                } else {
-                    print("Upcello Metal 4.1 Benchmark (\(payload.deviceName)): PASS")
-                    print("  Tier: \(payload.tierID) · Heap: \(payload.heapMiB) MiB · Strip512: \(payload.strip512Mode) · Tiles/Run: \(payload.tilesPerRun)")
-                    print("  Init: \(payload.totalInitMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms · PSOs: \(payload.psoCompileMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms (MTL4Archive: \(payload.psoArchiveHit ? "HIT" : "MISS"))")
-                    print("  Mean (\(runs) runs): \(payload.meanTotalMs.formatted(.number.precision(.fractionLength(2)))) ms (Enc \(payload.meanVaeEncMs.formatted(.number.precision(.fractionLength(2)))) + DiT \(payload.meanDitMs.formatted(.number.precision(.fractionLength(2)))) + Dec \(payload.meanVaeDecMs.formatted(.number.precision(.fractionLength(2))))) · Best: \(payload.bestTotalMs.formatted(.number.precision(.fractionLength(2)))) ms · \(payload.effectiveTFLOPS.formatted(.number.precision(.fractionLength(2)))) eff. TFLOPS")
+
+                if let savePath = saveBaselinePath {
+                    let saveURL = URL(fileURLWithPath: (savePath as NSString).expandingTildeInPath)
+                    try FileManager.default.createDirectory(at: saveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    let enc = JSONEncoder()
+                    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    try enc.encode(payload).write(to: saveURL, options: .atomic)
                 }
-                return 0
+
+                if wantJSON {
+                    emitJSON(CLIEnvelope(
+                        ok: !regressionFailed,
+                        command: "bench",
+                        requestID: requestID,
+                        result: payload,
+                        error: regressionFailed ? "Benchmark regressed beyond --max-regression-pct threshold." : nil
+                    ))
+                } else {
+                    print("Upcello Metal 4.1 Benchmark (\(payload.deviceName)): \(regressionFailed ? "REGRESSION" : "PASS")")
+                    print("  Tier: \(payload.tierID) · Heap: \(payload.heapMiB) MiB · Strip512: \(payload.strip512Mode) · Tiles/Run: \(payload.tilesPerRun) · Warmup: \(warmupRuns)")
+                    print("  Init: \(payload.totalInitMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms · PSOs: \(payload.psoCompileMilliseconds.formatted(.number.precision(.fractionLength(1)))) ms (MTL4Archive: \(payload.psoArchiveHit ? "HIT" : "MISS"))")
+                    print("  Mean (\(runs) runs): \(payload.meanTotalMs.formatted(.number.precision(.fractionLength(2)))) ms (Enc \(payload.meanVaeEncMs.formatted(.number.precision(.fractionLength(2)))) + DiT \(payload.meanDitMs.formatted(.number.precision(.fractionLength(2)))) + Dec \(payload.meanVaeDecMs.formatted(.number.precision(.fractionLength(2)))))")
+                    print("  Distribution: p50 \(payload.medianTotalMs.formatted(.number.precision(.fractionLength(2)))) ms · p95 \(payload.p95TotalMs.formatted(.number.precision(.fractionLength(2)))) ms · Best \(payload.bestTotalMs.formatted(.number.precision(.fractionLength(2)))) ms · σ \(payload.stddevTotalMs.formatted(.number.precision(.fractionLength(2)))) ms (CV \(payload.cvPercent.formatted(.number.precision(.fractionLength(2))))%) · \(payload.effectiveTFLOPS.formatted(.number.precision(.fractionLength(2)))) eff. TFLOPS")
+                    if let prof = capturedProfile {
+                        print("  Telemetry: CBs \(prof.commandBufferCount) · RSS \(prof.peakFootprintMiB.formatted(.number.precision(.fractionLength(1)))) MiB · Metal Alloc \(prof.metalAllocatedMiB.formatted(.number.precision(.fractionLength(1)))) MiB · Thermal \(prof.thermalState) · CounterHeap \(prof.counterHeapUsed ? "MTL4Timestamp" : "off")")
+                        if !prof.buckets.isEmpty {
+                            print("  Hotspot Kernel Breakdown (MTL4CounterHeap):")
+                            for b in prof.buckets.prefix(12) {
+                                let namePad = b.id.padding(toLength: 24, withPad: " ", startingAt: 0)
+                                let msStr = b.gpuMilliseconds.formatted(.number.precision(.fractionLength(2))).padding(toLength: 8, withPad: " ", startingAt: 0)
+                                let pctStr = b.sharePercent.formatted(.number.precision(.fractionLength(1)))
+                                let tfStr = b.effectiveTFLOPS.map { " · \($0.formatted(.number.precision(.fractionLength(2)))) TFLOPS" } ?? ""
+                                print("    \(namePad) \(msStr) ms  (\(pctStr)%, \(b.dispatchCount)x)\(tfStr)")
+                            }
+                        }
+                    }
+                    if let cmp = comparisonSummary {
+                        let sign = cmp.totalDeltaMs >= 0 ? "+" : ""
+                        print("  Baseline Comparison (\(URL(fileURLWithPath: cmp.baselinePath).lastPathComponent)): \(sign)\(cmp.totalDeltaMs.formatted(.number.precision(.fractionLength(2)))) ms (\(sign)\(cmp.totalDeltaPercent.formatted(.number.precision(.fractionLength(2))))%)")
+                        for s in cmp.stageDeltas {
+                            let sgn = s.deltaMs >= 0 ? "+" : ""
+                            print("    \(s.metric.padding(toLength: 14, withPad: " ", startingAt: 0)) \(s.baselineMs.formatted(.number.precision(.fractionLength(2)))) -> \(s.currentMs.formatted(.number.precision(.fractionLength(2)))) ms (\(sgn)\(s.deltaPercent.formatted(.number.precision(.fractionLength(2))))%)")
+                        }
+                    }
+                    if let savePath = saveBaselinePath {
+                        print("  Saved baseline: \(savePath)")
+                    }
+                }
+                return regressionFailed ? UpcelloExitCode.generalError.rawValue : 0
             } catch {
                 if wantJSON {
                     emitJSON(CLIEnvelope<BenchPayload>(ok: false, command: "bench", requestID: requestID, result: nil, error: error.localizedDescription))

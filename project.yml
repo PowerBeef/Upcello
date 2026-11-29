@@ -16,8 +16,8 @@ configs:
 settings:
   base:
     SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "100"
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
     STRING_CATALOG_GENERATE_SYMBOLS: YES
     SWIFT_VERSION: "6"
@@ -82,6 +82,24 @@ schemes:
       config: Release
       targets:
         - UpcelloCoreTests
+    profile:
+      config: Release
+    analyze:
+      config: Release
+    archive:
+      config: Release
+
+  UpcelloMacUITests:
+    build:
+      targets:
+        UpcelloMac: all
+        UpcelloMacUITests: [test]
+    run:
+      config: Release
+    test:
+      config: Release
+      targets:
+        - UpcelloMacUITests
     profile:
       config: Release
     analyze:
@@ -315,3 +333,21 @@ targets:
         embed: false
       - package: UpcelloRuntime
         product: UpcelloEngine
+
+  UpcelloMacUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources:
+      - path: Tests/UpcelloMacUITests
+    dependencies:
+      - target: UpcelloMac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.mac.uitests
+        PRODUCT_NAME: UpcelloMacUITests
+        PRODUCT_MODULE_NAME: UpcelloMacUITests
+        TEST_TARGET_NAME: UpcelloMac
+        SWIFT_VERSION: "6"
+        MACOSX_DEPLOYMENT_TARGET: "27.0"
+        CODE_SIGN_IDENTITY: "-"
+        GENERATE_INFOPLIST_FILE: YES

@@ -227,7 +227,12 @@ public enum UpcelloCommandTree {
             usage: "upcello bench [<model-or-tier>] [--runs N] [--resolution WxH] [--scale 1|2|4] [--strip-512] [--no-pso-cache] [--json]",
             summary: "Measure MTL4Archive PSO startup and Metal 4.1 GPU inference latency",
             options: [
-                CLIOptionSpec(flags: ["--runs", "--iterations"], valueHint: "<N>", summary: "Number of timed runs (default: 2)"),
+                CLIOptionSpec(flags: ["--runs", "--iterations"], valueHint: "<N>", summary: "Number of timed runs (default: 3)"),
+                CLIOptionSpec(flags: ["--warmup"], valueHint: "<N>", summary: "Number of unmeasured warmup runs before timing (default: 1)"),
+                CLIOptionSpec(flags: ["--profile"], valueHint: nil, summary: "Capture per-kernel Metal 4 MTL4CounterHeap GPU timestamps and hotspot table"),
+                CLIOptionSpec(flags: ["--save-baseline"], valueHint: "<path.json>", summary: "Save benchmark + kernel profile JSON baseline for regression comparison"),
+                CLIOptionSpec(flags: ["--compare"], valueHint: "<baseline.json>", summary: "Compare against a saved JSON baseline and print stage/kernel deltas"),
+                CLIOptionSpec(flags: ["--max-regression-pct"], valueHint: "<pct>", summary: "Fail with non-zero exit if mean total GPU time regresses past percentage"),
                 CLIOptionSpec(flags: ["--resolution"], valueHint: "<WxH>", summary: "Optional input resolution (e.g. 512x512) for tiled upscale benchmark"),
                 CLIOptionSpec(flags: ["--scale", "-s"], valueHint: "1|2|4", summary: "Upscale factor when --resolution is set (default: 4)"),
                 CLIOptionSpec(flags: ["--strip-512"], valueHint: nil, summary: "Force 512 MiB strip-tiled VAE mode"),

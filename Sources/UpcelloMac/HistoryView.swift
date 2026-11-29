@@ -8,44 +8,97 @@ struct HistoryView: View {
 
     var body: some View {
         ZStack {
-            AmbientBackdrop(accent: UpcelloTheme.Brand.rose, intensity: .whisper)
+            UpcelloModeBackdrop(accent: UpcelloTheme.Brand.rose, intensity: .whisper, column: .detail)
 
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("History")
-                            .font(.system(size: 22, weight: .semibold, design: .rounded))
-                            .foregroundStyle(UpcelloTheme.Text.primary)
-                        Text("Local SwiftData ledger of exported super-resolution runs.")
-                            .font(UpcelloTheme.Typography.subhead)
-                            .foregroundStyle(UpcelloTheme.Text.secondary)
-                    }
-
-                    Spacer()
-
-                    Text("\(store.historyEntries.count) \(store.historyEntries.count == 1 ? "export" : "exports")")
-                        .font(UpcelloTheme.Typography.monoMetric)
-                        .foregroundStyle(UpcelloTheme.Text.tertiary)
-                        .monospacedDigit()
-                }
+            VStack(alignment: .leading, spacing: 16) {
+                headerBar
 
                 if store.historyEntries.isEmpty {
                     emptyHistoryView
+                } else if store.filteredHistoryEntries.isEmpty {
+                    emptySearchView
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 8) {
-                            ForEach(store.historyEntries) { entry in
+                            ForEach(store.filteredHistoryEntries) { entry in
                                 historyRow(entry)
                             }
                         }
                     }
                 }
             }
-            .padding(24)
+            .padding(22)
         }
         .task {
             await store.refreshHistory()
         }
+    }
+
+    private var headerBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 14) {
+                titleBlock
+                Spacer(minLength: 10)
+                searchField
+                    .frame(width: 220)
+                countBadge
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    titleBlock
+                    Spacer()
+                    countBadge
+                }
+                searchField
+            }
+        }
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("History")
+                .upcelloType(.hero)
+                .foregroundStyle(UpcelloTheme.Text.primary)
+            Text("Local SwiftData ledger of exported super-resolution runs.")
+                .upcelloType(.rowMeta)
+                .foregroundStyle(UpcelloTheme.Text.secondary)
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12))
+                .foregroundStyle(UpcelloTheme.Text.tertiary)
+            TextField("Filter exports…", text: $store.historySearchText)
+                .textFieldStyle(.plain)
+                .upcelloType(.body)
+                .foregroundStyle(UpcelloTheme.Text.primary)
+                .accessibilityIdentifier("history_searchField")
+            if !store.historySearchText.isEmpty {
+                Button {
+                    store.historySearchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(UpcelloTheme.Text.tertiary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(UpcelloTheme.Surface.hairline, lineWidth: 0.75))
+    }
+
+    private var countBadge: some View {
+        let count = store.filteredHistoryEntries.count
+        return Text("\(count) \(count == 1 ? "export" : "exports")")
+            .upcelloType(.counter)
+            .foregroundStyle(UpcelloTheme.Text.tertiary)
+            .accessibilityIdentifier("history_countLabel")
     }
 
     private var emptyHistoryView: some View {
@@ -54,13 +107,36 @@ struct HistoryView: View {
                 .font(.system(size: 30, weight: .light))
                 .foregroundStyle(UpcelloTheme.Brand.rose)
             Text("No exports recorded yet")
-                .font(UpcelloTheme.Typography.bodyMedium)
+                .upcelloType(.rowTitle)
                 .foregroundStyle(UpcelloTheme.Text.primary)
-            Text("Exported Studio renders and Batch outputs appear here with exact timings and metadata.")
-                .font(UpcelloTheme.Typography.caption)
+            Text("Exported Studio renders and Batch outputs appear here with exact GPU timings and metadata.")
+                .upcelloType(.rowMeta)
                 .foregroundStyle(UpcelloTheme.Text.tertiary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 380)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(UpcelloTheme.Surface.card.opacity(0.72), in: RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous)
+                .strokeBorder(UpcelloTheme.Surface.hairline, lineWidth: 0.8)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("history_emptyState")
+    }
+
+    private var emptySearchView: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 24, weight: .light))
+                .foregroundStyle(UpcelloTheme.Text.tertiary)
+            Text("No matching exports")
+                .upcelloType(.rowTitle)
+                .foregroundStyle(UpcelloTheme.Text.primary)
+            Button("Clear Search") {
+                store.historySearchText = ""
+            }
+            .buttonStyle(UpcelloSettingsActionButtonStyle(tint: UpcelloTheme.Brand.rose, prominence: .secondary))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(UpcelloTheme.Surface.card.opacity(0.72), in: RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous))
@@ -75,11 +151,11 @@ struct HistoryView: View {
         let outExists = FileManager.default.fileExists(atPath: outURL.path)
         let tierShort = ModelCatalog.entry(id: entry.modelTierID)?.displayName ?? entry.modelTierID
 
-        return HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 7) {
                     Text(entry.inputFilename)
-                        .font(UpcelloTheme.Typography.bodyMedium)
+                        .upcelloType(.rowTitle)
                         .foregroundStyle(UpcelloTheme.Text.primary)
                         .lineLimit(1)
 
@@ -94,30 +170,32 @@ struct HistoryView: View {
                     }
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Text("\(entry.inputWidth)×\(entry.inputHeight) → \(entry.outputWidth)×\(entry.outputHeight)")
                         .font(UpcelloTheme.Typography.monoMetric)
                         .foregroundStyle(UpcelloTheme.Text.secondary)
+                        .lineLimit(1)
                     Text("·")
                         .foregroundStyle(UpcelloTheme.Text.tertiary)
                     Text("\(entry.format.uppercased()) \(entry.bitDepth)-bit")
-                        .font(UpcelloTheme.Typography.caption)
+                        .upcelloType(.rowMeta)
                         .foregroundStyle(UpcelloTheme.Text.secondary)
+                        .lineLimit(1)
                     Text("·")
                         .foregroundStyle(UpcelloTheme.Text.tertiary)
-                    Text("\((entry.totalGpuMilliseconds / 1000.0).formatted(.number.precision(.fractionLength(2)))) s GPU (\(entry.totalTiles) \(entry.totalTiles == 1 ? "tile" : "tiles"))")
-                        .font(UpcelloTheme.Typography.caption)
+                    Text("\((entry.totalGpuMilliseconds / 1000.0).formatted(.number.precision(.fractionLength(2)))) s GPU")
+                        .upcelloType(.counter)
                         .foregroundStyle(UpcelloTheme.Text.tertiary)
-                        .monospacedDigit()
+                        .lineLimit(1)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             Text(entry.createdAt, format: .dateTime.month(.abbreviated).day().hour().minute())
-                .font(UpcelloTheme.Typography.micro)
+                .upcelloType(.counter)
                 .foregroundStyle(UpcelloTheme.Text.tertiary)
-                .monospacedDigit()
+                .lineLimit(1)
 
             if outExists {
                 Button {
@@ -148,8 +226,8 @@ struct HistoryView: View {
             .buttonStyle(.plain)
             .help("Remove from History")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
         .background(UpcelloTheme.Surface.card.opacity(0.84), in: RoundedRectangle(cornerRadius: UpcelloTheme.Radius.row, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: UpcelloTheme.Radius.row, style: .continuous)
@@ -159,10 +237,11 @@ struct HistoryView: View {
 
     private func pill(_ title: String, tint: Color) -> some View {
         Text(title)
-            .font(.system(size: 10.5, weight: .semibold))
+            .upcelloType(.badge)
             .foregroundStyle(tint)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(tint.opacity(0.14), in: Capsule(style: .continuous))
+            .lineLimit(1)
     }
 }

@@ -9,10 +9,15 @@ public final class EngineStore {
     public private(set) var hardwareProfile: HardwareProfile
     public private(set) var eligibility: DeviceEligibility
     public private(set) var smokeResult: Metal4SmokeResult?
+    public private(set) var lastKernelProfile: EngineKernelProfile?
     public private(set) var isRunningSmokeCheck = false
     public private(set) var lastErrorMessage: String?
 
     private let engine: UpcelloInferenceEngine
+
+    public func refreshLastKernelProfile() async {
+        lastKernelProfile = await engine.lastKernelProfile()
+    }
 
     public init(engine: UpcelloInferenceEngine = .shared) {
         self.engine = engine

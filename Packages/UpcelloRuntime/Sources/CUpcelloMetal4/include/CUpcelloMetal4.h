@@ -87,6 +87,50 @@ typedef struct {
     double totalInitMilliseconds;
 } UpcelloEngineStats;
 
+#define UPCELLO_PROFILE_BUCKET_COUNT 27
+
+typedef enum {
+    UPCELLO_PROF_DIT_PATCHIFY = 0,
+    UPCELLO_PROF_DIT_ADALN_QUANT = 1,
+    UPCELLO_PROF_DIT_QKV_LINEAR = 2,
+    UPCELLO_PROF_DIT_QK_ROPE_SPLIT = 3,
+    UPCELLO_PROF_DIT_FLASH_ATTN = 4,
+    UPCELLO_PROF_DIT_ATTN_OUT_QUANT = 5,
+    UPCELLO_PROF_DIT_ATTN_OUT_LINEAR = 6,
+    UPCELLO_PROF_DIT_FF_IN_W8_BF16 = 7,
+    UPCELLO_PROF_DIT_FF_IN_W4 = 8,
+    UPCELLO_PROF_DIT_FF_OUT_QUANT = 9,
+    UPCELLO_PROF_DIT_FF_OUT_W8_BF16 = 10,
+    UPCELLO_PROF_DIT_FF_OUT_W4 = 11,
+    UPCELLO_PROF_DIT_FINAL_OUT = 12,
+    UPCELLO_PROF_VAE_ENC_IO_RGB = 13,
+    UPCELLO_PROF_VAE_ENC_CONV3X3 = 14,
+    UPCELLO_PROF_VAE_ENC_CONV1X1 = 15,
+    UPCELLO_PROF_VAE_ENC_GROUPNORM = 16,
+    UPCELLO_PROF_VAE_ENC_MID_ATTN = 17,
+    UPCELLO_PROF_VAE_DEC_IO_RGB = 18,
+    UPCELLO_PROF_VAE_DEC_CONV3X3 = 19,
+    UPCELLO_PROF_VAE_DEC_CONV1X1 = 20,
+    UPCELLO_PROF_VAE_DEC_GROUPNORM = 21,
+    UPCELLO_PROF_VAE_DEC_MID_ATTN = 22,
+    UPCELLO_PROF_VAE_DEC_UPSAMPLE_STRIP = 23,
+    UPCELLO_PROF_TILING_BICUBIC = 24,
+    UPCELLO_PROF_TILING_HANN_BLEND = 25,
+    UPCELLO_PROF_TILING_ROW_FINALIZE = 26
+} UpcelloProfileBucket;
+
+typedef struct {
+    bool profilingEnabled;
+    bool counterHeapUsed;
+    uint32_t commandBufferCount;
+    double totalGpuMilliseconds;
+    double totalWallMilliseconds;
+    uint64_t peakFootprintBytes;
+    uint64_t metalAllocatedBytes;
+    double bucketGpuMilliseconds[UPCELLO_PROFILE_BUCKET_COUNT];
+    uint32_t bucketDispatchCount[UPCELLO_PROFILE_BUCKET_COUNT];
+} UpcelloKernelProfileReport;
+
 typedef void (*UpcelloTileProgressCallback)(
     uint32_t completedTiles,
     uint32_t totalTiles,
@@ -131,6 +175,8 @@ uint32_t upcello_engine_tier_id(UpcelloEngineRef engine);
 uint32_t upcello_engine_num_blocks(UpcelloEngineRef engine);
 uint32_t upcello_engine_baked_timestep_count(UpcelloEngineRef engine);
 UpcelloEngineStats upcello_engine_get_stats(UpcelloEngineRef engine);
+void upcello_engine_set_profiling(UpcelloEngineRef engine, bool enabled);
+UpcelloKernelProfileReport upcello_engine_get_last_profile(UpcelloEngineRef engine);
 
 /// Executes the 50-block Kandinsky-ImageSR-2.0 DiT + 1-step Rectified Flow on `zLqNCHW [16, 128, 128]` FP32.
 /// Optional diagnostic buffers (`[4096 * 2560]` FP32 each) may be NULL in normal execution.

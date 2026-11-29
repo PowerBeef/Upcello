@@ -1,0 +1,41 @@
+{
+  "bestTotalMs" : 6814.4247499949415,
+  "cvPercent" : 7.60003532135996,
+  "deviceName" : "Apple M6",
+  "effectiveTFLOPS" : 7.814973082048251,
+  "heapMiB" : 768,
+  "kernelProfile" : {
+    "buckets" : [
+
+    ],
+    "commandBufferCount" : 13,
+    "counterHeapUsed" : false,
+    "metalAllocatedMiB" : 8536.96875,
+    "peakFootprintMiB" : 839.0787887573242,
+    "profilingEnabled" : false,
+    "thermalState" : "nominal",
+    "totalGpuMilliseconds" : 6814.4247499949415,
+    "totalWallMilliseconds" : 6819.48709487915
+  },
+  "meanDitMs" : 4831.8599375052145,
+  "meanTotalMs" : 7201.432354166172,
+  "meanVaeDecMs" : 1596.9458541621862,
+  "meanVaeEncMs" : 772.6265624987718,
+  "medianTotalMs" : 7201.432354166172,
+  "modelPath" : "\/Users\/patricedery\/Coding projects\/Upcello\/Models\/packed\/kandinsky-sr2-reference.upcello",
+  "p95TotalMs" : 7549.73919792028,
+  "perRunTotalMs" : [
+    7588.439958337403,
+    6814.4247499949415
+  ],
+  "psoArchiveHit" : true,
+  "psoCompileMilliseconds" : 2.436995506286621,
+  "runs" : 2,
+  "stddevTotalMs" : 547.3114025604732,
+  "strip512Mode" : false,
+  "tierID" : 3,
+  "tilesPerRun" : 1,
+  "totalInitMilliseconds" : 5.005002021789551,
+  "warmupRuns" : 1,
+  "worstTotalMs" : 7588.439958337403
+}

@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import Observation
+import SwiftUI
 import UniformTypeIdentifiers
 import UpcelloCore
 import UpcelloDesktopCore
@@ -25,6 +26,55 @@ public enum MacDestination: String, CaseIterable, Identifiable, Hashable, Sendab
         case .settings: "slider.horizontal.3"
         }
     }
+
+    public var accessibilityIdentifier: String {
+        switch self {
+        case .studio: "sidebar_studio"
+        case .batch: "sidebar_batch"
+        case .history: "sidebar_history"
+        case .settings: "sidebar_settings"
+        }
+    }
+}
+
+public enum MacSettingsCategory: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case modelsStorage
+    case exportColor
+    case privacyMetadata
+    case cliMCP
+    case diagnostics
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .modelsStorage: "Models & Storage"
+        case .exportColor: "Export & Color"
+        case .privacyMetadata: "Privacy & Metadata"
+        case .cliMCP: "CLI & MCP"
+        case .diagnostics: "Performance & Diagnostics"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .modelsStorage: "shippingbox"
+        case .exportColor: "paintpalette"
+        case .privacyMetadata: "hand.raised"
+        case .cliMCP: "terminal"
+        case .diagnostics: "cpu"
+        }
+    }
+
+    public var tint: Color {
+        switch self {
+        case .modelsStorage: UpcelloTheme.Brand.prism
+        case .exportColor: UpcelloTheme.Brand.glacier
+        case .privacyMetadata: UpcelloTheme.Brand.rose
+        case .cliMCP: UpcelloTheme.Brand.gold
+        case .diagnostics: UpcelloTheme.Brand.silver
+        }
+    }
 }
 
 public struct WatchFolderLogEntry: Identifiable, Sendable {
@@ -45,12 +95,15 @@ final class StudioStore {
         static let stripGPS = "upcello.pref.stripGPS"
         static let useSRGBReference = "upcello.pref.useSRGBReference"
         static let includeIPTC = "upcello.pref.includeIPTCDigitalSourceType"
+        static let enableDetailedTelemetry = "upcello.pref.enableDetailedTelemetry"
     }
 
     let engineStore: EngineStore
     let viewport = ViewportInspectionState()
 
     var selectedDestination: MacDestination = .studio
+    var selectedSettingsCategory: MacSettingsCategory? = nil
+    var highlightedTierID: String? = nil
 
     // MARK: - Active Studio Document
     var sourceURL: URL?
@@ -114,6 +167,17 @@ final class StudioStore {
             }
         }
     }
+    var enableDetailedTelemetry = false {
+        didSet {
+            if !isRestoringPrefs {
+                UserDefaults.standard.set(enableDetailedTelemetry, forKey: PrefKeys.enableDetailedTelemetry)
+                let enabled = enableDetailedTelemetry
+                Task {
+                    await UpcelloInferenceEngine.shared.setProfilingEnabled(enabled)
+                }
+            }
+        }
+    }
 
     // MARK: - Active Inference State (drives GatedGlass performance gate)
     var isProcessing = false
@@ -123,12 +187,19 @@ final class StudioStore {
     var statusBanner: String?
     var errorMessage: String?
 
-    // MARK: - Model Store State
+    // MARK: - Model Store & CLI/MCP State
     var modelStatuses: [InstalledModelStatus] = []
+    var storageSummary: ModelStorageSummary?
     var downloadingTierID: String?
     var downloadProgress: ModelDownloadProgress?
+    var downloadQueue: [String] = []
+    var verifyingTierID: String?
+    var verifyProgress: Double = 0
     var activeLeaseOwner: EngineHostLeaseDescriptor?
     var backupExclusionVerified = false
+    var cliInstalledPath: String?
+    var cliInstallMessage: String?
+    var mcpCopiedBanner = false
 
     // MARK: - Batch & Watch Folder State
     var batchInputs: [URL] = []
@@ -146,6 +217,7 @@ final class StudioStore {
 
     // MARK: - History State
     var historyEntries: [UpscaleHistoryEntrySnapshot] = []
+    var historySearchText: String = ""
 
     private var isRestoringPrefs = false
     private var activeJobID: UUID?
@@ -186,6 +258,9 @@ final class StudioStore {
         if defaults.object(forKey: PrefKeys.includeIPTC) != nil {
             self.includeIPTCDigitalSourceType = defaults.bool(forKey: PrefKeys.includeIPTC)
         }
+        if defaults.object(forKey: PrefKeys.enableDetailedTelemetry) != nil {
+            self.enableDetailedTelemetry = defaults.bool(forKey: PrefKeys.enableDetailedTelemetry)
+        }
         self.isRestoringPrefs = false
         self.historyStore = try? UpcelloHistoryStore()
     }
@@ -204,9 +279,33 @@ final class StudioStore {
 
     var estimatedSecondsPerTile: Double {
         switch selectedTierID {
-        case ComputeTier.reference.rawValue: 8.3
-        case ComputeTier.compact.rawValue: 5.7
-        default: 5.6
+        case ComputeTier.reference.rawValue: 7.2
+        case ComputeTier.compact.rawValue: 5.0
+        default: 4.7
+        }
+    }
+
+    var recommendedTierID: String {
+        if case .supported(let defaultTier) = engineStore.eligibility {
+            return defaultTier
+        }
+        return ComputeTier.studio.rawValue
+    }
+
+    var installedModelCount: Int {
+        ModelCatalog.entries.filter { installedURL(for: $0) != nil }.count
+    }
+
+    var filteredHistoryEntries: [UpscaleHistoryEntrySnapshot] {
+        let q = historySearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return historyEntries }
+        return historyEntries.filter { entry in
+            entry.inputFilename.lowercased().contains(q)
+                || entry.outputPath.lowercased().contains(q)
+                || entry.format.lowercased().contains(q)
+                || entry.modelTierID.lowercased().contains(q)
+                || "x\(entry.scale)".contains(q)
+                || "×\(entry.scale)".contains(q)
         }
     }
 
@@ -220,6 +319,12 @@ final class StudioStore {
 
     var hasReadyModel: Bool {
         resolveSelectedInstalledModel() != nil
+    }
+
+    func openSettings(category: MacSettingsCategory? = nil, highlightTier: String? = nil) {
+        selectedDestination = .settings
+        selectedSettingsCategory = category
+        highlightedTierID = highlightTier
     }
 
     var resolvedColorSpaceBadge: String? {
@@ -248,15 +353,19 @@ final class StudioStore {
         if let psoDir = UpcelloInferenceEngine.defaultPSOArchiveDirectory() {
             _ = StorageProtectionPolicy.enforceRecursiveBackupExclusion(at: psoDir)
         }
+        await UpcelloInferenceEngine.shared.setProfilingEnabled(enableDetailedTelemetry)
         await refreshModelStatuses()
         await refreshHistory()
+        await engineStore.refreshLastKernelProfile()
         activeLeaseOwner = EngineHostLease.currentOwner()
     }
 
     func refreshModelStatuses() async {
         modelStatuses = await ModelStore.shared.listStatuses(verifyChecksums: false)
+        storageSummary = await ModelStore.shared.storageSummary()
         reconcileSelectedTierToInstalled()
         activeLeaseOwner = EngineHostLease.currentOwner()
+        refreshCLIStatus()
     }
 
     func refreshHistory() async {
@@ -547,6 +656,7 @@ final class StudioStore {
                 self.viewport.isFlickerShowingOriginal = false
                 let sec = result.summary.totalGpuMilliseconds / 1000.0
                 self.statusBanner = "Rendered \(result.width)×\(result.height) (\(result.summary.totalTiles) \(result.summary.totalTiles == 1 ? "tile" : "tiles")) in \(sec.formatted(.number.precision(.fractionLength(2)))) s GPU · Ready to export."
+                await self.engineStore.refreshLastKernelProfile()
             } catch is CancellationError {
                 if self.activeJobID == jobID { self.statusBanner = "Upscale cancelled." }
             } catch UpcelloEngineError.cancelled {
@@ -632,6 +742,7 @@ final class StudioStore {
                 self.viewport.isFlickerShowingOriginal = false
                 let sec = result.summary.totalGpuMilliseconds / 1000.0
                 self.statusBanner = "1-Tile Preview (\(result.width)×\(result.height), Creativity \(chosenCreativity.rawValue)) in \(sec.formatted(.number.precision(.fractionLength(2)))) s GPU."
+                await self.engineStore.refreshLastKernelProfile()
             } catch is CancellationError {
                 if self.activeJobID == jobID { self.statusBanner = "Preview cancelled." }
             } catch UpcelloEngineError.cancelled {
@@ -757,19 +868,49 @@ final class StudioStore {
         }
     }
 
-    // MARK: - Model Management (Settings)
+    // MARK: - Model Management, Storage & CLI/MCP (Settings)
+
+    func downloadRecommendedModel() {
+        let target = recommendedTierID
+        openSettings(category: .modelsStorage, highlightTier: target)
+        if !isTierInstalled(target) {
+            downloadModel(id: target)
+        }
+    }
 
     func downloadModel(id: String) {
-        guard downloadingTierID == nil else { return }
+        if downloadingTierID == id { return }
+        if downloadingTierID != nil {
+            if !downloadQueue.contains(id) {
+                downloadQueue.append(id)
+                statusBanner = "Queued \(ModelCatalog.entry(id: id)?.displayName ?? id) for download."
+            }
+            return
+        }
+        downloadQueue.removeAll { $0 == id }
         downloadingTierID = id
-        downloadProgress = nil
+        downloadProgress = ModelDownloadProgress(
+            modelID: id,
+            bytesDownloaded: 0,
+            totalBytes: ModelCatalog.entry(id: id)?.approximateBytes ?? 0,
+            fractionCompleted: 0,
+            bytesPerSecond: 0,
+            estimatedSecondsRemaining: nil,
+            activeStreams: 4,
+            phase: "downloading"
+        )
         errorMessage = nil
 
         downloadTask = Task { [weak self] in
             guard let self else { return }
+            var wasCancelled = false
             defer {
                 self.downloadingTierID = nil
                 self.downloadTask = nil
+                if !wasCancelled, let next = self.downloadQueue.first {
+                    self.downloadQueue.removeFirst()
+                    self.downloadModel(id: next)
+                }
             }
             do {
                 _ = try await ModelStore.shared.installModel(
@@ -782,8 +923,10 @@ final class StudioStore {
                 )
                 self.selectedTierID = id
                 await self.refreshModelStatuses()
-                self.statusBanner = "Installed and verified \(id)."
+                let label = ModelCatalog.entry(id: id)?.displayName ?? id
+                self.statusBanner = "Installed and SHA-256 verified \(label)."
             } catch is CancellationError {
+                wasCancelled = true
                 self.statusBanner = "Download paused — partial progress preserved."
                 await self.refreshModelStatuses()
             } catch {
@@ -793,13 +936,33 @@ final class StudioStore {
         }
     }
 
+    func cancelQueuedDownload(id: String) {
+        downloadQueue.removeAll { $0 == id }
+    }
+
     func cancelModelDownload() {
+        downloadQueue.removeAll()
         downloadTask?.cancel()
     }
 
+    func discardPartialDownload(id: String) async {
+        do {
+            try await ModelStore.shared.discardPartialDownload(id: id)
+            statusBanner = "Discarded partial download for \(ModelCatalog.entry(id: id)?.displayName ?? id)."
+            await refreshModelStatuses()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func removeModel(id: String) async {
+        guard !isAnyGPUWorkActive else {
+            errorMessage = "Finish or cancel active upscaling before deleting a model."
+            return
+        }
         do {
             try await ModelStore.shared.removeModel(id: id)
+            statusBanner = "Removed \(ModelCatalog.entry(id: id)?.displayName ?? id) from local storage."
             await refreshModelStatuses()
         } catch {
             errorMessage = error.localizedDescription
@@ -807,12 +970,148 @@ final class StudioStore {
     }
 
     func verifyModel(id: String) async {
+        guard verifyingTierID == nil else { return }
+        verifyingTierID = id
+        verifyProgress = 0
+        errorMessage = nil
+        defer {
+            verifyingTierID = nil
+            verifyProgress = 0
+        }
         do {
-            let res = try await ModelStore.shared.verifyInstalledModel(id: id)
-            statusBanner = "SHA-256 verified (\(res.sha256.prefix(12))…)."
+            let res = try await ModelStore.shared.verifyInstalledModel(id: id) { [weak self] frac in
+                Task { @MainActor in
+                    self?.verifyProgress = frac
+                }
+            }
+            let label = ModelCatalog.entry(id: id)?.displayName ?? id
+            statusBanner = "\(label) SHA-256 verified (\(res.sha256.prefix(12))…)."
             await refreshModelStatuses()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    func clearPSOCache() async {
+        guard !isAnyGPUWorkActive else {
+            errorMessage = "Cannot clear shader cache while Metal 4.1 inference is running."
+            return
+        }
+        let freed = await ModelStore.shared.clearPSOCache()
+        await refreshModelStatuses()
+        let formatted = ByteCountFormatter.string(fromByteCount: Int64(freed), countStyle: .file)
+        statusBanner = freed > 0
+            ? "Cleared Metal 4.1 shader cache (\(formatted) freed)."
+            : "Metal 4.1 shader cache is already empty."
+    }
+
+    func revealModelsFolder() {
+        let dir = ModelStore.defaultModelsDirectory()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.activateFileViewerSelecting([dir])
+    }
+
+    func revealModelInFinder(id: String) {
+        guard let entry = ModelCatalog.entry(id: id), let url = installedURL(for: entry) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    // MARK: - CLI & MCP Setup Helpers
+
+    func bundledCLIURL() -> URL? {
+        let fm = FileManager.default
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/upcello")
+        if fm.isExecutableFile(atPath: bundled.path) {
+            return bundled
+        }
+        let devProduct = URL(fileURLWithPath: fm.currentDirectoryPath)
+            .appendingPathComponent("build/DerivedData/Build/Products/Release/upcello")
+        if fm.isExecutableFile(atPath: devProduct.path) {
+            return devProduct
+        }
+        return nil
+    }
+
+    func refreshCLIStatus() {
+        let fm = FileManager.default
+        let homeBin = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/bin/upcello").path
+        let candidates = ["/usr/local/bin/upcello", "/opt/homebrew/bin/upcello", homeBin]
+        cliInstalledPath = candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    func installBundledCLI() {
+        guard let source = bundledCLIURL() else {
+            cliInstallMessage = "Bundled upcello CLI was not found inside Upcello.app. Install using the standalone CLI DMG."
+            return
+        }
+        let fm = FileManager.default
+        let systemTarget = URL(fileURLWithPath: "/usr/local/bin/upcello")
+        if trySymlinkCLI(from: source, to: systemTarget, fileManager: fm) {
+            refreshCLIStatus()
+            cliInstallMessage = "Linked \(systemTarget.path) → \(source.path)."
+            statusBanner = "Installed upcello CLI to /usr/local/bin/upcello."
+            return
+        }
+
+        let userBinDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin", isDirectory: true)
+        let userTarget = userBinDir.appendingPathComponent("upcello")
+        try? fm.createDirectory(at: userBinDir, withIntermediateDirectories: true)
+        if trySymlinkCLI(from: source, to: userTarget, fileManager: fm) {
+            refreshCLIStatus()
+            cliInstallMessage = "Linked \(userTarget.path). Ensure ~/.local/bin is in your shell PATH, or run: sudo ln -sf \"\(source.path)\" /usr/local/bin/upcello"
+            statusBanner = "Installed upcello CLI to ~/.local/bin/upcello."
+        } else {
+            cliInstallMessage = "Run in Terminal: sudo ln -sf \"\(source.path)\" /usr/local/bin/upcello"
+        }
+    }
+
+    private func trySymlinkCLI(from source: URL, to destination: URL, fileManager fm: FileManager) -> Bool {
+        let parent = destination.deletingLastPathComponent()
+        if !fm.fileExists(atPath: parent.path) {
+            try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
+        if fm.fileExists(atPath: destination.path) || (try? fm.attributesOfItem(atPath: destination.path)) != nil {
+            do {
+                try fm.removeItem(at: destination)
+            } catch {
+                return false
+            }
+        }
+        do {
+            try fm.createSymbolicLink(at: destination, withDestinationURL: source)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func mcpConfigJSON(allowDirectory: String? = nil) -> String {
+        let bin = cliInstalledPath ?? bundledCLIURL()?.path ?? "/usr/local/bin/upcello"
+        let dir = allowDirectory ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Pictures").path
+        return """
+        {
+          "mcpServers": {
+            "upcello": {
+              "command": "\(bin)",
+              "args": ["mcp", "--allow-dir", "\(dir)"]
+            }
+          }
+        }
+        """
+    }
+
+    func copyMCPConfigToClipboard() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(mcpConfigJSON(), forType: .string)
+        mcpCopiedBanner = true
+        statusBanner = "Copied Upcello MCP server JSON to clipboard."
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.2))
+            self?.mcpCopiedBanner = false
         }
     }
 

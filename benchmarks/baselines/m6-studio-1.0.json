@@ -1,0 +1,209 @@
+{
+  "bestTotalMs" : 4527.732374983316,
+  "cvPercent" : 3.5756522466805185,
+  "deviceName" : "Apple M6",
+  "effectiveTFLOPS" : 11.939231280793047,
+  "heapMiB" : 768,
+  "kernelProfile" : {
+    "buckets" : [
+      {
+        "dispatchCount" : 112,
+        "gpuMilliseconds" : 1009.5963139093685,
+        "id" : "vae_dec.conv3x3",
+        "sharePercent" : 22.250398740045373,
+        "stage" : "VAE Dec"
+      },
+      {
+        "dispatchCount" : 50,
+        "effectiveTFLOPS" : 1.1182574617612449,
+        "estimatedGFLOPs" : 859,
+        "gpuMilliseconds" : 768.1594171051479,
+        "id" : "dit.flash_attn",
+        "sharePercent" : 16.929393551693085,
+        "stage" : "DiT"
+      },
+      {
+        "dispatchCount" : 50,
+        "effectiveTFLOPS" : 20.316759922083943,
+        "estimatedGFLOPs" : 10737.4,
+        "gpuMilliseconds" : 528.4996249982087,
+        "id" : "dit.ff_out_w8_bf16",
+        "sharePercent" : 11.647553807560978,
+        "stage" : "DiT"
+      },
+      {
+        "dispatchCount" : 50,
+        "effectiveTFLOPS" : 27.399950181311013,
+        "estimatedGFLOPs" : 10737.4,
+        "gpuMilliseconds" : 391.8766249189671,
+        "id" : "dit.ff_in_w8_bf16",
+        "sharePercent" : 8.636532286441133,
+        "stage" : "DiT"
+      },
+      {
+        "dispatchCount" : 23,
+        "gpuMilliseconds" : 347.9549464615152,
+        "id" : "vae_enc.conv3x3",
+        "sharePercent" : 7.668546522679623,
+        "stage" : "VAE Enc"
+      },
+      {
+        "dispatchCount" : 50,
+        "effectiveTFLOPS" : 27.394898439986605,
+        "estimatedGFLOPs" : 8053.05,
+        "gpuMilliseconds" : 293.9616665358931,
+        "id" : "dit.qkv_linear",
+        "sharePercent" : 6.4785936761047225,
+        "stage" : "DiT"
+      },
+      {
+        "dispatchCount" : 4,
+        "gpuMilliseconds" : 277.8203389416601,
+        "id" : "vae_enc.mid_attn",
+        "sharePercent" : 6.1228564668684164,
+        "stage" : "VAE Enc"
+      },
+      {
+        "dispatchCount" : 4,
+        "gpuMilliseconds" : 274.15241666591925,
+        "id" : "vae_dec.mid_attn",
+        "sharePercent" : 6.042019470874734,
+        "stage" : "VAE Dec"
+      },
+      {
+        "dispatchCount" : 135,
+        "gpuMilliseconds" : 200.28786652048572,
+        "id" : "vae_dec.groupnorm_silu",
+        "sharePercent" : 4.414125558380209,
+        "stage" : "VAE Dec"
+      },
+      {
+        "dispatchCount" : 66,
+        "gpuMilliseconds" : 139.7088225733294,
+        "id" : "vae_enc.groupnorm_silu",
+        "sharePercent" : 3.079029674466391,
+        "stage" : "VAE Enc"
+      },
+      {
+        "dispatchCount" : 50,
+        "effectiveTFLOPS" : 26.875358491377348,
+        "estimatedGFLOPs" : 2684.35,
+        "gpuMilliseconds" : 99.88145835752267,
+        "id" : "dit.attn_out_linear",
+        "sharePercent" : 2.2012781193569433,
+        "stage" : "DiT"
+      },
+      {
+        "dispatchCount" : 50,
+        "gpuMilliseconds" : 51.04458328503589,
+        "id" : "dit.ff_out_quant",
+        "sharePercent" : 1.1249667970890207,
+        "stage" : "DiT"
+      },
+      {
+        "dispatchCount" : 50,
+        "gpuMilliseconds" : 46.981624944336204,
+        "id" : "dit.qk_rope_split",
+        "sharePercent" : 1.0354236382053437,
+        "stage" : "DiT"
+      },
+      {
+        "dispatchCount" : 100,
+        "gpuMilliseconds" : 26.771749935791238,
+        "id" : "dit.adaln_quant",
+        "sharePercent" : 0.590020093014735,
+        "stage" : "DiT"
+      },
+      {
+        "dispatchCount" : 69,
+        "gpuMilliseconds" : 23.747854462454878,
+        "id" : "vae_dec.upsample_strip",
+        "sharePercent" : 0.5233767434868243,
+        "stage" : "VAE Dec"
+      },
+      {
+        "dispatchCount" : 3,
+        "gpuMilliseconds" : 15.321265029484188,
+        "id" : "vae_enc.io_rgb",
+        "sharePercent" : 0.3376639270679223,
+        "stage" : "VAE Enc"
+      },
+      {
+        "dispatchCount" : 17,
+        "gpuMilliseconds" : 13.521917494002556,
+        "id" : "vae_dec.conv1x1",
+        "sharePercent" : 0.2980082750169004,
+        "stage" : "VAE Dec"
+      },
+      {
+        "dispatchCount" : 50,
+        "gpuMilliseconds" : 12.263916659218513,
+        "id" : "dit.attn_out_quant",
+        "sharePercent" : 0.270283312273259,
+        "stage" : "DiT"
+      },
+      {
+        "dispatchCount" : 1,
+        "gpuMilliseconds" : 8.158583333443968,
+        "id" : "vae_dec.io_rgb",
+        "sharePercent" : 0.17980625505662548,
+        "stage" : "VAE Dec"
+      },
+      {
+        "dispatchCount" : 2,
+        "gpuMilliseconds" : 3.8822936675734896,
+        "id" : "vae_enc.conv1x1",
+        "sharePercent" : 0.08556150704925997,
+        "stage" : "VAE Enc"
+      },
+      {
+        "dispatchCount" : 1,
+        "effectiveTFLOPS" : 0.0019476757125584181,
+        "estimatedGFLOPs" : 0.0042,
+        "gpuMilliseconds" : 2.1564164778144637,
+        "id" : "dit.final_out",
+        "sharePercent" : 0.047525061076325696,
+        "stage" : "DiT"
+      },
+      {
+        "dispatchCount" : 1,
+        "effectiveTFLOPS" : 0.0024995658648072827,
+        "estimatedGFLOPs" : 0.0042,
+        "gpuMilliseconds" : 1.6802917895199456,
+        "id" : "dit.patchify",
+        "sharePercent" : 0.03703179360042655,
+        "stage" : "DiT"
+      }
+    ],
+    "commandBufferCount" : 13,
+    "counterHeapUsed" : true,
+    "metalAllocatedMiB" : 4794.84375,
+    "peakFootprintMiB" : 848.6569137573242,
+    "profilingEnabled" : true,
+    "thermalState" : "nominal",
+    "totalGpuMilliseconds" : 4537.430208350997,
+    "totalWallMilliseconds" : 4543.982982635498
+  },
+  "meanDitMs" : 2291.5359305528305,
+  "meanTotalMs" : 4713.787569434014,
+  "meanVaeDecMs" : 1706.4751388849497,
+  "meanVaeEncMs" : 715.7764999962334,
+  "medianTotalMs" : 4757.355624999036,
+  "modelPath" : "\/Users\/patricedery\/Coding projects\/Upcello\/Models\/packed\/kandinsky-sr2-studio.upcello",
+  "p95TotalMs" : 4846.382799987623,
+  "perRunTotalMs" : [
+    4757.355624999036,
+    4856.274708319688,
+    4527.732374983316
+  ],
+  "psoArchiveHit" : true,
+  "psoCompileMilliseconds" : 3.764986991882324,
+  "runs" : 3,
+  "stddevTotalMs" : 168.5486511302143,
+  "strip512Mode" : false,
+  "tierID" : 2,
+  "tilesPerRun" : 1,
+  "totalInitMilliseconds" : 8.926033973693848,
+  "warmupRuns" : 1,
+  "worstTotalMs" : 4856.274708319688
+}

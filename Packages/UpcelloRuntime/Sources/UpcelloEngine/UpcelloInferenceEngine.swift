@@ -33,6 +33,72 @@ public struct EngineLoadStats: Codable, Sendable {
     public let psoArchivePath: String?
 }
 
+public struct KernelProfileBucket: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let stage: String
+    public let gpuMilliseconds: Double
+    public let dispatchCount: Int
+    public let sharePercent: Double
+    public let estimatedGFLOPs: Double?
+    public let effectiveTFLOPS: Double?
+
+    public init(
+        id: String,
+        stage: String,
+        gpuMilliseconds: Double,
+        dispatchCount: Int,
+        sharePercent: Double,
+        estimatedGFLOPs: Double? = nil,
+        effectiveTFLOPS: Double? = nil
+    ) {
+        self.id = id
+        self.stage = stage
+        self.gpuMilliseconds = gpuMilliseconds
+        self.dispatchCount = dispatchCount
+        self.sharePercent = sharePercent
+        self.estimatedGFLOPs = estimatedGFLOPs
+        self.effectiveTFLOPS = effectiveTFLOPS
+    }
+}
+
+public struct EngineKernelProfile: Codable, Equatable, Sendable {
+    public let profilingEnabled: Bool
+    public let counterHeapUsed: Bool
+    public let commandBufferCount: Int
+    public let totalGpuMilliseconds: Double
+    public let totalWallMilliseconds: Double
+    public let peakFootprintMiB: Double
+    public let metalAllocatedMiB: Double
+    public let thermalState: String
+    public let buckets: [KernelProfileBucket]
+
+    public var hostOverheadMilliseconds: Double {
+        max(0, totalWallMilliseconds - totalGpuMilliseconds)
+    }
+
+    public init(
+        profilingEnabled: Bool,
+        counterHeapUsed: Bool,
+        commandBufferCount: Int,
+        totalGpuMilliseconds: Double,
+        totalWallMilliseconds: Double,
+        peakFootprintMiB: Double,
+        metalAllocatedMiB: Double,
+        thermalState: String,
+        buckets: [KernelProfileBucket]
+    ) {
+        self.profilingEnabled = profilingEnabled
+        self.counterHeapUsed = counterHeapUsed
+        self.commandBufferCount = commandBufferCount
+        self.totalGpuMilliseconds = totalGpuMilliseconds
+        self.totalWallMilliseconds = totalWallMilliseconds
+        self.peakFootprintMiB = peakFootprintMiB
+        self.metalAllocatedMiB = metalAllocatedMiB
+        self.thermalState = thermalState
+        self.buckets = buckets
+    }
+}
+
 public struct ImageUpscaleOutput: Sendable {
     public let outputWidth: Int
     public let outputHeight: Int
@@ -736,6 +802,112 @@ public actor UpcelloInferenceEngine {
             diagBlk0Out: dBlk0,
             diagBlk25Out: dBlk25,
             diagBlk49Out: dBlk49
+        )
+    }
+
+    public func setProfilingEnabled(_ enabled: Bool) {
+        guard let h = unsafe handleBox?.raw else { return }
+        unsafe upcello_engine_set_profiling(h, enabled)
+    }
+
+    public func lastKernelProfile() -> EngineKernelProfile? {
+        guard let h = unsafe handleBox?.raw else { return nil }
+        let raw = unsafe upcello_engine_get_last_profile(h)
+        return Self.decodeProfile(raw)
+    }
+
+    private static let profileBucketMeta: [(id: String, stage: String, gflopsPerDispatch: Double?)] = [
+        ("dit.patchify",           "DiT",     0.0042),
+        ("dit.adaln_quant",        "DiT",     nil),
+        ("dit.qkv_linear",         "DiT",     161.061),
+        ("dit.qk_rope_split",      "DiT",     nil),
+        ("dit.flash_attn",         "DiT",     17.180),
+        ("dit.attn_out_quant",     "DiT",     nil),
+        ("dit.attn_out_linear",    "DiT",     53.687),
+        ("dit.ff_in_w8_bf16",      "DiT",     214.748),
+        ("dit.ff_in_w4",           "DiT",     214.748),
+        ("dit.ff_out_quant",       "DiT",     nil),
+        ("dit.ff_out_w8_bf16",     "DiT",     214.748),
+        ("dit.ff_out_w4",          "DiT",     214.748),
+        ("dit.final_out",          "DiT",     0.0042),
+        ("vae_enc.io_rgb",         "VAE Enc", nil),
+        ("vae_enc.conv3x3",        "VAE Enc", nil),
+        ("vae_enc.conv1x1",        "VAE Enc", nil),
+        ("vae_enc.groupnorm_silu", "VAE Enc", nil),
+        ("vae_enc.mid_attn",       "VAE Enc", nil),
+        ("vae_dec.io_rgb",         "VAE Dec", nil),
+        ("vae_dec.conv3x3",        "VAE Dec", nil),
+        ("vae_dec.conv1x1",        "VAE Dec", nil),
+        ("vae_dec.groupnorm_silu", "VAE Dec", nil),
+        ("vae_dec.mid_attn",       "VAE Dec", nil),
+        ("vae_dec.upsample_strip", "VAE Dec", nil),
+        ("tiling.bicubic",         "Tiling",  nil),
+        ("tiling.hann_blend",      "Tiling",  nil),
+        ("tiling.row_finalize",    "Tiling",  nil),
+    ]
+
+    private static func thermalStateName(_ state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private static func decodeProfile(_ raw: UpcelloKernelProfileReport) -> EngineKernelProfile {
+        let count = Int(UPCELLO_PROFILE_BUCKET_COUNT)
+        var gpuMs = [Double](repeating: 0, count: count)
+        var counts = [UInt32](repeating: 0, count: count)
+        withUnsafePointer(to: raw.bucketGpuMilliseconds) { ptr in
+            unsafe ptr.withMemoryRebound(to: Double.self, capacity: count) { p in
+                for i in 0..<count {
+                    unsafe gpuMs[i] = p[i]
+                }
+            }
+        }
+        withUnsafePointer(to: raw.bucketDispatchCount) { ptr in
+            unsafe ptr.withMemoryRebound(to: UInt32.self, capacity: count) { p in
+                for i in 0..<count {
+                    unsafe counts[i] = p[i]
+                }
+            }
+        }
+
+        let denom = max(1e-6, raw.totalGpuMilliseconds)
+        var buckets: [KernelProfileBucket] = []
+        buckets.reserveCapacity(count)
+        for i in 0..<min(count, profileBucketMeta.count) {
+            let dispatches = Int(counts[i])
+            let ms = gpuMs[i]
+            guard dispatches > 0 || ms > 0 else { continue }
+            let meta = profileBucketMeta[i]
+            let gflops: Double? = meta.gflopsPerDispatch.map { $0 * Double(dispatches) }
+            let tflops: Double? = (gflops != nil && ms > 1e-4) ? (gflops! / ms) : nil
+            buckets.append(KernelProfileBucket(
+                id: meta.id,
+                stage: meta.stage,
+                gpuMilliseconds: ms,
+                dispatchCount: dispatches,
+                sharePercent: (ms / denom) * 100.0,
+                estimatedGFLOPs: gflops,
+                effectiveTFLOPS: tflops
+            ))
+        }
+        buckets.sort { $0.gpuMilliseconds > $1.gpuMilliseconds }
+
+        let mib = 1024.0 * 1024.0
+        return EngineKernelProfile(
+            profilingEnabled: raw.profilingEnabled,
+            counterHeapUsed: raw.counterHeapUsed,
+            commandBufferCount: Int(raw.commandBufferCount),
+            totalGpuMilliseconds: raw.totalGpuMilliseconds,
+            totalWallMilliseconds: raw.totalWallMilliseconds,
+            peakFootprintMiB: Double(raw.peakFootprintBytes) / mib,
+            metalAllocatedMiB: Double(raw.metalAllocatedBytes) / mib,
+            thermalState: thermalStateName(ProcessInfo.processInfo.thermalState),
+            buckets: buckets
         )
     }
 

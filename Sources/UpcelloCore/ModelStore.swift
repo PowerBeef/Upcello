@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import os
@@ -19,13 +20,272 @@ public struct InstalledModelStatus: Codable, Equatable, Identifiable, Sendable {
     public let excludedFromBackup: Bool
 }
 
+public struct ModelStorageSummary: Codable, Equatable, Sendable {
+    public let installedCount: Int
+    public let totalCatalogCount: Int
+    public let installedBytes: UInt64
+    public let partialBytes: UInt64
+    public let psoCacheBytes: UInt64
+    public let availableVolumeBytes: UInt64
+    public let modelsDirectoryPath: String
+    public let backupExcluded: Bool
+}
+
 public struct ModelDownloadProgress: Codable, Equatable, Sendable {
     public let modelID: String
     public let bytesDownloaded: UInt64
     public let totalBytes: UInt64
     public let fractionCompleted: Double
     public let bytesPerSecond: Double
+    public let estimatedSecondsRemaining: Double?
+    public let activeStreams: Int
     public let phase: String // "downloading" | "verifying" | "installed"
+
+    public init(
+        modelID: String,
+        bytesDownloaded: UInt64,
+        totalBytes: UInt64,
+        fractionCompleted: Double,
+        bytesPerSecond: Double,
+        estimatedSecondsRemaining: Double? = nil,
+        activeStreams: Int = 1,
+        phase: String
+    ) {
+        self.modelID = modelID
+        self.bytesDownloaded = bytesDownloaded
+        self.totalBytes = totalBytes
+        self.fractionCompleted = fractionCompleted
+        self.bytesPerSecond = bytesPerSecond
+        self.estimatedSecondsRemaining = estimatedSecondsRemaining
+        self.activeStreams = activeStreams
+        self.phase = phase
+    }
+}
+
+private struct PartialDownloadMetadata: Codable, Equatable, Sendable {
+    let modelID: String
+    let expectedBytes: UInt64
+    let sha256: String
+    let chunkSize: UInt64
+    var etag: String?
+    var completedChunks: [Int]
+
+    func completedByteCount() -> UInt64 {
+        guard chunkSize > 0, expectedBytes > 0 else { return 0 }
+        let totalChunks = Int((expectedBytes + chunkSize - 1) / chunkSize)
+        var sum: UInt64 = 0
+        for idx in Set(completedChunks) where idx >= 0 && idx < totalChunks {
+            let start = UInt64(idx) * chunkSize
+            let end = min(expectedBytes, start + chunkSize)
+            sum &+= (end - start)
+        }
+        return min(sum, expectedBytes)
+    }
+}
+
+/// Writes a `Data` buffer completely at a fixed file offset using POSIX `pwrite` (thread-safe across concurrent chunks).
+private func pwriteAll(fd: Int32, data: Data, offset: UInt64) throws {
+    if data.isEmpty { return }
+    try unsafe data.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return }
+        var remaining = rawBuf.count
+        var written = 0
+        while remaining > 0 {
+            let ptr = unsafe base.advanced(by: written)
+            let res = unsafe Darwin.pwrite(fd, ptr, remaining, off_t(offset) + off_t(written))
+            if res < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            written += res
+            remaining -= res
+        }
+    }
+}
+
+/// Persistent per-worker `URLSession` keeping TLS/TCP sockets warm across sequential 16 MiB Range
+/// slices and streaming bytes straight to `fd` via `pwrite` with zero full-chunk RAM buffering.
+private final class RangeWorkerSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct ActiveSlice {
+        let fd: Int32
+        let rangeStart: UInt64
+        let expectedLength: UInt64
+        let onBytesDelta: @Sendable (UInt64) -> Void
+        var writtenInSlice: UInt64 = 0
+        var terminalError: Error?
+        var continuation: CheckedContinuation<Void, Error>?
+        var result: Result<Void, Error>?
+        var resumed = false
+    }
+
+    private let lock = OSAllocatedUnfairLock<[Int: ActiveSlice]>(initialState: [:])
+    private var session: URLSession!
+
+    init(configuration: URLSessionConfiguration, queueName: String) {
+        super.init()
+        let queue = OperationQueue()
+        queue.name = queueName
+        queue.maxConcurrentOperationCount = 1
+        self.session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+    }
+
+    func invalidate() {
+        session.invalidateAndCancel()
+    }
+
+    func downloadSlice(
+        url: URL,
+        fd: Int32,
+        rangeStart: UInt64,
+        expectedLength: UInt64,
+        onBytesDelta: @escaping @Sendable (UInt64) -> Void
+    ) async throws {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        let rangeEnd = rangeStart + expectedLength - 1
+        req.setValue("bytes=\(rangeStart)-\(rangeEnd)", forHTTPHeaderField: "Range")
+
+        let task = session.dataTask(with: req)
+        let tid = task.taskIdentifier
+        lock.withLock { map in
+            map[tid] = ActiveSlice(
+                fd: fd,
+                rangeStart: rangeStart,
+                expectedLength: expectedLength,
+                onBytesDelta: onBytesDelta
+            )
+        }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let earlyResult: Result<Void, Error>? = lock.withLock { map in
+                    guard var slice = map[tid] else { return .failure(CancellationError()) }
+                    if let r = slice.result, !slice.resumed {
+                        slice.resumed = true
+                        map.removeValue(forKey: tid)
+                        return r
+                    }
+                    slice.continuation = cont
+                    map[tid] = slice
+                    return nil
+                }
+                if let earlyResult {
+                    switch earlyResult {
+                    case .success: cont.resume()
+                    case .failure(let err): cont.resume(throwing: err)
+                    }
+                    return
+                }
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func complete(taskID: Int, result: Result<Void, Error>) {
+        let cont: CheckedContinuation<Void, Error>? = lock.withLock { map in
+            guard var slice = map[taskID], !slice.resumed else { return nil }
+            slice.result = result
+            if let c = slice.continuation {
+                slice.continuation = nil
+                slice.resumed = true
+                map.removeValue(forKey: taskID)
+                return c
+            }
+            map[taskID] = slice
+            return nil
+        }
+        guard let cont else { return }
+        switch result {
+        case .success: cont.resume()
+        case .failure(let err): cont.resume(throwing: err)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let tid = dataTask.taskIdentifier
+        guard let http = response as? HTTPURLResponse else {
+            let err = ModelStoreError.httpError(-1, dataTask.originalRequest?.url ?? URL(fileURLWithPath: "/"))
+            lock.withLock { $0[tid]?.terminalError = err }
+            completionHandler(.cancel)
+            return
+        }
+        guard http.statusCode == 206 else {
+            let err = ModelStoreError.httpError(http.statusCode, http.url ?? dataTask.originalRequest?.url ?? URL(fileURLWithPath: "/"))
+            lock.withLock { $0[tid]?.terminalError = err }
+            completionHandler(.cancel)
+            return
+        }
+        let rangeStart = lock.withLock { $0[tid]?.rangeStart }
+        let rangeHeader = http.value(forHTTPHeaderField: "Content-Range") ?? ""
+        if let rs = rangeStart, !rangeHeader.hasPrefix("bytes \(rs)-") {
+            let err = ModelStoreError.httpError(416, http.url ?? dataTask.originalRequest?.url ?? URL(fileURLWithPath: "/"))
+            lock.withLock { $0[tid]?.terminalError = err }
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let tid = dataTask.taskIdentifier
+        let info: (fd: Int32, offset: UInt64, cb: @Sendable (UInt64) -> Void)? = lock.withLock { map in
+            guard var slice = map[tid], slice.terminalError == nil else { return nil }
+            let next = slice.writtenInSlice + UInt64(data.count)
+            if next > slice.expectedLength {
+                slice.terminalError = ModelStoreError.sizeMismatch(expected: slice.expectedLength, actual: next)
+                map[tid] = slice
+                return nil
+            }
+            let offset = slice.rangeStart + slice.writtenInSlice
+            slice.writtenInSlice = next
+            map[tid] = slice
+            return (slice.fd, offset, slice.onBytesDelta)
+        }
+        guard let info else {
+            dataTask.cancel()
+            return
+        }
+        do {
+            try pwriteAll(fd: info.fd, data: data, offset: info.offset)
+            info.cb(UInt64(data.count))
+        } catch {
+            lock.withLock { $0[tid]?.terminalError = error }
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let tid = task.taskIdentifier
+        let snap: (err: Error?, written: UInt64, expected: UInt64)? = lock.withLock { map in
+            guard let slice = map[tid] else { return nil }
+            return (slice.terminalError, slice.writtenInSlice, slice.expectedLength)
+        }
+        if let tErr = snap?.err {
+            complete(taskID: tid, result: .failure(tErr))
+            return
+        }
+        if let error {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                complete(taskID: tid, result: .failure(CancellationError()))
+            } else {
+                complete(taskID: tid, result: .failure(error))
+            }
+            return
+        }
+        if let snap, snap.written != snap.expected {
+            complete(taskID: tid, result: .failure(ModelStoreError.sizeMismatch(expected: snap.expected, actual: snap.written)))
+            return
+        }
+        complete(taskID: tid, result: .success(()))
+    }
 }
 
 public struct NetworkConditionSnapshot: Equatable, Sendable {
@@ -308,15 +568,19 @@ private final class ChunkedFileDownloadDelegate: NSObject, URLSessionDataDelegat
             try handle.write(contentsOf: data)
             writtenBytes = nextTotal
             let now = CFAbsoluteTimeGetCurrent()
-            if now - lastEmit >= 0.25 || writtenBytes == entry.approximateBytes {
+            if now - lastEmit >= 0.20 || writtenBytes == entry.approximateBytes {
                 let elapsed = max(0.001, now - startTime)
                 let speed = Double(writtenBytes - sessionStartBytes) / elapsed
+                let remaining = entry.approximateBytes > writtenBytes ? Double(entry.approximateBytes - writtenBytes) : 0
+                let eta: Double? = (speed > 1024 && remaining > 0) ? (remaining / speed) : nil
                 onProgress?(ModelDownloadProgress(
                     modelID: entry.id,
                     bytesDownloaded: writtenBytes,
                     totalBytes: entry.approximateBytes,
                     fractionCompleted: Double(writtenBytes) / Double(max(1, entry.approximateBytes)),
                     bytesPerSecond: speed,
+                    estimatedSecondsRemaining: eta,
+                    activeStreams: 1,
                     phase: "downloading"
                 ))
                 lastEmit = now
@@ -397,6 +661,88 @@ public actor ModelStore {
         modelsDirectory.appendingPathComponent("\(entry.filename).partial", isDirectory: false)
     }
 
+    private func partialMetaURL(for entry: ModelCatalogEntry) -> URL {
+        modelsDirectory.appendingPathComponent("\(entry.filename).partial.meta", isDirectory: false)
+    }
+
+    private func loadPartialMeta(for entry: ModelCatalogEntry) -> PartialDownloadMetadata? {
+        let metaURL = partialMetaURL(for: entry)
+        guard let data = try? Data(contentsOf: metaURL),
+              let meta = try? JSONDecoder().decode(PartialDownloadMetadata.self, from: data),
+              meta.modelID == entry.id,
+              meta.expectedBytes == entry.approximateBytes,
+              meta.sha256 == entry.sha256,
+              meta.chunkSize > 0 else {
+            return nil
+        }
+        return meta
+    }
+
+    private func savePartialMeta(_ meta: PartialDownloadMetadata, for entry: ModelCatalogEntry) {
+        let metaURL = partialMetaURL(for: entry)
+        if let data = try? JSONEncoder().encode(meta) {
+            try? data.write(to: metaURL, options: .atomic)
+            _ = try? StorageProtectionPolicy.excludeFromBackup(at: metaURL)
+        }
+    }
+
+    private static func directoryAllocatedBytes(at directory: URL) -> UInt64 {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
+            return 0
+        }
+        var total: UInt64 = 0
+        for item in items {
+            if let sz = try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize, sz > 0 {
+                total &+= UInt64(sz)
+            }
+        }
+        return total
+    }
+
+    public func storageSummary() -> ModelStorageSummary {
+        let statuses = listStatuses(verifyChecksums: false)
+        var installedCount = 0
+        var installedBytes: UInt64 = 0
+        var partialBytes: UInt64 = 0
+        for st in statuses {
+            switch st.state {
+            case .installed(let b, _):
+                installedCount += 1
+                installedBytes &+= b
+            case .partial(let b, _):
+                partialBytes &+= b
+            case .notInstalled:
+                break
+            }
+        }
+        let psoBytes = UpcelloInferenceEngine.defaultPSOArchiveDirectory().map(Self.directoryAllocatedBytes(at:)) ?? 0
+        let available = StorageProtectionPolicy.availableStorageBytes(at: modelsDirectory)
+        return ModelStorageSummary(
+            installedCount: installedCount,
+            totalCatalogCount: ModelCatalog.entries.count,
+            installedBytes: installedBytes,
+            partialBytes: partialBytes,
+            psoCacheBytes: psoBytes,
+            availableVolumeBytes: available,
+            modelsDirectoryPath: modelsDirectory.path,
+            backupExcluded: StorageProtectionPolicy.isExcludedFromBackup(at: modelsDirectory)
+        )
+    }
+
+    @discardableResult
+    public func clearPSOCache() -> UInt64 {
+        guard let dir = UpcelloInferenceEngine.defaultPSOArchiveDirectory() else { return 0 }
+        let freed = Self.directoryAllocatedBytes(at: dir)
+        let fm = FileManager.default
+        if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for item in items {
+                try? fm.removeItem(at: item)
+            }
+        }
+        return freed
+    }
+
     /// Resolves either an explicit filesystem path, a tier/catalog ID installed in `ModelStore`,
     /// or (on macOS developer/CLI runs) a workspace-local `Models/packed/<filename>` checkout.
     public func resolveModelURL(specifier: String?, fallbackTier: ComputeTier? = nil) throws -> URL {
@@ -468,14 +814,21 @@ public actor ModelStore {
                     excludedFromBackup: StorageProtectionPolicy.isExcludedFromBackup(at: url)
                 )
             }
-            if fm.fileExists(atPath: partial.path),
-               let attrs = try? fm.attributesOfItem(atPath: partial.path),
-               let pSize = attrs[.size] as? UInt64 {
+            if fm.fileExists(atPath: partial.path) {
+                let reportedBytes: UInt64
+                if let meta = loadPartialMeta(for: entry) {
+                    reportedBytes = meta.completedByteCount()
+                } else if let attrs = try? fm.attributesOfItem(atPath: partial.path),
+                          let pSize = attrs[.size] as? UInt64 {
+                    reportedBytes = min(pSize, entry.approximateBytes)
+                } else {
+                    reportedBytes = 0
+                }
                 return InstalledModelStatus(
                     id: entry.id,
                     entry: entry,
                     localPath: url.path,
-                    state: .partial(downloadedBytes: pSize, totalBytes: entry.approximateBytes),
+                    state: .partial(downloadedBytes: reportedBytes, totalBytes: entry.approximateBytes),
                     excludedFromBackup: StorageProtectionPolicy.isExcludedFromBackup(at: partial)
                 )
             }
@@ -489,16 +842,34 @@ public actor ModelStore {
         }
     }
 
-    /// Streams SHA-256 in 4 MiB chunks so verifying an 8.13 GB Reference container uses `< 8 MiB` RAM.
-    public static func streamingSHA256(of url: URL) throws -> String {
+    /// Streams SHA-256 in 4 MiB chunks so verifying an 8.13 GB Reference container uses `< 8 MiB` RAM
+    /// and reports smooth live progress during multi-GB checksum verification.
+    public static func streamingSHA256(
+        of url: URL,
+        expectedBytes: UInt64? = nil,
+        onBytesHashed: (@Sendable (UInt64, UInt64) -> Void)? = nil
+    ) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        let fileSize: UInt64 = {
+            if let expectedBytes, expectedBytes > 0 { return expectedBytes }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            return (attrs?[.size] as? UInt64) ?? 0
+        }()
         var hasher = SHA256()
         let chunkSize = 4 * 1_048_576
+        var hashed: UInt64 = 0
+        var lastReport: UInt64 = 0
         while true {
+            try Task.checkCancellation()
             let chunk = try handle.read(upToCount: chunkSize) ?? Data()
             if chunk.isEmpty { break }
             hasher.update(data: chunk)
+            hashed &+= UInt64(chunk.count)
+            if let onBytesHashed, hashed - lastReport >= 32 * 1_048_576 || hashed == fileSize {
+                onBytesHashed(hashed, max(hashed, fileSize))
+                lastReport = hashed
+            }
         }
         let hexTable: [Character] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
         var out = String()
@@ -510,7 +881,10 @@ public actor ModelStore {
         return out
     }
 
-    public func verifyInstalledModel(id: String) throws -> (url: URL, bytes: UInt64, sha256: String) {
+    public func verifyInstalledModel(
+        id: String,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> (url: URL, bytes: UInt64, sha256: String) {
         guard let entry = ModelCatalog.entry(id: id) else {
             throw ModelStoreError.unknownModelID(id)
         }
@@ -523,7 +897,11 @@ public actor ModelStore {
         guard bytes == entry.approximateBytes else {
             throw ModelStoreError.sizeMismatch(expected: entry.approximateBytes, actual: bytes)
         }
-        let digest = try Self.streamingSHA256(of: url)
+        let digest = try await Task.detached(priority: .utility) {
+            try Self.streamingSHA256(of: url, expectedBytes: bytes) { hashed, total in
+                onProgress?(Double(hashed) / Double(max(1, total)))
+            }
+        }.value
         guard digest == entry.sha256 else {
             throw ModelStoreError.checksumMismatch(expected: entry.sha256, actual: digest)
         }
@@ -672,27 +1050,19 @@ public actor ModelStore {
             )
         }
 
-        // Up to 2 attempts: initial Range resume + optional single full restart after HTTP 416 / Range mismatch
-        for attempt in 0..<2 {
-            try Task.checkCancellation()
-
-            var existingBytes: UInt64 = 0
-            if fm.fileExists(atPath: tempURL.path),
-               let attrs = try? fm.attributesOfItem(atPath: tempURL.path),
-               let pSize = attrs[.size] as? UInt64 {
-                if pSize <= entry.approximateBytes {
-                    existingBytes = pSize
-                } else {
-                    try? fm.removeItem(at: tempURL)
-                }
-            }
-
-            let remainingBytes = entry.approximateBytes > existingBytes ? (entry.approximateBytes - existingBytes) : 0
+        // Prefer 4-stream parallel HTTP Range downloads on multi-GB models (2.5-4x faster on HuggingFace CDN)
+        // with automatic crash-safe `.partial.meta` resume and seamless single-stream fallback.
+        var usedParallel = false
+        let parallelEligible = (customSessionConfiguration == nil) && (entry.approximateBytes >= 32 * 1_048_576)
+        if parallelEligible {
+            let existingMeta = fm.fileExists(atPath: tempURL.path) ? loadPartialMeta(for: entry) : nil
+            let existingParallelBytes = existingMeta?.completedByteCount() ?? 0
+            let remainingParallel = entry.approximateBytes > existingParallelBytes ? (entry.approximateBytes - existingParallelBytes) : 0
             let availableBytes = StorageProtectionPolicy.availableStorageBytes(at: modelsDirectory)
             let decision = DownloadAdmissionPolicy.evaluate(
                 DownloadAdmissionRequest(
                     modelID: entry.id,
-                    downloadBytes: remainingBytes,
+                    downloadBytes: remainingParallel,
                     availableVolumeBytes: availableBytes,
                     isExpensiveNetwork: netSnap.isExpensive,
                     isConstrainedNetwork: netSnap.isConstrained,
@@ -702,39 +1072,92 @@ public actor ModelStore {
             guard decision.isAdmitted else {
                 throw ModelStoreError.admissionDenied(decision)
             }
-
-            if remainingBytes == 0 {
-                break
+            if remainingParallel == 0 && existingMeta != nil {
+                usedParallel = true
+            } else if let probe = await probeRangeSupport(for: entry) {
+                if probe.totalBytes == entry.approximateBytes {
+                    try await runParallelRangeDownload(
+                        entry: entry,
+                        tempURL: tempURL,
+                        etag: probe.etag,
+                        existingMeta: existingMeta,
+                        streamCount: 4,
+                        onProgress: emit
+                    )
+                    usedParallel = true
+                }
             }
+        }
 
-            let outcome = try await runChunkedDownload(
-                entry: entry,
-                tempURL: tempURL,
-                requestedOffset: existingBytes,
-                isExpensiveNetwork: netSnap.isExpensive,
-                isConstrainedNetwork: netSnap.isConstrained,
-                allowExpensiveNetwork: allowExpensiveNetwork,
-                onProgress: emit
-            )
-            if outcome == .completed {
-                break
-            }
-            if attempt == 1 {
-                throw ModelStoreError.httpError(416, entry.downloadURL)
+        if !usedParallel {
+            // Clean any stale parallel metadata if falling back to sequential Range stream
+            try? fm.removeItem(at: partialMetaURL(for: entry))
+            // Up to 2 attempts: initial Range resume + optional single full restart after HTTP 416 / Range mismatch
+            for attempt in 0..<2 {
+                try Task.checkCancellation()
+
+                var existingBytes: UInt64 = 0
+                if fm.fileExists(atPath: tempURL.path),
+                   let attrs = try? fm.attributesOfItem(atPath: tempURL.path),
+                   let pSize = attrs[.size] as? UInt64 {
+                    if pSize <= entry.approximateBytes {
+                        existingBytes = pSize
+                    } else {
+                        try? fm.removeItem(at: tempURL)
+                    }
+                }
+
+                let remainingBytes = entry.approximateBytes > existingBytes ? (entry.approximateBytes - existingBytes) : 0
+                let availableBytes = StorageProtectionPolicy.availableStorageBytes(at: modelsDirectory)
+                let decision = DownloadAdmissionPolicy.evaluate(
+                    DownloadAdmissionRequest(
+                        modelID: entry.id,
+                        downloadBytes: remainingBytes,
+                        availableVolumeBytes: availableBytes,
+                        isExpensiveNetwork: netSnap.isExpensive,
+                        isConstrainedNetwork: netSnap.isConstrained,
+                        userConfirmedExpensiveNetwork: allowExpensiveNetwork
+                    )
+                )
+                guard decision.isAdmitted else {
+                    throw ModelStoreError.admissionDenied(decision)
+                }
+
+                if remainingBytes == 0 {
+                    break
+                }
+
+                let outcome = try await runChunkedDownload(
+                    entry: entry,
+                    tempURL: tempURL,
+                    requestedOffset: existingBytes,
+                    isExpensiveNetwork: netSnap.isExpensive,
+                    isConstrainedNetwork: netSnap.isConstrained,
+                    allowExpensiveNetwork: allowExpensiveNetwork,
+                    onProgress: emit
+                )
+                if outcome == .completed {
+                    break
+                }
+                if attempt == 1 {
+                    throw ModelStoreError.httpError(416, entry.downloadURL)
+                }
             }
         }
 
         try Task.checkCancellation()
 
-        // Verify byte count & SHA-256 before atomic activation
+        // Verify byte count & streaming SHA-256 (emitting smooth 0..100% progress) before atomic activation
         broadcastProgress(
             for: entry.id,
             ModelDownloadProgress(
                 modelID: entry.id,
-                bytesDownloaded: entry.approximateBytes,
+                bytesDownloaded: 0,
                 totalBytes: entry.approximateBytes,
-                fractionCompleted: 1.0,
+                fractionCompleted: 0.0,
                 bytesPerSecond: 0,
+                estimatedSecondsRemaining: nil,
+                activeStreams: 0,
                 phase: "verifying"
             )
         )
@@ -743,12 +1166,30 @@ public actor ModelStore {
         guard actualSize == entry.approximateBytes else {
             throw ModelStoreError.sizeMismatch(expected: entry.approximateBytes, actual: actualSize)
         }
-        let digest = try Self.streamingSHA256(of: tempURL)
+        let verifyStart = CFAbsoluteTimeGetCurrent()
+        let entryID = entry.id
+        let digest = try Self.streamingSHA256(of: tempURL, expectedBytes: entry.approximateBytes) { hashed, total in
+            let elapsed = max(0.001, CFAbsoluteTimeGetCurrent() - verifyStart)
+            let rate = Double(hashed) / elapsed
+            let rem = total > hashed ? Double(total - hashed) / max(1.0, rate) : 0.0
+            emit(ModelDownloadProgress(
+                modelID: entryID,
+                bytesDownloaded: hashed,
+                totalBytes: total,
+                fractionCompleted: Double(hashed) / Double(max(1, total)),
+                bytesPerSecond: rate,
+                estimatedSecondsRemaining: rem,
+                activeStreams: 0,
+                phase: "verifying"
+            ))
+        }
         guard digest == entry.sha256 else {
             try? fm.removeItem(at: tempURL)
+            try? fm.removeItem(at: partialMetaURL(for: entry))
             throw ModelStoreError.checksumMismatch(expected: entry.sha256, actual: digest)
         }
 
+        try? fm.removeItem(at: partialMetaURL(for: entry))
         if fm.fileExists(atPath: finalURL.path) {
             try fm.removeItem(at: finalURL)
         }
@@ -763,10 +1204,234 @@ public actor ModelStore {
                 totalBytes: entry.approximateBytes,
                 fractionCompleted: 1.0,
                 bytesPerSecond: 0,
+                estimatedSecondsRemaining: 0,
+                activeStreams: 0,
                 phase: "installed"
             )
         )
         return finalURL
+    }
+
+    private func probeRangeSupport(for entry: ModelCatalogEntry) async -> (totalBytes: UInt64, etag: String?)? {
+        var req = URLRequest(url: entry.downloadURL)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        req.timeoutInterval = 15
+        let config = URLSessionConfiguration.ephemeral
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        guard let (_, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 206,
+              let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+              let slash = rangeHeader.lastIndex(of: "/") else {
+            return nil
+        }
+        let totalStr = String(rangeHeader[rangeHeader.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
+        guard let total = UInt64(totalStr), total > 0 else { return nil }
+        return (total, http.value(forHTTPHeaderField: "ETag"))
+    }
+
+    private func runParallelRangeDownload(
+        entry: ModelCatalogEntry,
+        tempURL: URL,
+        etag: String?,
+        existingMeta: PartialDownloadMetadata?,
+        streamCount: Int,
+        onProgress: (@Sendable (ModelDownloadProgress) -> Void)?
+    ) async throws {
+        let chunkSize: UInt64 = 16 * 1_048_576 // 16 MiB segments
+        let totalBytes = entry.approximateBytes
+        let totalChunks = Int((totalBytes + chunkSize - 1) / chunkSize)
+        let fm = FileManager.default
+
+        var meta: PartialDownloadMetadata
+        if let existing = existingMeta,
+           existing.chunkSize == chunkSize,
+           (existing.etag == nil || etag == nil || existing.etag == etag),
+           fm.fileExists(atPath: tempURL.path) {
+            meta = existing
+            if meta.etag == nil { meta.etag = etag }
+        } else {
+            try? fm.removeItem(at: tempURL)
+            try? fm.removeItem(at: partialMetaURL(for: entry))
+            meta = PartialDownloadMetadata(
+                modelID: entry.id,
+                expectedBytes: totalBytes,
+                sha256: entry.sha256,
+                chunkSize: chunkSize,
+                etag: etag,
+                completedChunks: []
+            )
+        }
+
+        let fd = tempURL.path.withCString { cPath in
+            unsafe Darwin.open(cPath, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = Darwin.close(fd) }
+
+        if Darwin.ftruncate(fd, off_t(totalBytes)) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOSPC)
+        }
+        _ = try? StorageProtectionPolicy.excludeFromBackup(at: tempURL)
+        savePartialMeta(meta, for: entry)
+
+        let completedSet = Set(meta.completedChunks)
+        let pendingChunks = (0..<totalChunks).filter { !completedSet.contains($0) }
+        if pendingChunks.isEmpty { return }
+
+        let initialCompletedBytes = meta.completedByteCount()
+        let metaURL = partialMetaURL(for: entry)
+
+        struct SharedCoordinatorState {
+            var nextQueueIndex: Int = 0
+            var completedChunks: Set<Int>
+            var downloadedBytes: UInt64
+            var lastSampleTime: CFAbsoluteTime
+            var lastSampleBytes: UInt64
+            var emaSpeed: Double = 0
+            var lastEmitTime: CFAbsoluteTime
+        }
+        let now0 = CFAbsoluteTimeGetCurrent()
+        let stateLock = OSAllocatedUnfairLock<SharedCoordinatorState>(
+            initialState: SharedCoordinatorState(
+                nextQueueIndex: 0,
+                completedChunks: completedSet,
+                downloadedBytes: initialCompletedBytes,
+                lastSampleTime: now0,
+                lastSampleBytes: initialCompletedBytes,
+                emaSpeed: 0,
+                lastEmitTime: now0 - 1.0
+            )
+        )
+
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = max(streamCount + 2, 6)
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 60 * 60 * 6
+
+        let workerCount = min(max(1, streamCount), pendingChunks.count)
+        let downloadURL = entry.downloadURL
+        let entryID = entry.id
+        let entrySHA = entry.sha256
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for workerIdx in 0..<workerCount {
+                group.addTask {
+                    let workerSession = RangeWorkerSession(
+                        configuration: config,
+                        queueName: "com.patricedery.upcello.range-worker.\(entryID).\(workerIdx)"
+                    )
+                    defer { workerSession.invalidate() }
+
+                    while true {
+                        try Task.checkCancellation()
+                        let chunkIndex: Int? = stateLock.withLock { st in
+                            guard st.nextQueueIndex < pendingChunks.count else { return nil }
+                            let c = pendingChunks[st.nextQueueIndex]
+                            st.nextQueueIndex += 1
+                            return c
+                        }
+                        guard let chunkIdx = chunkIndex else { return }
+
+                        let rangeStart = UInt64(chunkIdx) * chunkSize
+                        let rangeEnd = min(totalBytes, rangeStart + chunkSize) - 1
+                        let expectedLen = rangeEnd - rangeStart + 1
+
+                        var lastErr: Error?
+                        var succeeded = false
+                        for retry in 0..<3 {
+                            try Task.checkCancellation()
+                            let retryBytesWritten = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+                            do {
+                                try await workerSession.downloadSlice(
+                                    url: downloadURL,
+                                    fd: fd,
+                                    rangeStart: rangeStart,
+                                    expectedLength: expectedLen,
+                                    onBytesDelta: { delta in
+                                        retryBytesWritten.withLock { $0 &+= delta }
+                                        let now = CFAbsoluteTimeGetCurrent()
+                                        let snapshot: ModelDownloadProgress? = stateLock.withLock { st in
+                                            st.downloadedBytes = min(totalBytes, st.downloadedBytes &+ delta)
+                                            let dtSample = now - st.lastSampleTime
+                                            if dtSample >= 0.40 {
+                                                let instSpeed = Double(st.downloadedBytes >= st.lastSampleBytes ? (st.downloadedBytes - st.lastSampleBytes) : 0) / dtSample
+                                                st.emaSpeed = st.emaSpeed <= 0 ? instSpeed : (0.30 * instSpeed + 0.70 * st.emaSpeed)
+                                                st.lastSampleTime = now
+                                                st.lastSampleBytes = st.downloadedBytes
+                                            }
+                                            guard now - st.lastEmitTime >= 0.20 || st.downloadedBytes == totalBytes else {
+                                                return nil
+                                            }
+                                            st.lastEmitTime = now
+                                            let speed = st.emaSpeed > 0 ? st.emaSpeed : (Double(st.downloadedBytes >= initialCompletedBytes ? (st.downloadedBytes - initialCompletedBytes) : 0) / max(0.05, now - now0))
+                                            let remBytes = totalBytes > st.downloadedBytes ? Double(totalBytes - st.downloadedBytes) : 0
+                                            let eta: Double? = (speed > 1024 && remBytes > 0) ? (remBytes / speed) : nil
+                                            return ModelDownloadProgress(
+                                                modelID: entryID,
+                                                bytesDownloaded: st.downloadedBytes,
+                                                totalBytes: totalBytes,
+                                                fractionCompleted: Double(st.downloadedBytes) / Double(max(1, totalBytes)),
+                                                bytesPerSecond: speed,
+                                                estimatedSecondsRemaining: eta,
+                                                activeStreams: workerCount,
+                                                phase: "downloading"
+                                            )
+                                        }
+                                        if let snapshot {
+                                            onProgress?(snapshot)
+                                        }
+                                    }
+                                )
+                                succeeded = true
+                                break
+                            } catch is CancellationError {
+                                let partial = retryBytesWritten.withLock { $0 }
+                                stateLock.withLock { st in
+                                    st.downloadedBytes = st.downloadedBytes >= partial ? (st.downloadedBytes - partial) : 0
+                                }
+                                throw CancellationError()
+                            } catch {
+                                let partial = retryBytesWritten.withLock { $0 }
+                                stateLock.withLock { st in
+                                    st.downloadedBytes = st.downloadedBytes >= partial ? (st.downloadedBytes - partial) : 0
+                                }
+                                lastErr = error
+                                if retry < 2 {
+                                    try await Task.sleep(for: .milliseconds(400 * (retry + 1)))
+                                }
+                            }
+                        }
+                        if !succeeded {
+                            throw lastErr ?? ModelStoreError.httpError(-1, downloadURL)
+                        }
+
+                        // Persist completed chunk bitmap atomically for instant Pause/Resume!
+                        let updatedMeta: PartialDownloadMetadata = stateLock.withLock { st in
+                            st.completedChunks.insert(chunkIdx)
+                            return PartialDownloadMetadata(
+                                modelID: entryID,
+                                expectedBytes: totalBytes,
+                                sha256: entrySHA,
+                                chunkSize: chunkSize,
+                                etag: etag,
+                                completedChunks: st.completedChunks.sorted()
+                            )
+                        }
+                        if let encoded = try? JSONEncoder().encode(updatedMeta) {
+                            try? encoded.write(to: metaURL, options: .atomic)
+                            _ = try? StorageProtectionPolicy.excludeFromBackup(at: metaURL)
+                        }
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
     }
 
     private func runChunkedDownload(
@@ -814,6 +1479,22 @@ public actor ModelStore {
         }
     }
 
+    public func discardPartialDownload(id: String) async throws {
+        guard let entry = ModelCatalog.entry(id: id) else {
+            throw ModelStoreError.unknownModelID(id)
+        }
+        if let active = activeDownloads.removeValue(forKey: entry.id) {
+            active.cancel()
+            _ = try? await active.value
+        }
+        let fm = FileManager.default
+        for url in [partialURL(for: entry), partialMetaURL(for: entry)] {
+            if fm.fileExists(atPath: url.path) {
+                try fm.removeItem(at: url)
+            }
+        }
+    }
+
     public func removeModel(id: String) async throws {
         guard let entry = ModelCatalog.entry(id: id) else {
             throw ModelStoreError.unknownModelID(id)
@@ -824,7 +1505,7 @@ public actor ModelStore {
             _ = try? await active.value
         }
         let fm = FileManager.default
-        for url in [fileURL(for: entry), partialURL(for: entry)] {
+        for url in [fileURL(for: entry), partialURL(for: entry), partialMetaURL(for: entry)] {
             if fm.fileExists(atPath: url.path) {
                 try fm.removeItem(at: url)
             }

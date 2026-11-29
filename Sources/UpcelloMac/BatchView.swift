@@ -12,65 +12,21 @@ struct BatchView: View {
 
     var body: some View {
         ZStack {
-            AmbientBackdrop(accent: UpcelloTheme.Brand.gold, intensity: .whisper)
+            UpcelloModeBackdrop(accent: UpcelloTheme.Brand.gold, intensity: .whisper, column: .detail)
 
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 16) {
                 headerBar
+                configCard
 
-                // Batch configuration bar
-                HStack(spacing: 16) {
-                    ScaleCapsuleSelector(selection: $store.scale, isDisabled: store.isRunningBatch)
-
-                    CreativityDetentDial(creativity: $store.creativity, isDisabled: store.isRunningBatch)
-                        .frame(width: 220)
-
-                    Spacer(minLength: 8)
-
-                    VStack(alignment: .trailing, spacing: 3) {
-                        Text("Format")
-                            .font(UpcelloTheme.Typography.micro)
-                            .foregroundStyle(UpcelloTheme.Text.tertiary)
-                        Picker("Batch Format", selection: $store.batchFormatOverride) {
-                            Text("Auto (Preserve / PNG)").tag(UpcelloImageFormat?.none)
-                            Text("PNG").tag(UpcelloImageFormat?.some(.png))
-                            Text("HEIC").tag(UpcelloImageFormat?.some(.heic))
-                            Text("JPEG").tag(UpcelloImageFormat?.some(.jpeg))
-                            Text("TIFF").tag(UpcelloImageFormat?.some(.tiff))
-                        }
-                        .labelsHidden()
-                        .frame(width: 155)
-                        .disabled(store.isRunningBatch)
-                    }
-
-                    VStack(alignment: .trailing, spacing: 3) {
-                        Text("Output Folder")
-                            .font(UpcelloTheme.Typography.micro)
-                            .foregroundStyle(UpcelloTheme.Text.tertiary)
-                        Button {
-                            store.presentBatchOutputDirectoryPanel()
-                        } label: {
-                            Text(store.batchOutputDirectory?.lastPathComponent ?? "Auto (Upcello-Upscaled)")
-                                .font(UpcelloTheme.Typography.subheadMedium)
-                                .foregroundStyle(UpcelloTheme.Text.primary)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(store.isRunningBatch)
-                    }
-                }
-                .padding(16)
-                .upcelloGatedGlass(cornerRadius: UpcelloTheme.Radius.card)
-
-                // Filmstrip queue list
                 if store.batchInputs.isEmpty {
                     emptyQueueDropWell
                 } else {
                     queueList
                 }
 
-                // Live Watch Folder section
                 watchFolderPanel
             }
-            .padding(24)
+            .padding(22)
         }
         .dropDestination(for: URL.self) { items, _ in
             guard !store.isRunningBatch, !items.isEmpty else { return false }
@@ -82,28 +38,43 @@ struct BatchView: View {
     }
 
     private var headerBar: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Batch Queue")
-                    .font(.system(size: 22, weight: .semibold, design: .rounded))
-                    .foregroundStyle(UpcelloTheme.Text.primary)
-                Text("Process entire folders sequentially under one loaded model and exclusive GPU lease.")
-                    .font(UpcelloTheme.Typography.subhead)
-                    .foregroundStyle(UpcelloTheme.Text.secondary)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 12) {
+                headerTitle
+                Spacer(minLength: 10)
+                headerButtons
             }
+            VStack(alignment: .leading, spacing: 10) {
+                headerTitle
+                headerButtons
+            }
+        }
+    }
 
-            Spacer()
+    private var headerTitle: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Batch Queue")
+                .upcelloType(.hero)
+                .foregroundStyle(UpcelloTheme.Text.primary)
+            Text("Process folders sequentially under one loaded model and exclusive Metal 4.1 GPU lease.")
+                .upcelloType(.rowMeta)
+                .foregroundStyle(UpcelloTheme.Text.secondary)
+        }
+    }
 
+    private var headerButtons: some View {
+        HStack(spacing: 8) {
             Button {
                 store.presentBatchAddPanel()
             } label: {
                 Label("Add Files…", systemImage: "plus")
-                    .font(.system(size: 13, weight: .medium))
-                    .padding(.horizontal, 14)
+                    .upcelloType(.badge)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 8)
             }
             .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.silver, prominence: .subtle))
             .disabled(store.isRunningBatch)
+            .accessibilityIdentifier("batch_addFilesButton")
 
             if !store.batchInputs.isEmpty && !store.isRunningBatch {
                 Button {
@@ -111,11 +82,12 @@ struct BatchView: View {
                     store.batchOutcomes.removeAll()
                 } label: {
                     Text("Clear")
-                        .font(.system(size: 13, weight: .medium))
-                        .padding(.horizontal, 12)
+                        .upcelloType(.badge)
+                        .padding(.horizontal, 11)
                         .padding(.vertical, 8)
                 }
                 .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.silver, prominence: .subtle))
+                .accessibilityIdentifier("batch_clearButton")
             }
 
             if store.isRunningBatch {
@@ -123,23 +95,102 @@ struct BatchView: View {
                     store.cancelInference()
                 } label: {
                     Label("Stop Batch", systemImage: "stop.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 16)
+                        .upcelloType(.buttonLabel)
+                        .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                 }
                 .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Status.critical, prominence: .primary))
+                .accessibilityIdentifier("batch_stopButton")
             } else {
                 Button {
                     store.runBatchQueue()
                 } label: {
                     Label("Run Batch (\(store.batchInputs.count))", systemImage: "play.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 16)
+                        .upcelloType(.buttonLabel)
+                        .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                 }
                 .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.gold, prominence: .primary))
                 .disabled(store.batchInputs.isEmpty || store.isAnyGPUWorkActive || !store.hasReadyModel)
+                .accessibilityIdentifier("batch_runButton")
             }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var configCard: some View {
+        ViewThatFits(in: .horizontal) {
+            // Wide single-row layout
+            HStack(spacing: 14) {
+                ScaleCapsuleSelector(selection: $store.scale, isDisabled: store.isRunningBatch)
+                CreativityDetentDial(creativity: $store.creativity, isDisabled: store.isRunningBatch)
+                    .frame(minWidth: 190, maxWidth: 230)
+                Spacer(minLength: 6)
+                batchFormatControl
+                batchOutputFolderControl
+            }
+            .padding(14)
+            .upcelloGatedGlass(cornerRadius: UpcelloTheme.Radius.card)
+
+            // Compact 2-row layout (zero clipping at 860×580)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    ScaleCapsuleSelector(selection: $store.scale, isDisabled: store.isRunningBatch)
+                    CreativityDetentDial(creativity: $store.creativity, isDisabled: store.isRunningBatch)
+                        .frame(minWidth: 170, maxWidth: .infinity)
+                }
+                Divider().overlay(UpcelloTheme.Surface.hairline)
+                HStack(spacing: 16) {
+                    batchFormatControl
+                    Spacer(minLength: 8)
+                    batchOutputFolderControl
+                }
+            }
+            .padding(14)
+            .upcelloGatedGlass(cornerRadius: UpcelloTheme.Radius.card)
+        }
+    }
+
+    private var batchFormatControl: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Format")
+                .upcelloType(.caption)
+                .foregroundStyle(UpcelloTheme.Text.tertiary)
+            Picker("Batch Format", selection: $store.batchFormatOverride) {
+                Text("Auto (Preserve / PNG)").tag(UpcelloImageFormat?.none)
+                Text("PNG").tag(UpcelloImageFormat?.some(.png))
+                Text("HEIC").tag(UpcelloImageFormat?.some(.heic))
+                Text("JPEG").tag(UpcelloImageFormat?.some(.jpeg))
+                Text("TIFF").tag(UpcelloImageFormat?.some(.tiff))
+            }
+            .labelsHidden()
+            .frame(width: 176)
+            .disabled(store.isRunningBatch)
+            .accessibilityIdentifier("batch_formatPicker")
+        }
+    }
+
+    private var batchOutputFolderControl: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Output Folder")
+                .upcelloType(.caption)
+                .foregroundStyle(UpcelloTheme.Text.tertiary)
+            Button {
+                store.presentBatchOutputDirectoryPanel()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(UpcelloTheme.Brand.gold)
+                    Text(store.batchOutputDirectory?.lastPathComponent ?? "Auto (Upcello-Upscaled)")
+                        .upcelloType(.rowTitle)
+                        .foregroundStyle(UpcelloTheme.Text.primary)
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(store.isRunningBatch)
+            .accessibilityIdentifier("batch_outputFolderButton")
         }
     }
 
@@ -149,10 +200,10 @@ struct BatchView: View {
                 .font(.system(size: 30, weight: .light))
                 .foregroundStyle(UpcelloTheme.Brand.gold)
             Text("Drop images or folders here")
-                .font(UpcelloTheme.Typography.bodyMedium)
+                .upcelloType(.rowTitle)
                 .foregroundStyle(UpcelloTheme.Text.primary)
             Text("Supports PNG, JPEG, HEIC, TIFF, and Apple ProRAW / DNG.")
-                .font(UpcelloTheme.Typography.caption)
+                .upcelloType(.rowMeta)
                 .foregroundStyle(UpcelloTheme.Text.tertiary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -164,24 +215,32 @@ struct BatchView: View {
                     style: StrokeStyle(lineWidth: isDropTargeted ? 1.8 : 0.9, dash: [6, 5])
                 )
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("batch_dropWell")
     }
 
     private var queueList: some View {
         VStack(alignment: .leading, spacing: 10) {
             if store.isRunningBatch {
-                HStack(spacing: 10) {
-                    ProgressView(value: Double(store.batchCompletedCount), total: Double(max(1, store.batchTotalCount)))
-                        .tint(UpcelloTheme.Brand.gold)
-                    Text("\(store.batchCompletedCount)/\(store.batchTotalCount)")
-                        .font(UpcelloTheme.Typography.monoMetric)
-                        .foregroundStyle(UpcelloTheme.Text.primary)
-                        .monospacedDigit()
-                    if let name = store.batchActiveItemName {
-                        Text("Processing \(name)…")
-                            .font(UpcelloTheme.Typography.caption)
-                            .foregroundStyle(UpcelloTheme.Brand.gold)
-                            .lineLimit(1)
+                VStack(spacing: 6) {
+                    HStack(spacing: 10) {
+                        if let name = store.batchActiveItemName {
+                            Text("Processing \(name)…")
+                                .upcelloType(.rowMeta)
+                                .foregroundStyle(UpcelloTheme.Brand.gold)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Text("\(store.batchCompletedCount) / \(store.batchTotalCount)")
+                            .upcelloType(.counter)
+                            .foregroundStyle(UpcelloTheme.Text.primary)
                     }
+                    UpcelloTransferProgressBar(
+                        fraction: Double(store.batchCompletedCount) / Double(max(1, store.batchTotalCount)),
+                        tint: UpcelloTheme.Brand.gold,
+                        accessibilityLabel: "Batch progress",
+                        accessibilityIdentifier: "batch_progressBar"
+                    )
                 }
             }
 
@@ -191,27 +250,28 @@ struct BatchView: View {
                         let outcome = store.batchOutcomes.first { $0.inputPath == url.path }
                         HStack(spacing: 12) {
                             Text("\(idx + 1)")
-                                .font(UpcelloTheme.Typography.monoMetric)
+                                .upcelloType(.counter)
                                 .foregroundStyle(UpcelloTheme.Text.tertiary)
                                 .frame(width: 24, alignment: .trailing)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(url.lastPathComponent)
-                                    .font(UpcelloTheme.Typography.subheadMedium)
+                                    .upcelloType(.rowTitle)
                                     .foregroundStyle(UpcelloTheme.Text.primary)
+                                    .lineLimit(1)
                                 Text(url.deletingLastPathComponent().path)
-                                    .font(UpcelloTheme.Typography.micro)
+                                    .upcelloType(.caption)
                                     .foregroundStyle(UpcelloTheme.Text.tertiary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
 
-                            Spacer()
+                            Spacer(minLength: 8)
 
                             if let outcome {
                                 if outcome.succeeded, let s = outcome.summary {
                                     Text("\(s.outputWidth)×\(s.outputHeight) · \((s.totalGpuMilliseconds / 1000.0).formatted(.number.precision(.fractionLength(1))))s")
-                                        .font(UpcelloTheme.Typography.monoMetric)
+                                        .upcelloType(.counter)
                                         .foregroundStyle(UpcelloTheme.Status.healthy)
                                     if let outPath = outcome.outputPath {
                                         Button {
@@ -225,7 +285,7 @@ struct BatchView: View {
                                     }
                                 } else {
                                     Text(outcome.error ?? "Failed")
-                                        .font(UpcelloTheme.Typography.caption)
+                                        .upcelloType(.caption)
                                         .foregroundStyle(UpcelloTheme.Status.critical)
                                         .lineLimit(1)
                                 }
@@ -255,33 +315,38 @@ struct BatchView: View {
 
     private var watchFolderPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 12) {
+                UpcelloSettingsIcon(
+                    symbol: store.isWatchingFolder ? "eye.fill" : "folder.badge.gearshape",
+                    tint: store.isWatchingFolder ? UpcelloTheme.Status.healthy : UpcelloTheme.Brand.gold
+                )
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Watch Folder")
-                        .font(UpcelloTheme.Typography.bodyMedium)
+                        .upcelloType(.rowTitle)
                         .foregroundStyle(UpcelloTheme.Text.primary)
                     Text(
-                        store.isWatchingFolder,
-                        ifTrue: "Monitoring \(store.watchFolderURL?.path ?? "") — new images upscale automatically.",
-                        ifFalse: "Automatically upscale images dropped into a designated macOS folder."
+                        store.isWatchingFolder
+                            ? "Monitoring \(store.watchFolderURL?.path ?? "") — new images upscale automatically."
+                            : "Automatically upscale images dropped into a designated macOS folder."
                     )
-                    .font(UpcelloTheme.Typography.caption)
+                    .upcelloType(.rowMeta)
                     .foregroundStyle(UpcelloTheme.Text.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 Button {
                     store.toggleWatchFolder()
                 } label: {
                     Label(
-                        store.isWatchingFolder ? "Stop Watching" : "Choose Watch Folder…",
+                        store.isWatchingFolder ? "Stop Watching" : "Choose Folder…",
                         systemImage: store.isWatchingFolder ? "eye.slash" : "folder.badge.gearshape"
                     )
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .padding(.horizontal, 14)
+                    .upcelloType(.badge)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 7)
                 }
                 .buttonStyle(
@@ -290,6 +355,8 @@ struct BatchView: View {
                         prominence: .subtle
                     )
                 )
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityIdentifier("batch_watchFolderButton")
             }
 
             if !store.watchLog.isEmpty {
@@ -300,30 +367,23 @@ struct BatchView: View {
                                 .fill(entry.succeeded ? UpcelloTheme.Status.healthy : UpcelloTheme.Status.critical)
                                 .frame(width: 6, height: 6)
                             Text(entry.filename)
-                                .font(UpcelloTheme.Typography.caption)
+                                .upcelloType(.rowMeta)
                                 .foregroundStyle(UpcelloTheme.Text.primary)
                             Text(entry.message)
-                                .font(UpcelloTheme.Typography.micro)
+                                .upcelloType(.caption)
                                 .foregroundStyle(UpcelloTheme.Text.secondary)
                                 .lineLimit(1)
                             Spacer()
                             Text(entry.timestamp, style: .time)
-                                .font(UpcelloTheme.Typography.micro)
+                                .upcelloType(.counter)
                                 .foregroundStyle(UpcelloTheme.Text.tertiary)
-                                .monospacedDigit()
                         }
                     }
                 }
                 .padding(.top, 4)
             }
         }
-        .padding(16)
+        .padding(14)
         .upcelloGatedGlass(cornerRadius: UpcelloTheme.Radius.card)
-    }
-}
-
-private extension Text {
-    init(_ condition: Bool, ifTrue: String, ifFalse: String) {
-        self.init(condition ? ifTrue : ifFalse)
     }
 }

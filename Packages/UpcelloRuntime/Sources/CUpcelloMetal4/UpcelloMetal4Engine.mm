@@ -852,6 +852,7 @@ UpcelloEngineRef upcello_engine_create(
         [eng->arenaResidencySet addAllocations:arenaList.data() count:arenaList.size()];
         [eng->arenaResidencySet commit];
         [eng->queue addResidencySet:eng->arenaResidencySet];
+        eng->signpostLog = os_log_create("com.patricedery.upcello.engine", "Metal4");
 
         eng->totalInitMilliseconds = (CFAbsoluteTimeGetCurrent() - initStart) * 1000.0;
         return eng;
@@ -906,6 +907,20 @@ UpcelloEngineStats upcello_engine_get_stats(UpcelloEngineRef engine) {
     return st;
 }
 
+void upcello_engine_set_profiling(UpcelloEngineRef engine, bool enabled) {
+    if (!engine) return;
+    engine->profilingEnabled = enabled;
+    if (enabled) {
+        ensureCounterHeap(engine);
+    }
+}
+
+UpcelloKernelProfileReport upcello_engine_get_last_profile(UpcelloEngineRef engine) {
+    UpcelloKernelProfileReport out{};
+    if (!engine) return out;
+    return engine->lastProfile;
+}
+
 UpcelloEngineRunReport upcello_engine_run_dit_tile(
     UpcelloEngineRef engine,
     const float *zLqNCHW,
@@ -929,6 +944,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
     }
 
     @autoreleasepool {
+        ProfileSessionScope profileSession(engine, "DiT_Tile");
         NSString *tsErr = nil;
         uint32_t resolvedTimestepIndex = 0u;
         if (!resolveTimestepIndex(engine, timestep, bakedTimestepIndex, resolvedTimestepIndex, &tsErr)) {
@@ -970,47 +986,60 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                                      : (blk.qkv.dtype == 143u) ? kSlotK1_FWHT_2560
                                      : kSlotK1_BF16;
             const uint64_t qkvSmoothGPU = (blk.qkv.smoothScaleOffset != 0) ? (mmapGPU + blk.qkv.smoothScaleOffset) : dummyGPU;
-            [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:0];
-            [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 0u)) atIndex:1];
-            [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 1u)) atIndex:2];
-            [engine->argTable setAddress:qkvSmoothGPU atIndex:3];
-            [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:4];
-            [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:5];
-            [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:6];
-            [engine->argTable setAddress:(paramsGPU + k1QKVSlot) atIndex:7];
-            [enc setComputePipelineState:engine->psoAdaLNQuant];
-            [enc setArgumentTable:engine->argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ADALN_QUANT);
+                [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:0];
+                [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 0u)) atIndex:1];
+                [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 1u)) atIndex:2];
+                [engine->argTable setAddress:qkvSmoothGPU atIndex:3];
+                [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:4];
+                [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:5];
+                [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:6];
+                [engine->argTable setAddress:(paramsGPU + k1QKVSlot) atIndex:7];
+                [enc setComputePipelineState:engine->psoAdaLNQuant];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             encodeBarrier(enc);
 
-            encodeMatmulProjection(engine, enc, blk.qkv, engine->tenOBF16_2560, engine->tenHI8_2560, engine->bufHBF16, 0, 0, kSlotK2_QKV);
+            {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_QKV_LINEAR);
+                encodeMatmulProjection(engine, enc, blk.qkv, engine->tenOBF16_2560, engine->tenHI8_2560, engine->bufHBF16, 0, 0, kSlotK2_QKV);
+            }
             encodeBarrier(enc);
 
-            [engine->argTable setAddress:engine->bufHBF16.gpuAddress atIndex:0];
-            [engine->argTable setAddress:(mmapGPU + blk.qNormOffset) atIndex:1];
-            [engine->argTable setAddress:(mmapGPU + blk.kNormOffset) atIndex:2];
-            [engine->argTable setAddress:(mmapGPU + engine->ropeCosHOffset) atIndex:3];
-            [engine->argTable setAddress:(mmapGPU + engine->ropeSinHOffset) atIndex:4];
-            [engine->argTable setAddress:(mmapGPU + engine->ropeCosWOffset) atIndex:5];
-            [engine->argTable setAddress:(mmapGPU + engine->ropeSinWOffset) atIndex:6];
-            [engine->argTable setAddress:engine->bufQ.gpuAddress atIndex:7];
-            [engine->argTable setAddress:engine->bufK.gpuAddress atIndex:8];
-            [engine->argTable setAddress:engine->bufV.gpuAddress atIndex:9];
-            [enc setComputePipelineState:engine->psoQKRopeSplit];
-            [enc setArgumentTable:engine->argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(kNumHeads, kSeqLen, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_QK_ROPE_SPLIT);
+                [engine->argTable setAddress:engine->bufHBF16.gpuAddress atIndex:0];
+                [engine->argTable setAddress:(mmapGPU + blk.qNormOffset) atIndex:1];
+                [engine->argTable setAddress:(mmapGPU + blk.kNormOffset) atIndex:2];
+                [engine->argTable setAddress:(mmapGPU + engine->ropeCosHOffset) atIndex:3];
+                [engine->argTable setAddress:(mmapGPU + engine->ropeSinHOffset) atIndex:4];
+                [engine->argTable setAddress:(mmapGPU + engine->ropeCosWOffset) atIndex:5];
+                [engine->argTable setAddress:(mmapGPU + engine->ropeSinWOffset) atIndex:6];
+                [engine->argTable setAddress:engine->bufQ.gpuAddress atIndex:7];
+                [engine->argTable setAddress:engine->bufK.gpuAddress atIndex:8];
+                [engine->argTable setAddress:engine->bufV.gpuAddress atIndex:9];
+                [enc setComputePipelineState:engine->psoQKRopeSplit];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(kNumHeads, kSeqLen, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
             encodeBarrier(enc);
 
-            [engine->argTable setResource:engine->tenQ.gpuResourceID atBufferIndex:0];
-            [engine->argTable setResource:engine->tenK.gpuResourceID atBufferIndex:1];
-            [engine->argTable setResource:engine->tenV.gpuResourceID atBufferIndex:2];
-            [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:3];
-            [enc setComputePipelineState:engine->psoFlashAttnD128];
-            [enc setArgumentTable:engine->argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(kSeqLen / 64u, kNumHeads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FLASH_ATTN);
+                [engine->argTable setResource:engine->tenQ.gpuResourceID atBufferIndex:0];
+                [engine->argTable setResource:engine->tenK.gpuResourceID atBufferIndex:1];
+                [engine->argTable setResource:engine->tenV.gpuResourceID atBufferIndex:2];
+                [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:3];
+                [enc setComputePipelineState:engine->psoFlashAttnD128];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(kSeqLen / 64u, kNumHeads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             encodeBarrier(enc);
 
             if (blk.attnOut.dtype == 45u || blk.attnOut.dtype == 143u) {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ATTN_OUT_QUANT);
                 const uint64_t qSlot = (blk.attnOut.dtype == 45u) ? kSlotK1_SQ_2560 : kSlotK1_FWHT_2560;
                 const uint64_t sqGPU = (blk.attnOut.smoothScaleOffset != 0) ? (mmapGPU + blk.attnOut.smoothScaleOffset) : dummyGPU;
                 [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:0];
@@ -1021,61 +1050,78 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                 [enc setComputePipelineState:engine->psoQuantTokens];
                 [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            if (blk.attnOut.dtype == 45u || blk.attnOut.dtype == 143u) {
                 encodeBarrier(enc);
             }
 
-            encodeMatmulProjection(
-                engine, enc, blk.attnOut,
-                engine->tenOBF16_2560, engine->tenHI8_2560,
-                engine->bufXRes,
-                blockCondSlotOffset(i, 2u),
-                blockCondSlotOffset(i, 3u),
-                kSlotK2_AttnOut
-            );
+            {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ATTN_OUT_LINEAR);
+                encodeMatmulProjection(
+                    engine, enc, blk.attnOut,
+                    engine->tenOBF16_2560, engine->tenHI8_2560,
+                    engine->bufXRes,
+                    blockCondSlotOffset(i, 2u),
+                    blockCondSlotOffset(i, 3u),
+                    kSlotK2_AttnOut
+                );
+            }
             encodeBarrier(enc);
 
             const uint64_t k1FFSlot = (blk.ffIn.dtype == 45u) ? kSlotK1_SQ_2560
                                     : (blk.ffIn.dtype == 143u) ? kSlotK1_FWHT_2560
                                     : kSlotK1_BF16;
             const uint64_t ffSmoothGPU = (blk.ffIn.smoothScaleOffset != 0) ? (mmapGPU + blk.ffIn.smoothScaleOffset) : dummyGPU;
-            [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:0];
-            [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 4u)) atIndex:1];
-            [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 5u)) atIndex:2];
-            [engine->argTable setAddress:ffSmoothGPU atIndex:3];
-            [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:4];
-            [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:5];
-            [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:6];
-            [engine->argTable setAddress:(paramsGPU + k1FFSlot) atIndex:7];
-            [enc setComputePipelineState:engine->psoAdaLNQuant];
-            [enc setArgumentTable:engine->argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ADALN_QUANT);
+                [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:0];
+                [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 4u)) atIndex:1];
+                [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 5u)) atIndex:2];
+                [engine->argTable setAddress:ffSmoothGPU atIndex:3];
+                [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:4];
+                [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:5];
+                [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:6];
+                [engine->argTable setAddress:(paramsGPU + k1FFSlot) atIndex:7];
+                [enc setComputePipelineState:engine->psoAdaLNQuant];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             encodeBarrier(enc);
 
-            encodeMatmulProjection(engine, enc, blk.ffIn, engine->tenOBF16_2560, engine->tenHI8_2560, engine->bufHBF16, 0, 0, kSlotK2_FFIn);
+            {
+                ScopedGpuProfile _prof(engine, enc, (blk.ffIn.dtype == 143u) ? UPCELLO_PROF_DIT_FF_IN_W4 : UPCELLO_PROF_DIT_FF_IN_W8_BF16);
+                encodeMatmulProjection(engine, enc, blk.ffIn, engine->tenOBF16_2560, engine->tenHI8_2560, engine->bufHBF16, 0, 0, kSlotK2_FFIn);
+            }
             encodeBarrier(enc);
 
             if (blk.ffOut.dtype == 45u || blk.ffOut.dtype == 143u) {
-                const uint64_t qSlot = (blk.ffOut.dtype == 45u) ? kSlotK1_SQ_10240 : kSlotK1_FWHT_10240;
-                const uint64_t sqGPU = (blk.ffOut.smoothScaleOffset != 0) ? (mmapGPU + blk.ffOut.smoothScaleOffset) : dummyGPU;
-                [engine->argTable setAddress:engine->bufHBF16.gpuAddress atIndex:0];
-                [engine->argTable setAddress:sqGPU atIndex:1];
-                [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:2];
-                [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:3];
-                [engine->argTable setAddress:(paramsGPU + qSlot) atIndex:4];
-                [enc setComputePipelineState:engine->psoQuantTokens];
-                [enc setArgumentTable:engine->argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                {
+                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_OUT_QUANT);
+                    const uint64_t qSlot = (blk.ffOut.dtype == 45u) ? kSlotK1_SQ_10240 : kSlotK1_FWHT_10240;
+                    const uint64_t sqGPU = (blk.ffOut.smoothScaleOffset != 0) ? (mmapGPU + blk.ffOut.smoothScaleOffset) : dummyGPU;
+                    [engine->argTable setAddress:engine->bufHBF16.gpuAddress atIndex:0];
+                    [engine->argTable setAddress:sqGPU atIndex:1];
+                    [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:2];
+                    [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:3];
+                    [engine->argTable setAddress:(paramsGPU + qSlot) atIndex:4];
+                    [enc setComputePipelineState:engine->psoQuantTokens];
+                    [enc setArgumentTable:engine->argTable];
+                    [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 encodeBarrier(enc);
             }
 
-            encodeMatmulProjection(
-                engine, enc, blk.ffOut,
-                engine->tenHBF16_10240, engine->tenHI8_10240,
-                engine->bufXRes,
-                blockCondSlotOffset(i, 6u),
-                0,
-                kSlotK2_FFOut
-            );
+            {
+                ScopedGpuProfile _prof(engine, enc, (blk.ffOut.dtype == 143u) ? UPCELLO_PROF_DIT_FF_OUT_W4 : UPCELLO_PROF_DIT_FF_OUT_W8_BF16);
+                encodeMatmulProjection(
+                    engine, enc, blk.ffOut,
+                    engine->tenHBF16_10240, engine->tenHI8_10240,
+                    engine->bufXRes,
+                    blockCondSlotOffset(i, 6u),
+                    0,
+                    kSlotK2_FFOut
+                );
+            }
             encodeBarrier(enc);
         };
 
@@ -1093,53 +1139,62 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             [engine->cmdBuf useResidencySet:engine->weightResidencySet];
             [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
             id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            beginCBProfile(engine, enc);
             encodeWork(enc);
+            endCBProfile(engine, enc);
             [enc endEncoding];
             [engine->cmdBuf endCommandBuffer];
             double ms = 0.0;
             if (!commitAndWaitEngine(engine, &ms, &errText)) {
                 return false;
             }
+            resolveCBProfile(engine, ms);
             totalDitMs += ms;
             return true;
         };
 
         auto encodePatchify = ^(id<MTL4ComputeCommandEncoder> enc) {
-            [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:0];
-            [engine->argTable setAddress:(mmapGPU + engine->inLayerWeightOffset) atIndex:1];
-            [engine->argTable setAddress:(mmapGPU + engine->inLayerBiasOffset) atIndex:2];
-            [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:3];
-            [enc setComputePipelineState:engine->psoPatchify];
-            [enc setArgumentTable:engine->argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(kModelDim / 64u, kSeqLen, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_PATCHIFY);
+                [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:0];
+                [engine->argTable setAddress:(mmapGPU + engine->inLayerWeightOffset) atIndex:1];
+                [engine->argTable setAddress:(mmapGPU + engine->inLayerBiasOffset) atIndex:2];
+                [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:3];
+                [enc setComputePipelineState:engine->psoPatchify];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(kModelDim / 64u, kSeqLen, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
             encodeBarrier(enc);
         };
 
         auto encodeFinalOut = ^(id<MTL4ComputeCommandEncoder> enc) {
-            [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:0];
-            [engine->argTable setAddress:(mmapGPU + outCondSlotOffset(0u)) atIndex:1];
-            [engine->argTable setAddress:(mmapGPU + outCondSlotOffset(1u)) atIndex:2];
-            [engine->argTable setAddress:dummyGPU atIndex:3];
-            [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:4];
-            [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:5];
-            [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:6];
-            [engine->argTable setAddress:(paramsGPU + kSlotK1_BF16) atIndex:7];
-            [enc setComputePipelineState:engine->psoAdaLNQuant];
-            [enc setArgumentTable:engine->argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            encodeBarrier(enc);
+            {
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FINAL_OUT);
+                [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:0];
+                [engine->argTable setAddress:(mmapGPU + outCondSlotOffset(0u)) atIndex:1];
+                [engine->argTable setAddress:(mmapGPU + outCondSlotOffset(1u)) atIndex:2];
+                [engine->argTable setAddress:dummyGPU atIndex:3];
+                [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:4];
+                [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:5];
+                [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:6];
+                [engine->argTable setAddress:(paramsGPU + kSlotK1_BF16) atIndex:7];
+                [enc setComputePipelineState:engine->psoAdaLNQuant];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encodeBarrier(enc);
 
-            [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:0];
-            [engine->argTable setAddress:(mmapGPU + engine->outLayerWeightOffset) atIndex:1];
-            [engine->argTable setAddress:(mmapGPU + engine->outLayerBiasOffset) atIndex:2];
-            [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:3];
-            [engine->argTable setAddress:engine->bufPredShared.gpuAddress atIndex:4];
-            [engine->argTable setAddress:engine->bufZHrShared.gpuAddress atIndex:5];
-            [engine->argTable setAddress:decInTarget.gpuAddress atIndex:6];
-            [engine->argTable setAddress:(paramsGPU + kSlotK5b_Flow) atIndex:7];
-            [enc setComputePipelineState:engine->psoOutUnpatchFlow];
-            [enc setArgumentTable:engine->argTable];
-            [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:0];
+                [engine->argTable setAddress:(mmapGPU + engine->outLayerWeightOffset) atIndex:1];
+                [engine->argTable setAddress:(mmapGPU + engine->outLayerBiasOffset) atIndex:2];
+                [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:3];
+                [engine->argTable setAddress:engine->bufPredShared.gpuAddress atIndex:4];
+                [engine->argTable setAddress:engine->bufZHrShared.gpuAddress atIndex:5];
+                [engine->argTable setAddress:decInTarget.gpuAddress atIndex:6];
+                [engine->argTable setAddress:(paramsGPU + kSlotK5b_Flow) atIndex:7];
+                [enc setComputePipelineState:engine->psoOutUnpatchFlow];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
         };
 
         if (wantDiags) {

@@ -73,6 +73,35 @@ struct UpcelloMacApp: App {
                 .disabled(studioStore.lastExportURL == nil && studioStore.sourceURL == nil)
             }
 
+            CommandMenu("Navigate") {
+                Button("Studio") {
+                    studioStore.selectedDestination = .studio
+                }
+                .keyboardShortcut("1", modifiers: .command)
+
+                Button("Batch Queue") {
+                    studioStore.selectedDestination = .batch
+                }
+                .keyboardShortcut("2", modifiers: .command)
+
+                Button("History") {
+                    studioStore.selectedDestination = .history
+                }
+                .keyboardShortcut("3", modifiers: .command)
+
+                Button("Settings") {
+                    studioStore.selectedDestination = .settings
+                }
+                .keyboardShortcut("4", modifiers: .command)
+
+                Divider()
+
+                Button("Models & Storage") {
+                    studioStore.openSettings(category: .modelsStorage)
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+            }
+
             CommandMenu("Studio") {
                 Button("Upscale Full Image") {
                     studioStore.runFullUpscale()
@@ -124,9 +153,15 @@ struct UpcelloMacApp: App {
                 Button("Zoom to 1:1 Physical Pixels") {
                     studioStore.zoomToOneToOne()
                 }
-                .keyboardShortcut("1", modifiers: .command)
+                .keyboardShortcut("1", modifiers: [.command, .option])
                 .disabled(studioStore.decodedImage == nil)
             }
+        }
+
+        Settings {
+            SettingsView(store: studioStore, showsNavigationTitle: false)
+                .preferredColorScheme(.dark)
+                .frame(minWidth: 680, minHeight: 540)
         }
     }
 

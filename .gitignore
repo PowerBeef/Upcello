@@ -1,6 +1,7 @@
 # Xcode
 .DS_Store
 build/
+dist/
 DerivedData/
 *.pbxuser
 !default.pbxuser

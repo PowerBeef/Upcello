@@ -36,6 +36,8 @@ public struct ScaleCapsuleSelector: View {
                             .foregroundStyle(isSelected ? UpcelloTheme.Text.primary.opacity(0.88) : UpcelloTheme.Text.tertiary)
                     }
                     .foregroundStyle(isSelected ? UpcelloTheme.Text.primary : UpcelloTheme.Text.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
                     .background {
@@ -53,11 +55,13 @@ public struct ScaleCapsuleSelector: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isDisabled)
+                .accessibilityIdentifier("scale_option_\(factor.rawValue)x")
                 .accessibilityLabel("Scale \(factor.rawValue)x \(Self.shortLabel(for: factor))")
                 .accessibilityAddTraits(isSelected ? [.isSelected] : [])
             }
         }
         .padding(3)
+        .fixedSize(horizontal: true, vertical: false)
         .background(UpcelloTheme.Surface.card, in: Capsule(style: .continuous))
         .overlay(Capsule(style: .continuous).strokeBorder(UpcelloTheme.Surface.hairline, lineWidth: 0.8))
     }

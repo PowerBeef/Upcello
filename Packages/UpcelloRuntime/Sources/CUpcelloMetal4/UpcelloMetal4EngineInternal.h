@@ -4,6 +4,9 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <mach/mach.h>
+#import <mach/mach_time.h>
+#import <os/signpost.h>
 
 #include <algorithm>
 #include <cmath>
@@ -488,9 +491,236 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLComputePipelineState> psoTilingFinalizeRows = nil;
     id<MTLComputePipelineState> psoTilingClearRing = nil;
     bool hasTiling = false;
+
+    // Hardware GPU Timestamp Telemetry (MTL4CounterHeap + os_signpost)
+    bool profilingEnabled = false;
+    uint8_t activeVaeStage = 0; // 0 = encoder, 1 = decoder
+    uint32_t profileNestDepth = 0;
+    double profileSessionStartWall = 0.0;
+    id<MTL4CounterHeap> counterHeap = nil;
+    uint32_t nextCounterSlot = 0;
+    uint32_t lastTimestampSlot = 0;
+    uint32_t cbStartSlot = 0;
+    uint32_t cbEndSlot = 0;
+    bool cbProfileActive = false;
+    struct ProfileSpan {
+        uint32_t bucket;
+        uint32_t startSlot;
+        uint32_t endSlot;
+    };
+    std::vector<ProfileSpan> cbSpans;
+    UpcelloKernelProfileReport lastProfile{};
+    os_log_t signpostLog = nil;
 };
 
 namespace upcello {
+
+inline uint64_t queryProcessFootprintBytes() {
+    task_vm_info_data_t vmInfo{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vmInfo), &count);
+    if (kr == KERN_SUCCESS) {
+        return static_cast<uint64_t>(vmInfo.phys_footprint);
+    }
+    return 0ull;
+}
+
+inline void ensureCounterHeap(UpcelloMetal4EngineOpaque *eng) {
+    if (!eng || !eng->profilingEnabled || eng->counterHeap != nil || !eng->device) return;
+    MTL4CounterHeapDescriptor *desc = [[MTL4CounterHeapDescriptor alloc] init];
+    desc.type = MTL4CounterHeapTypeTimestamp;
+    desc.count = 2048u;
+    NSError *err = nil;
+    eng->counterHeap = [eng->device newCounterHeapWithDescriptor:desc error:&err];
+    if (eng->counterHeap) {
+        eng->counterHeap.label = @"UpcelloMetal4TimestampHeap";
+    }
+}
+
+struct ProfileSessionScope {
+    UpcelloMetal4EngineOpaque *eng = nullptr;
+    os_signpost_id_t spid = OS_SIGNPOST_ID_INVALID;
+    const char *stageLabel = nullptr;
+
+    ProfileSessionScope(UpcelloMetal4EngineOpaque *e, const char *label) : eng(e), stageLabel(label) {
+        if (!eng) return;
+        if (eng->profileNestDepth == 0u) {
+            std::memset(&eng->lastProfile, 0, sizeof(eng->lastProfile));
+            eng->lastProfile.profilingEnabled = eng->profilingEnabled;
+            eng->profileSessionStartWall = CFAbsoluteTimeGetCurrent();
+            ensureCounterHeap(eng);
+            eng->lastProfile.counterHeapUsed = (eng->profilingEnabled && eng->counterHeap != nil);
+        }
+        eng->profileNestDepth += 1u;
+        if (eng->signpostLog) {
+            spid = os_signpost_id_generate(eng->signpostLog);
+            os_signpost_interval_begin(eng->signpostLog, spid, "UpcelloStage", "%{public}s", stageLabel ? stageLabel : "stage");
+        }
+    }
+
+    ~ProfileSessionScope() {
+        if (!eng) return;
+        if (eng->signpostLog && spid != OS_SIGNPOST_ID_INVALID) {
+            os_signpost_interval_end(eng->signpostLog, spid, "UpcelloStage", "%{public}s", stageLabel ? stageLabel : "stage");
+        }
+        if (eng->profileNestDepth > 0u) {
+            eng->profileNestDepth -= 1u;
+        }
+        if (eng->profileNestDepth == 0u) {
+            eng->lastProfile.totalWallMilliseconds = (CFAbsoluteTimeGetCurrent() - eng->profileSessionStartWall) * 1000.0;
+            const uint64_t fp = queryProcessFootprintBytes();
+            if (fp > eng->lastProfile.peakFootprintBytes) {
+                eng->lastProfile.peakFootprintBytes = fp;
+            }
+            if (eng->device) {
+                eng->lastProfile.metalAllocatedBytes = static_cast<uint64_t>(eng->device.currentAllocatedSize);
+            }
+        }
+    }
+};
+
+inline void beginCBProfile(UpcelloMetal4EngineOpaque *eng, id<MTL4ComputeCommandEncoder> enc) {
+    if (!eng) return;
+    eng->cbSpans.clear();
+    eng->nextCounterSlot = 0u;
+    eng->lastTimestampSlot = 0u;
+    eng->cbStartSlot = 0u;
+    eng->cbEndSlot = 0u;
+    eng->cbProfileActive = false;
+    if (!eng->profilingEnabled) return;
+    ensureCounterHeap(eng);
+    if (!eng->counterHeap || eng->counterHeap.count < 4u) return;
+    [eng->counterHeap invalidateCounterRange:NSMakeRange(0, eng->counterHeap.count)];
+    eng->cbStartSlot = eng->nextCounterSlot++;
+    eng->lastTimestampSlot = eng->cbStartSlot;
+    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:eng->counterHeap atIndex:eng->cbStartSlot];
+    eng->cbProfileActive = true;
+}
+
+inline void endCBProfile(UpcelloMetal4EngineOpaque *eng, id<MTL4ComputeCommandEncoder> enc) {
+    if (!eng || !eng->cbProfileActive || !eng->counterHeap) return;
+    if (eng->nextCounterSlot < eng->counterHeap.count) {
+        encodeBarrier(enc);
+        eng->cbEndSlot = eng->nextCounterSlot++;
+        [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:eng->counterHeap atIndex:eng->cbEndSlot];
+    } else {
+        eng->cbProfileActive = false;
+    }
+}
+
+inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
+    if (!eng) return;
+    eng->lastProfile.commandBufferCount += 1u;
+    eng->lastProfile.totalGpuMilliseconds += cbGpuMs;
+    const uint64_t fp = queryProcessFootprintBytes();
+    if (fp > eng->lastProfile.peakFootprintBytes) {
+        eng->lastProfile.peakFootprintBytes = fp;
+    }
+    if (eng->device) {
+        const uint64_t alloc = static_cast<uint64_t>(eng->device.currentAllocatedSize);
+        if (alloc > eng->lastProfile.metalAllocatedBytes) {
+            eng->lastProfile.metalAllocatedBytes = alloc;
+        }
+    }
+    if (!eng->cbProfileActive || !eng->counterHeap || eng->nextCounterSlot < 2u) {
+        eng->cbProfileActive = false;
+        eng->cbSpans.clear();
+        return;
+    }
+    NSData *resolved = [eng->counterHeap resolveCounterRange:NSMakeRange(0, eng->nextCounterSlot)];
+    if (resolved && resolved.length >= static_cast<NSUInteger>(eng->nextCounterSlot) * sizeof(MTL4TimestampHeapEntry)) {
+        const auto *entries = static_cast<const MTL4TimestampHeapEntry *>(resolved.bytes);
+
+        // Compute exact tick-to-ms calibration from the first and last valid non-zero timestamps in this CB
+        uint64_t firstTs = 0ull;
+        uint64_t lastTs = 0ull;
+        for (uint32_t s = 0u; s < eng->nextCounterSlot; ++s) {
+            const uint64_t ts = entries[s].timestamp;
+            if (ts != 0ull) {
+                if (firstTs == 0ull) firstTs = ts;
+                lastTs = ts;
+            }
+        }
+        // Fallback tick rate: Apple Silicon Mach/GPU counter ticks via mach_timebase_info (24 MHz = 41.667 ns/tick)
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        double msPerTick = (tb.denom > 0u) ? ((static_cast<double>(tb.numer) / static_cast<double>(tb.denom)) * 1e-6) : 1e-6;
+        if (lastTs > firstTs && cbGpuMs > 0.0) {
+            // Sum all valid span ticks; calibrate against cbGpuMs when timestamps cover the CB
+            uint64_t spanTickSum = 0ull;
+            for (const auto &span : eng->cbSpans) {
+                const uint64_t t0 = entries[span.startSlot].timestamp;
+                const uint64_t t1 = entries[span.endSlot].timestamp;
+                if (t1 > t0 && t0 != 0ull) {
+                    spanTickSum += (t1 - t0);
+                }
+            }
+            const uint64_t denomTicks = (lastTs - firstTs);
+            if (denomTicks > 0ull) {
+                // Only rescale if the span ticks cover a meaningful fraction of the CB; otherwise use calibrated ratio
+                msPerTick = cbGpuMs / static_cast<double>(std::max(denomTicks, spanTickSum));
+            }
+        }
+
+        eng->lastProfile.counterHeapUsed = true;
+        // If cbStartSlot (slot 0) had timestamp 0 because no prior dispatch preceded it,
+        // compute span 0 from cbGpuMs - sum(rest) when it is the only missing span!
+        uint32_t zeroStartSpanIdx = UINT32_MAX;
+        uint32_t zeroStartCount = 0u;
+        double accountedMs = 0.0;
+        for (uint32_t idx = 0u; idx < static_cast<uint32_t>(eng->cbSpans.size()); ++idx) {
+            const auto &span = eng->cbSpans[idx];
+            if (span.bucket >= UPCELLO_PROFILE_BUCKET_COUNT) continue;
+            eng->lastProfile.bucketDispatchCount[span.bucket] += 1u;
+            const uint64_t t0 = entries[span.startSlot].timestamp;
+            const uint64_t t1 = entries[span.endSlot].timestamp;
+            if (t1 > t0 && t0 != 0ull) {
+                const double ms = static_cast<double>(t1 - t0) * msPerTick;
+                eng->lastProfile.bucketGpuMilliseconds[span.bucket] += ms;
+                accountedMs += ms;
+            } else if (t0 == 0ull && t1 != 0ull) {
+                zeroStartSpanIdx = idx;
+                zeroStartCount += 1u;
+            }
+        }
+        if (zeroStartCount == 1u && zeroStartSpanIdx < eng->cbSpans.size() && cbGpuMs > accountedMs) {
+            const uint32_t b = eng->cbSpans[zeroStartSpanIdx].bucket;
+            if (b < UPCELLO_PROFILE_BUCKET_COUNT) {
+                eng->lastProfile.bucketGpuMilliseconds[b] += (cbGpuMs - accountedMs);
+            }
+        }
+    }
+    eng->cbProfileActive = false;
+    eng->cbSpans.clear();
+}
+
+struct ScopedGpuProfile {
+    UpcelloMetal4EngineOpaque *eng = nullptr;
+    id<MTL4ComputeCommandEncoder> enc = nil;
+    uint32_t bucket = 0;
+    uint32_t startSlot = 0;
+    bool active = false;
+
+    ScopedGpuProfile(UpcelloMetal4EngineOpaque *e, id<MTL4ComputeCommandEncoder> encoder, uint32_t b)
+        : eng(e), enc(encoder), bucket(b) {
+        if (!eng || !eng->cbProfileActive || !eng->counterHeap || !enc) return;
+        // Reserve 1 trailing slot for cbEndSlot
+        if (eng->nextCounterSlot + 2u <= eng->counterHeap.count) {
+            startSlot = eng->lastTimestampSlot;
+            active = true;
+        }
+    }
+
+    ~ScopedGpuProfile() {
+        if (!active) return;
+        // Drain the just-dispatched kernel before stamping its end GPU timestamp
+        encodeBarrier(enc);
+        const uint32_t endSlot = eng->nextCounterSlot++;
+        [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:eng->counterHeap atIndex:endSlot];
+        eng->lastTimestampSlot = endSlot;
+        eng->cbSpans.push_back({bucket, startSlot, endSlot});
+    }
+};
 
 inline bool checkEngineCancelled(UpcelloMetal4EngineOpaque *eng) {
     if (eng && eng->activeCancelFn && eng->activeCancelFn(eng->activeCancelCtx)) {
@@ -523,6 +753,7 @@ inline bool commitAndWaitEngine(
     id<MTLResidencySet> keepW = eng->weightResidencySet;
     id<MTLResidencySet> keepA = eng->arenaResidencySet;
     id<MTLResidencySet> keepExtra = extraResidencySet;
+    id<MTL4CounterHeap> keepCounters = eng->counterHeap;
 
     MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
@@ -533,6 +764,7 @@ inline bool commitAndWaitEngine(
         (void)keepW;
         (void)keepA;
         (void)keepExtra;
+        (void)keepCounters;
         std::lock_guard<std::mutex> lock(state->mtx);
         if (fb.error != nil) {
             state->ok = false;

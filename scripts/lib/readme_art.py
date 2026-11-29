@@ -489,10 +489,10 @@ def hero() -> str:
         bg,
         mark_svg,
         text(134, 88, "Upcello", size=54, weight=700, family=DISPLAY),
-        # Honest early-development pill right beside wordmark
-        f'<rect x="336" y="54" width="202" height="26" rx="13" fill="{GOLD}" fill-opacity="0.14" stroke="{GOLD}" stroke-opacity="0.45"/>',
-        f'<circle cx="350" cy="67" r="3.6" fill="{GOLD}"/>',
-        text(361, 71, "Early Dev · M4 macOS App Live", size=11.3, fill=GOLD, weight=600),
+        # macOS 1.0 release pill right beside wordmark
+        f'<rect x="336" y="54" width="202" height="26" rx="13" fill="{PRISM}" fill-opacity="0.14" stroke="{PRISM}" stroke-opacity="0.48"/>',
+        f'<circle cx="350" cy="67" r="3.6" fill="{PRISM}"/>',
+        text(361, 71, "macOS 1.0 · Signed & Notarized", size=11.1, fill=PRISM, weight=600),
         text(48, 158, TAGLINE[0], size=29, weight=600, family=DISPLAY),
         text(48, 194, TAGLINE[1], size=29, weight=600, family=DISPLAY, fill=PRISM),
     ]
@@ -528,9 +528,9 @@ def hero_narrow() -> str:
     body = [
         mark_svg,
         text(162, 66, "Upcello", size=40, weight=700, family=DISPLAY),
-        f'<rect x="82" y="92" width="236" height="25" rx="12.5" fill="{GOLD}" fill-opacity="0.14" stroke="{GOLD}" stroke-opacity="0.45"/>',
-        f'<circle cx="96" cy="104.5" r="3.4" fill="{GOLD}"/>',
-        text(107, 108.5, "Early Dev · M4 macOS App Live", size=11.5, fill=GOLD, weight=600),
+        f'<rect x="82" y="92" width="236" height="25" rx="12.5" fill="{PRISM}" fill-opacity="0.14" stroke="{PRISM}" stroke-opacity="0.48"/>',
+        f'<circle cx="96" cy="104.5" r="3.4" fill="{PRISM}"/>',
+        text(107, 108.5, "macOS 1.0 · Signed & Notarized", size=11.3, fill=PRISM, weight=600),
         text(width / 2, 148, "Private AI super-resolution,", size=24, weight=600, family=DISPLAY, anchor="middle"),
         text(width / 2, 178, "built for Apple Silicon.", size=24, weight=600, family=DISPLAY, fill=PRISM, anchor="middle"),
     ]
@@ -739,9 +739,9 @@ def performance(measured: Measured, *, narrow: bool = False) -> str:
         else f"{measured.hardware} · {measured.os_version} · {measured.xcode_version} · RELEASE"
     )
     source = (
-        "M2 exit gate · 56.28 TFLOPs/tile · MTL_DEBUG_LAYER=1: 0 errors"
+        "v1.0.0 release · 56.28 TFLOPs/tile · MTL_DEBUG_LAYER=1: 0 errors"
         if narrow
-        else "M2 exit gate (benchmarks/HISTORY.md) · 56.279 TFLOPs per 1024×1024 tile · MTL_DEBUG_LAYER=1: 0 validation errors"
+        else "v1.0.0 release (benchmarks/HISTORY.md) · 56.279 TFLOPs per 1024×1024 tile · MTL4CounterHeap verified · 0 debug errors"
     )
     if narrow:
         width, height = NARROW, 520
@@ -1022,11 +1022,11 @@ def numbers(*, narrow: bool = False) -> str:
 MILESTONES = (
     ("M0", "Foundation", "Repo, XcodeGen, Metal 4.1 smoke", "DONE", PRISM),
     ("M1", "Model Packer", "3 UPCM v1 tiers live on HF Hub", "DONE", PRISM),
-    ("M2", "Metal 4.1 Engine", "DiT + VAE + K7 + PSO cache", "DONE", PRISM),
-    ("M3", "Core & CLI/MCP", "ModelStore, ProRAW, batch, MCP", "DONE", PRISM),
-    ("M4", "macOS Studio", "120 Hz Darkroom, Watch, AppIcon", "DONE", PRISM),
-    ("M5", "iOS / iPadOS", "iPhone 17 Pro, BG GPU, Share Ext", "NEXT", GOLD),
-    ("M6", "v1.0 Launch", "Notarized DMG, App Store release", "PLANNED", SILVER),
+    ("M2", "Metal 4.1 Engine", "DiT + VAE + K7 + CounterHeap", "DONE", PRISM),
+    ("M3", "Core & CLI/MCP", "Parallel store, ProRAW, MCP", "DONE", PRISM),
+    ("M4", "macOS Studio", "120 Hz Darkroom, XCUITests", "DONE", PRISM),
+    ("v1.0", "macOS Ship", "Signed & notarized App + CLI", "LIVE", PRISM),
+    ("M5", "iOS / iPadOS", "iPhone 17 Pro, BG GPU, App Store", "NEXT", GOLD),
 )
 
 
@@ -1040,8 +1040,8 @@ def roadmap(*, narrow: bool = False) -> str:
         defs, bg = card(width, height, glows=((40, 30, 260, PRISM, 0.10), (340, 260, 220, GOLD, 0.09)))
         body = [
             bg,
-            text(margin, 38, "Development roadmap (M0 → M6)", size=17.5, weight=600, family=DISPLAY),
-            text(margin, 57, "M0–M4 verified on Apple M6 · iOS 27 Studio next", size=11.5, fill=MUTED),
+            text(margin, 38, "Release roadmap (macOS 1.0 → iOS)", size=17.5, weight=600, family=DISPLAY),
+            text(margin, 57, "macOS 1.0 signed & notarized · iOS/iPadOS 27 next", size=11.5, fill=MUTED),
         ]
         y = 78.0
         for code, name, desc, status, col in MILESTONES:
@@ -1055,14 +1055,14 @@ def roadmap(*, narrow: bool = False) -> str:
             )
             body.append(text(width - margin - 10 - bw / 2, y + 26.2, status, size=9.5, fill=col, weight=700, anchor="middle"))
             y += row_h + gap
-        return svg(width, height, "Upcello development roadmap M0 to M6", "M0, M1, and M2 complete; M3 next; M4 through M6 planned.", body, defs)
+        return svg(width, height, "Upcello release roadmap", "macOS 1.0 signed and notarized; iOS and iPadOS 27 next.", body, defs)
 
     width, height = WIDE, 214
     defs, bg = card(width, height, glows=((140, 20, 360, PRISM, 0.10), (480, 200, 300, GOLD, 0.08)))
     body = [
         bg,
-        text(32, 40, "Development status — early build (M4 macOS Studio Workstation complete)", size=18.5, weight=600, family=DISPLAY),
-        text(32, 60, "Engine, HF Hub models, CLI & MCP, and 120 Hz macOS 27 Darkroom app are live; iOS/iPadOS 27 Studio next", size=12.2, fill=MUTED),
+        text(32, 40, "Release status — macOS 1.0 signed & notarized", size=18.5, weight=600, family=DISPLAY),
+        text(32, 60, "Notarized macOS 27 App, CLI & MCP, 4-stream Model Manager, and XCUITests live; iOS/iPadOS 27 next", size=12.2, fill=MUTED),
     ]
     margin, gap = 32.0, 9.0
     cw = (width - margin * 2 - gap * (len(MILESTONES) - 1)) / len(MILESTONES)

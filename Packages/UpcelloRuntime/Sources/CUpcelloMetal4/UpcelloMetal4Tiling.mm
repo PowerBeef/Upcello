@@ -249,6 +249,7 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
             }
         } cancelGuard(engine, cancelCheckCallback, callbackUserData);
 
+        ProfileSessionScope profileSession(engine, "Upscale_RGB_Image");
         NSString *errText = nil;
         auto runTilingCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
             if (checkEngineCancelled(engine)) {
@@ -261,11 +262,14 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
             [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
             [engine->cmdBuf useResidencySet:jobRS];
             id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            beginCBProfile(engine, enc);
             work(enc);
+            endCBProfile(engine, enc);
             [enc endEncoding];
             [engine->cmdBuf endCommandBuffer];
             double ms = 0.0;
             if (!commitAndWaitEngine(engine, &ms, &errText, jobRS)) return false;
+            resolveCBProfile(engine, ms);
             rep.tilingGpuMilliseconds += ms;
             return true;
         };
@@ -328,6 +332,7 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                 // 2. GPU Keys Bicubic (a = -0.75, align_corners = false) -> engine->bufRgbShared [3, 1024, 1024]
                 const double tBefore = rep.tilingGpuMilliseconds;
                 if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_BICUBIC);
                     TilingBicubicParams p{lqTileSize, lqTileSize, 1024u, 1024u, 3u, 1u, 0u, 0u};
                     uint64_t pGPU = pushTilingParam(engine, p);
                     [engine->argTable setAddress:bufLQTile.gpuAddress atIndex:0];
@@ -376,6 +381,7 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                     const uint32_t clampLeft   = (c == 0u) ? 1u : 0u;
                     const uint32_t clampRight  = (c + 1u == cols) ? 1u : 0u;
                     if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                        ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_HANN_BLEND);
                         TilingHannParams p{outW, outH, hrX0, hrY0, clampTop, clampBottom, clampLeft, clampRight};
                         uint64_t pGPU = pushTilingParam(engine, p);
                         [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:0];
@@ -425,6 +431,7 @@ UpcelloImageUpscaleReport upcello_engine_upscale_rgb_image(
                     const uint32_t chunkRows = std::min<uint32_t>(emitChunkRows, emitEndY - emittedY);
                     const uint32_t startY = emittedY;
                     if (!runTilingCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                        ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_TILING_ROW_FINALIZE);
                         TilingFinalizeParams p{outW, startY, chunkRows, 0u};
                         uint64_t pGPU = pushTilingParam(engine, p);
                         [engine->argTable setAddress:bufRing.gpuAddress atIndex:0];
