@@ -62,6 +62,59 @@ public struct TileBoundarySnapshot: Sendable {
     }
 }
 
+/// Zero-copy boundary snapshot pointing directly into `outRGB` and unified-memory `bufRing`.
+///
+/// Lifetime invariant: `newlyEmittedRGBBytes` and `ringBufferBytes` remain valid without copying
+/// during the `onTileBoundaryRaw` callback and across the next tile's GPU inference (VAE Enc ->
+/// DiT -> VAE Dec) until `beforeRingAccumulate` is invoked (right before the next tile's Hann
+/// accumulation mutates `bufRing`, and automatically in a scope guard before `upscaleRGBImage`
+/// returns on completion, pause, cancel, or error). Callers launching async disk I/O against these
+/// views MUST drain all in-flight reads inside `beforeRingAccumulate`.
+@unsafe
+public struct TileBoundaryRawSnapshot: @unchecked Sendable {
+    public let completedTiles: Int
+    public let totalTiles: Int
+    public let emittedRows: Int
+    public let newlyEmittedStartRow: Int
+    public let newlyEmittedRowCount: Int
+    public let newlyEmittedRGBBytes: UnsafeRawBufferPointer?
+    public let ringBufferBytes: UnsafeRawBufferPointer?
+    /// Starting modulo-1024 row index (`0..<1024`) of the live non-zero band in `ringBufferBytes`.
+    public let activeRingRowStart: Int
+    /// Number of live non-zero modulo-1024 rows (`0...1024`) starting at `activeRingRowStart`
+    /// (wrapping modulo 1024 if `activeRingRowStart + activeRingRowCount > 1024`).
+    public let activeRingRowCount: Int
+    /// Byte stride of a single row in `ringBufferBytes` (`outputWidth * 4 * MemoryLayout<Float>.stride`).
+    public let ringRowStrideBytes: Int
+    public let tileGpuMilliseconds: Double
+
+    public init(
+        completedTiles: Int,
+        totalTiles: Int,
+        emittedRows: Int,
+        newlyEmittedStartRow: Int,
+        newlyEmittedRowCount: Int,
+        newlyEmittedRGBBytes: UnsafeRawBufferPointer?,
+        ringBufferBytes: UnsafeRawBufferPointer?,
+        activeRingRowStart: Int,
+        activeRingRowCount: Int,
+        ringRowStrideBytes: Int,
+        tileGpuMilliseconds: Double
+    ) {
+        unsafe self.completedTiles = completedTiles
+        unsafe self.totalTiles = totalTiles
+        unsafe self.emittedRows = emittedRows
+        unsafe self.newlyEmittedStartRow = newlyEmittedStartRow
+        unsafe self.newlyEmittedRowCount = newlyEmittedRowCount
+        unsafe self.newlyEmittedRGBBytes = unsafe newlyEmittedRGBBytes
+        unsafe self.ringBufferBytes = unsafe ringBufferBytes
+        unsafe self.activeRingRowStart = activeRingRowStart
+        unsafe self.activeRingRowCount = activeRingRowCount
+        unsafe self.ringRowStrideBytes = ringRowStrideBytes
+        unsafe self.tileGpuMilliseconds = tileGpuMilliseconds
+    }
+}
+
 public struct TileResumeState: Sendable {
     public let completedTiles: Int
     public let emittedRows: Int
@@ -241,6 +294,8 @@ private final class UpscaleCallbackBridge: @unchecked Sendable {
     let onProgress: (@Sendable (Int, Int, Double) -> Void)?
     let shouldCancel: (@Sendable () -> Bool)?
     let onBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)?
+    let onBoundaryRaw: (@Sendable (TileBoundaryRawSnapshot) -> TileBoundaryAction)?
+    let beforeRingAccumulate: (@Sendable () -> Void)?
     let outWidth: Int
     var outRGBBase: UnsafePointer<Float>?
 
@@ -248,11 +303,15 @@ private final class UpscaleCallbackBridge: @unchecked Sendable {
         onProgress: (@Sendable (Int, Int, Double) -> Void)?,
         shouldCancel: (@Sendable () -> Bool)?,
         onBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)? = nil,
+        onBoundaryRaw: (@Sendable (TileBoundaryRawSnapshot) -> TileBoundaryAction)? = nil,
+        beforeRingAccumulate: (@Sendable () -> Void)? = nil,
         outWidth: Int = 0
     ) {
         self.onProgress = onProgress
         self.shouldCancel = shouldCancel
         self.onBoundary = onBoundary
+        unsafe self.onBoundaryRaw = unsafe onBoundaryRaw
+        self.beforeRingAccumulate = beforeRingAccumulate
         self.outWidth = outWidth
     }
 }
@@ -304,12 +363,7 @@ public actor UpcelloInferenceEngine {
             .appendingPathComponent("pso-archives", isDirectory: true)
     }
 
-    private static func computePSOArchiveURL(
-        directory: URL?,
-        ditSource: String,
-        vaeSource: String,
-        tilingSource: String
-    ) -> URL? {
+    private static func preparePSOArchiveDirectory(_ directory: URL?) -> URL? {
         guard let dir = directory else { return nil }
         let fm = FileManager.default
         do {
@@ -318,23 +372,24 @@ public actor UpcelloInferenceEngine {
             values.isExcludedFromBackup = true
             var mutableDir = dir
             try? mutableDir.setResourceValues(values)
+            return dir
         } catch {
             return nil
         }
+    }
 
+    private static func makePSOArchiveURL(in dir: URL, payloadTag: String, updateHasher: (inout SHA256) -> Void) -> URL {
         let hw = HardwareProfile.current()
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         var hasher = SHA256()
-        hasher.update(data: Data("upcello-mtl4archive-v1|".utf8))
+        hasher.update(data: Data("upcello-mtl4archive-v2|".utf8))
+        hasher.update(data: Data(payloadTag.utf8))
+        hasher.update(data: Data("|".utf8))
         hasher.update(data: Data(hw.deviceName.utf8))
         hasher.update(data: Data("|".utf8))
         hasher.update(data: Data(osVer.utf8))
         hasher.update(data: Data("|".utf8))
-        hasher.update(data: Data(ditSource.utf8))
-        hasher.update(data: Data("|".utf8))
-        hasher.update(data: Data(vaeSource.utf8))
-        hasher.update(data: Data("|".utf8))
-        hasher.update(data: Data(tilingSource.utf8))
+        updateHasher(&hasher)
         let digest = hasher.finalize()
         let hexChars: [Character] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
         var hex = String()
@@ -346,6 +401,38 @@ public actor UpcelloInferenceEngine {
         return dir.appendingPathComponent("upcello-pso-\(hex).mtl4archive", isDirectory: false)
     }
 
+    private static func computePSOArchiveURL(
+        directory: URL?,
+        metallibData: Data
+    ) -> URL? {
+        guard let dir = preparePSOArchiveDirectory(directory) else { return nil }
+        return makePSOArchiveURL(in: dir, payloadTag: "metallib") { hasher in
+            hasher.update(data: metallibData)
+        }
+    }
+
+    private static func computePSOArchiveURL(
+        directory: URL?,
+        ditSource: String,
+        vaeSource: String,
+        tilingSource: String
+    ) -> URL? {
+        guard let dir = preparePSOArchiveDirectory(directory) else { return nil }
+        return makePSOArchiveURL(in: dir, payloadTag: "source") { hasher in
+            hasher.update(data: Data(ditSource.utf8))
+            hasher.update(data: Data("|".utf8))
+            hasher.update(data: Data(vaeSource.utf8))
+            hasher.update(data: Data("|".utf8))
+            hasher.update(data: Data(tilingSource.utf8))
+        }
+    }
+
+    /// Normalizes the requested activation heap size to match the C++ engine default (`0` -> `768 MiB`),
+    /// preventing spurious reloads when callers alternate between `0` (default) and explicit `768`.
+    public static func normalizedActivationHeapMiB(_ requestedMiB: UInt64) -> UInt64 {
+        requestedMiB == 0 ? 768 : requestedMiB
+    }
+
     private static func fingerprint(for url: URL, activationHeapMiB: UInt64) -> LoadedModelFingerprint {
         let std = url.standardizedFileURL
         let attrs = try? FileManager.default.attributesOfItem(atPath: std.path)
@@ -353,7 +440,7 @@ public actor UpcelloInferenceEngine {
         let modDate = attrs?[.modificationDate] as? Date
         return LoadedModelFingerprint(
             url: std,
-            requestedHeapMiB: activationHeapMiB,
+            requestedHeapMiB: normalizedActivationHeapMiB(activationHeapMiB),
             fileSize: size,
             modificationDate: modDate
         )
@@ -373,39 +460,74 @@ public actor UpcelloInferenceEngine {
         }
         unloadModel()
 
-        let ditSource = try UpcelloKernelLibrary.loadDiTShaderSource()
-        let vaeSource = try UpcelloKernelLibrary.loadVAEShaderSource()
-        let tilingSource = try UpcelloKernelLibrary.loadTilingShaderSource()
-
-        let archiveURL = usePSOArchiveCache
-            ? Self.computePSOArchiveURL(
-                directory: psoArchiveDirectory,
-                ditSource: ditSource,
-                vaeSource: vaeSource,
-                tilingSource: tilingSource
-            )
-            : nil
-        let archivePath = archiveURL?.path
-
         var errBuf = [CChar](repeating: 0, count: 512)
-        let ref: UpcelloEngineRef? = url.path.withCString { pathC in
-            ditSource.withCString { ditC in
-                vaeSource.withCString { vaeC in
-                    tilingSource.withCString { tilingC in
-                        errBuf.withUnsafeMutableBufferPointer { errPtr in
-                            if let archivePath {
-                                return archivePath.withCString { archC in
-                                    unsafe upcello_engine_create(pathC, ditC, vaeC, tilingC, archC, activationHeapMiB, errPtr.baseAddress)
+        var createdRef: UpcelloEngineRef?
+        var usedArchivePath: String?
+
+        // 1. Fast precompiled `.metallib` path (skips reading & reparsing `.metal` UTF-8 strings)
+        if let metallibURL = UpcelloKernelLibrary.precompiledMetallibURL(),
+           let metallibData = try? Data(contentsOf: metallibURL, options: .mappedIfSafe) {
+            let archiveURL = usePSOArchiveCache
+                ? Self.computePSOArchiveURL(directory: psoArchiveDirectory, metallibData: metallibData)
+                : nil
+            let archivePath = archiveURL?.path
+            let ref: UpcelloEngineRef? = url.path.withCString { pathC in
+                metallibURL.path.withCString { libC in
+                    errBuf.withUnsafeMutableBufferPointer { errPtr in
+                        if let archivePath {
+                            return archivePath.withCString { archC in
+                                unsafe upcello_engine_create_with_metallib(pathC, libC, nil, nil, nil, archC, activationHeapMiB, errPtr.baseAddress)
+                            }
+                        } else {
+                            return unsafe upcello_engine_create_with_metallib(pathC, libC, nil, nil, nil, nil, activationHeapMiB, errPtr.baseAddress)
+                        }
+                    }
+                }
+            }
+            if let validRef = unsafe ref {
+                unsafe createdRef = unsafe validRef
+                usedArchivePath = archivePath
+            }
+        }
+
+        // 2. Clean runtime `.metal` source fallback (used by SwiftPM tests or if `.metallib` is absent/incompatible)
+        if unsafe createdRef == nil {
+            let ditSource = try UpcelloKernelLibrary.loadDiTShaderSource()
+            let vaeSource = try UpcelloKernelLibrary.loadVAEShaderSource()
+            let tilingSource = try UpcelloKernelLibrary.loadTilingShaderSource()
+
+            let archiveURL = usePSOArchiveCache
+                ? Self.computePSOArchiveURL(
+                    directory: psoArchiveDirectory,
+                    ditSource: ditSource,
+                    vaeSource: vaeSource,
+                    tilingSource: tilingSource
+                )
+                : nil
+            let archivePath = archiveURL?.path
+            usedArchivePath = archivePath
+
+            let ref: UpcelloEngineRef? = url.path.withCString { pathC in
+                ditSource.withCString { ditC in
+                    vaeSource.withCString { vaeC in
+                        tilingSource.withCString { tilingC in
+                            errBuf.withUnsafeMutableBufferPointer { errPtr in
+                                if let archivePath {
+                                    return archivePath.withCString { archC in
+                                        unsafe upcello_engine_create_with_metallib(pathC, nil, ditC, vaeC, tilingC, archC, activationHeapMiB, errPtr.baseAddress)
+                                    }
+                                } else {
+                                    return unsafe upcello_engine_create_with_metallib(pathC, nil, ditC, vaeC, tilingC, nil, activationHeapMiB, errPtr.baseAddress)
                                 }
-                            } else {
-                                return unsafe upcello_engine_create(pathC, ditC, vaeC, tilingC, nil, activationHeapMiB, errPtr.baseAddress)
                             }
                         }
                     }
                 }
             }
+            unsafe createdRef = unsafe ref
         }
-        guard let validRef = unsafe ref else {
+
+        guard let validRef = unsafe createdRef else {
             let msg = errBuf.withUnsafeBufferPointer { ptr in
                 unsafe ptr.baseAddress.map { unsafe String(cString: $0) } ?? "Unknown error"
             }
@@ -413,11 +535,11 @@ public actor UpcelloInferenceEngine {
         }
         handleBox = unsafe EngineHandleBox(validRef)
         loadedFingerprint = nextFP
-        loadedArchivePath = archivePath
+        loadedArchivePath = usedArchivePath
         if desiredProfilingEnabled {
             unsafe upcello_engine_set_profiling(validRef, true)
         }
-        return unsafe Self.makeStats(from: validRef, archivePath: archivePath)
+        return unsafe Self.makeStats(from: validRef, archivePath: usedArchivePath)
     }
 
     public func currentLoadStats() -> EngineLoadStats? {
@@ -503,6 +625,71 @@ public actor UpcelloInferenceEngine {
         onTileBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> ImageUpscaleOutput {
+        try unsafe upscaleRGBImageImpl(
+            srcRGBHWC: srcRGBHWC,
+            srcWidth: srcWidth,
+            srcHeight: srcHeight,
+            scale: scale,
+            creativity: creativity,
+            forceStrip512MiB: forceStrip512MiB,
+            resumeState: resumeState,
+            onTileProgress: onTileProgress,
+            onTileBoundary: onTileBoundary,
+            onTileBoundaryRaw: nil,
+            beforeRingAccumulate: nil,
+            shouldCancel: shouldCancel
+        )
+    }
+
+    /// Zero-copy resumable upscale overload delivering direct `UnsafeRawBufferPointer` views into
+    /// `bufRing` (with exact modulo-1024 active-band bounds) and newly finalized `outRGB` rows.
+    /// `beforeRingAccumulate` is invoked right before tile `N+1` mutates `bufRing` and again in a
+    /// scope guard before this call returns (on completion, pause, cancel, or error).
+    @unsafe
+    public func upscaleRGBImage(
+        srcRGBHWC: [Float],
+        srcWidth: Int,
+        srcHeight: Int,
+        scale: UpscaleFactor,
+        creativity: CreativityLevel = .balanced,
+        forceStrip512MiB: Bool = false,
+        resumeState: TileResumeState? = nil,
+        onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil,
+        onTileBoundaryRaw: @escaping @Sendable (TileBoundaryRawSnapshot) -> TileBoundaryAction,
+        beforeRingAccumulate: (@Sendable () -> Void)? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) throws -> ImageUpscaleOutput {
+        try unsafe upscaleRGBImageImpl(
+            srcRGBHWC: srcRGBHWC,
+            srcWidth: srcWidth,
+            srcHeight: srcHeight,
+            scale: scale,
+            creativity: creativity,
+            forceStrip512MiB: forceStrip512MiB,
+            resumeState: resumeState,
+            onTileProgress: onTileProgress,
+            onTileBoundary: nil,
+            onTileBoundaryRaw: onTileBoundaryRaw,
+            beforeRingAccumulate: beforeRingAccumulate,
+            shouldCancel: shouldCancel
+        )
+    }
+
+    @unsafe
+    private func upscaleRGBImageImpl(
+        srcRGBHWC: [Float],
+        srcWidth: Int,
+        srcHeight: Int,
+        scale: UpscaleFactor,
+        creativity: CreativityLevel,
+        forceStrip512MiB: Bool,
+        resumeState: TileResumeState?,
+        onTileProgress: (@Sendable (Int, Int, Double) -> Void)?,
+        onTileBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)?,
+        onTileBoundaryRaw: (@Sendable (TileBoundaryRawSnapshot) -> TileBoundaryAction)?,
+        beforeRingAccumulate: (@Sendable () -> Void)?,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) throws -> ImageUpscaleOutput {
         guard let h = unsafe handleBox?.raw else { throw UpcelloEngineError.modelNotLoaded }
         guard srcWidth > 0, srcHeight > 0 else {
             throw UpcelloEngineError.invalidInputShape("Source dimensions must be positive.")
@@ -531,10 +718,12 @@ public actor UpcelloInferenceEngine {
         let timestep = creativity.timestep(for: scale)
         let tIdx = UInt32(creativity.bakedIndex(for: scale))
 
-        let bridge = UpscaleCallbackBridge(
+        let bridge = unsafe UpscaleCallbackBridge(
             onProgress: onTileProgress,
             shouldCancel: shouldCancel,
             onBoundary: onTileBoundary,
+            onBoundaryRaw: onTileBoundaryRaw,
+            beforeRingAccumulate: beforeRingAccumulate,
             outWidth: outW
         )
         let unmanaged = unsafe Unmanaged.passRetained(bridge)
@@ -581,7 +770,47 @@ public actor UpcelloInferenceEngine {
             case .cancel: return UPCELLO_TILE_ACTION_CANCEL
             }
         }
+        let boundaryRawFn: UpcelloTileBoundaryRawCallback = { completed, total, emittedRows, newStart, newCount, ringPtr, ringLen, activeRowStart, activeRowCount, ringRowStrideBytes, tileMs, ctx in
+            guard let ctx = unsafe ctx else { return UPCELLO_TILE_ACTION_CONTINUE }
+            let b = unsafe Unmanaged<UpscaleCallbackBridge>.fromOpaque(ctx).takeUnretainedValue()
+            guard let handler = unsafe b.onBoundaryRaw else { return UPCELLO_TILE_ACTION_CONTINUE }
+            var newlyView: UnsafeRawBufferPointer? = nil
+            if newCount > 0, let base = unsafe b.outRGBBase {
+                let startElem = Int(newStart) * b.outWidth * 3
+                let byteCount = Int(newCount) * b.outWidth * 3 * MemoryLayout<Float>.stride
+                unsafe newlyView = unsafe UnsafeRawBufferPointer(start: UnsafeRawPointer(base.advanced(by: startElem)), count: byteCount)
+            }
+            var ringView: UnsafeRawBufferPointer? = nil
+            if let ringPtr = unsafe ringPtr, ringLen > 0 {
+                unsafe ringView = unsafe UnsafeRawBufferPointer(start: ringPtr, count: Int(ringLen))
+            }
+            let snap = unsafe TileBoundaryRawSnapshot(
+                completedTiles: Int(completed),
+                totalTiles: Int(total),
+                emittedRows: Int(emittedRows),
+                newlyEmittedStartRow: Int(newStart),
+                newlyEmittedRowCount: Int(newCount),
+                newlyEmittedRGBBytes: newlyView,
+                ringBufferBytes: ringView,
+                activeRingRowStart: Int(activeRowStart),
+                activeRingRowCount: Int(activeRowCount),
+                ringRowStrideBytes: Int(ringRowStrideBytes),
+                tileGpuMilliseconds: tileMs
+            )
+            switch unsafe handler(snap) {
+            case .continueRunning: return UPCELLO_TILE_ACTION_CONTINUE
+            case .pauseThermal: return UPCELLO_TILE_ACTION_PAUSE_THERMAL
+            case .cancel: return UPCELLO_TILE_ACTION_CANCEL
+            }
+        }
+        let beforeRingAccumFn: UpcelloBeforeRingAccumulateCallback = { _, _, ctx in
+            guard let ctx = unsafe ctx else { return }
+            let b = unsafe Unmanaged<UpscaleCallbackBridge>.fromOpaque(ctx).takeUnretainedValue()
+            b.beforeRingAccumulate?()
+        }
 
+        let hasRawBoundary = unsafe (onTileBoundaryRaw != nil)
+        let needsResumeConfig = (resumeState != nil || onTileBoundary != nil || hasRawBoundary || beforeRingAccumulate != nil)
         let raw: UpcelloImageUpscaleReport = srcRGBHWC.withUnsafeBufferPointer { inPtr in
             outRGB.withUnsafeMutableBufferPointer { outPtr in
                 unsafe bridge.outRGBBase = UnsafePointer(outPtr.baseAddress)
@@ -595,7 +824,10 @@ public actor UpcelloInferenceEngine {
                             resumeRingBytes: ringBuf.baseAddress,
                             resumeRingLength: UInt64(resumeState.ringBufferData.count),
                             boundaryCallback: onTileBoundary != nil ? boundaryFn : nil,
-                            boundaryUserData: userData
+                            boundaryUserData: userData,
+                            boundaryRawCallback: hasRawBoundary ? boundaryRawFn : nil,
+                            beforeRingAccumulateCallback: beforeRingAccumulate != nil ? beforeRingAccumFn : nil,
+                            rawCallbackUserData: userData
                         )
                         return withUnsafePointer(to: &cfg) { cfgPtr in
                             unsafe upcello_engine_upscale_rgb_image_resumable(
@@ -615,14 +847,17 @@ public actor UpcelloInferenceEngine {
                             )
                         }
                     }
-                } else if onTileBoundary != nil {
+                } else if needsResumeConfig {
                     var cfg = unsafe UpcelloTileResumeConfig(
                         resumeCompletedTiles: 0,
                         resumeEmittedRows: 0,
                         resumeRingBytes: nil,
                         resumeRingLength: 0,
-                        boundaryCallback: boundaryFn,
-                        boundaryUserData: userData
+                        boundaryCallback: onTileBoundary != nil ? boundaryFn : nil,
+                        boundaryUserData: userData,
+                        boundaryRawCallback: hasRawBoundary ? boundaryRawFn : nil,
+                        beforeRingAccumulateCallback: beforeRingAccumulate != nil ? beforeRingAccumFn : nil,
+                        rawCallbackUserData: userData
                     )
                     return withUnsafePointer(to: &cfg) { cfgPtr in
                         unsafe upcello_engine_upscale_rgb_image_resumable(
@@ -718,6 +953,109 @@ public actor UpcelloInferenceEngine {
         onTileBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?) {
+        try unsafe runCompleteUpscaleTurnImpl(
+            modelURL: modelURL,
+            activationHeapMiB: activationHeapMiB,
+            srcRGBHWC: srcRGBHWC,
+            srcWidth: srcWidth,
+            srcHeight: srcHeight,
+            workingWidth: workingWidth,
+            workingHeight: workingHeight,
+            wasDownscaledForOutputCap: wasDownscaledForOutputCap,
+            alphaPlane: alphaPlane,
+            gainMapPlane: gainMapPlane,
+            gainMapWidth: gainMapWidth,
+            gainMapHeight: gainMapHeight,
+            gainMapChannels: gainMapChannels,
+            scale: scale,
+            creativity: creativity,
+            forceStrip512MiB: forceStrip512MiB,
+            resumeState: resumeState,
+            onTileProgress: onTileProgress,
+            onTileBoundary: onTileBoundary,
+            onTileBoundaryRaw: nil,
+            beforeRingAccumulate: nil,
+            shouldCancel: shouldCancel
+        )
+    }
+
+    /// Zero-copy atomic upscale turn overload passing `TileBoundaryRawSnapshot` views directly into
+    /// `bufRing` and `outRGB` with `beforeRingAccumulate` draining before ring mutation or exit.
+    @unsafe
+    public func runCompleteUpscaleTurn(
+        modelURL: URL,
+        activationHeapMiB: UInt64 = 0,
+        srcRGBHWC: [Float],
+        srcWidth: Int,
+        srcHeight: Int,
+        workingWidth: Int,
+        workingHeight: Int,
+        wasDownscaledForOutputCap: Bool,
+        alphaPlane: [Float]?,
+        gainMapPlane: [Float]?,
+        gainMapWidth: Int,
+        gainMapHeight: Int,
+        gainMapChannels: Int,
+        scale: UpscaleFactor,
+        creativity: CreativityLevel = .balanced,
+        forceStrip512MiB: Bool = false,
+        resumeState: TileResumeState? = nil,
+        onTileProgress: (@Sendable (Int, Int, Double) -> Void)? = nil,
+        onTileBoundaryRaw: @escaping @Sendable (TileBoundaryRawSnapshot) -> TileBoundaryAction,
+        beforeRingAccumulate: (@Sendable () -> Void)? = nil,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) throws -> (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?) {
+        try unsafe runCompleteUpscaleTurnImpl(
+            modelURL: modelURL,
+            activationHeapMiB: activationHeapMiB,
+            srcRGBHWC: srcRGBHWC,
+            srcWidth: srcWidth,
+            srcHeight: srcHeight,
+            workingWidth: workingWidth,
+            workingHeight: workingHeight,
+            wasDownscaledForOutputCap: wasDownscaledForOutputCap,
+            alphaPlane: alphaPlane,
+            gainMapPlane: gainMapPlane,
+            gainMapWidth: gainMapWidth,
+            gainMapHeight: gainMapHeight,
+            gainMapChannels: gainMapChannels,
+            scale: scale,
+            creativity: creativity,
+            forceStrip512MiB: forceStrip512MiB,
+            resumeState: resumeState,
+            onTileProgress: onTileProgress,
+            onTileBoundary: nil,
+            onTileBoundaryRaw: onTileBoundaryRaw,
+            beforeRingAccumulate: beforeRingAccumulate,
+            shouldCancel: shouldCancel
+        )
+    }
+
+    @unsafe
+    private func runCompleteUpscaleTurnImpl(
+        modelURL: URL,
+        activationHeapMiB: UInt64,
+        srcRGBHWC: [Float],
+        srcWidth: Int,
+        srcHeight: Int,
+        workingWidth: Int,
+        workingHeight: Int,
+        wasDownscaledForOutputCap: Bool,
+        alphaPlane: [Float]?,
+        gainMapPlane: [Float]?,
+        gainMapWidth: Int,
+        gainMapHeight: Int,
+        gainMapChannels: Int,
+        scale: UpscaleFactor,
+        creativity: CreativityLevel,
+        forceStrip512MiB: Bool,
+        resumeState: TileResumeState?,
+        onTileProgress: (@Sendable (Int, Int, Double) -> Void)?,
+        onTileBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)?,
+        onTileBoundaryRaw: (@Sendable (TileBoundaryRawSnapshot) -> TileBoundaryAction)?,
+        beforeRingAccumulate: (@Sendable () -> Void)?,
+        shouldCancel: (@Sendable () -> Bool)?
+    ) throws -> (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?) {
         let effectiveHeapMiB: UInt64 = (activationHeapMiB > 0) ? activationHeapMiB : (forceStrip512MiB ? 512 : 0)
         let loadStats = try loadModel(at: modelURL, activationHeapMiB: effectiveHeapMiB)
 
@@ -751,7 +1089,7 @@ public actor UpcelloInferenceEngine {
             workingAlpha = alphaPlane
         }
 
-        let upscaled = try upscaleRGBImage(
+        let upscaled = try unsafe upscaleRGBImageImpl(
             srcRGBHWC: workingRGB,
             srcWidth: workingWidth,
             srcHeight: workingHeight,
@@ -761,6 +1099,8 @@ public actor UpcelloInferenceEngine {
             resumeState: resumeState,
             onTileProgress: onTileProgress,
             onTileBoundary: onTileBoundary,
+            onTileBoundaryRaw: onTileBoundaryRaw,
+            beforeRingAccumulate: beforeRingAccumulate,
             shouldCancel: shouldCancel
         )
 
@@ -1007,31 +1347,33 @@ public actor UpcelloInferenceEngine {
     }
 
     private static let profileBucketMeta: [(id: String, stage: String, gflopsPerDispatch: Double?)] = [
-        ("dit.patchify",           "DiT",     0.0042),
-        ("dit.adaln_quant",        "DiT",     nil),
-        ("dit.qkv_linear",         "DiT",     161.061),
-        ("dit.qk_rope_split",      "DiT",     nil),
-        ("dit.flash_attn",         "DiT",     17.180),
-        ("dit.attn_out_quant",     "DiT",     nil),
-        ("dit.attn_out_linear",    "DiT",     53.687),
-        ("dit.ff_in_w8_bf16",      "DiT",     214.748),
-        ("dit.ff_out_quant",       "DiT",     nil),
-        ("dit.ff_out_w8_bf16",     "DiT",     214.748),
-        ("dit.final_out",          "DiT",     0.0042),
-        ("vae_enc.io_rgb",         "VAE Enc", nil),
-        ("vae_enc.conv3x3",        "VAE Enc", nil),
-        ("vae_enc.conv1x1",        "VAE Enc", nil),
-        ("vae_enc.groupnorm_silu", "VAE Enc", nil),
-        ("vae_enc.mid_attn",       "VAE Enc", nil),
-        ("vae_dec.io_rgb",         "VAE Dec", nil),
-        ("vae_dec.conv3x3",        "VAE Dec", nil),
-        ("vae_dec.conv1x1",        "VAE Dec", nil),
-        ("vae_dec.groupnorm_silu", "VAE Dec", nil),
-        ("vae_dec.mid_attn",       "VAE Dec", nil),
-        ("vae_dec.upsample_strip", "VAE Dec", nil),
-        ("tiling.bicubic",         "Tiling",  nil),
-        ("tiling.hann_blend",      "Tiling",  nil),
-        ("tiling.row_finalize",    "Tiling",  nil),
+        ("dit.patchify",              "DiT",     0.0042),
+        ("dit.adaln_quant",           "DiT",     nil),
+        ("dit.qkv_linear",            "DiT",     161.061),
+        ("dit.qk_rope_split",         "DiT",     nil),
+        ("dit.flash_attn",            "DiT",     171.799),
+        ("dit.attn_out_quant",        "DiT",     nil),
+        ("dit.attn_out_linear",       "DiT",     53.687),
+        ("dit.ff_in_w8_bf16",         "DiT",     214.748),
+        ("dit.ff_out_quant",          "DiT",     nil),
+        ("dit.ff_out_w8_bf16",        "DiT",     214.748),
+        ("dit.final_out",             "DiT",     0.0042),
+        ("vae_enc.io_rgb",            "VAE Enc", nil),
+        ("vae_enc.conv3x3",           "VAE Enc", nil),
+        ("vae_enc.conv1x1",           "VAE Enc", nil),
+        ("vae_enc.groupnorm_silu",    "VAE Enc", nil),
+        ("vae_enc.mid_flash_attn",    "VAE Enc", 549.756),
+        ("vae_enc.mid_linear",        "VAE Enc", nil),
+        ("vae_dec.io_rgb",            "VAE Dec", nil),
+        ("vae_dec.conv3x3",           "VAE Dec", nil),
+        ("vae_dec.conv1x1",           "VAE Dec", nil),
+        ("vae_dec.groupnorm_silu",    "VAE Dec", nil),
+        ("vae_dec.mid_flash_attn",    "VAE Dec", 549.756),
+        ("vae_dec.mid_linear",        "VAE Dec", nil),
+        ("vae_dec.upsample_strip",    "VAE Dec", nil),
+        ("tiling.bicubic",            "Tiling",  nil),
+        ("tiling.hann_blend",         "Tiling",  nil),
+        ("tiling.row_finalize",       "Tiling",  nil),
     ]
 
     private static func thermalStateName(_ state: ProcessInfo.ThermalState) -> String {

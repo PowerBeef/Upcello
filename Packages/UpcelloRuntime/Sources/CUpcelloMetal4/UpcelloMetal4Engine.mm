@@ -10,50 +10,6 @@
 
 using namespace upcello;
 
-namespace upcello {
-
-id<MTLComputePipelineState> compileCachedPSO(
-    UpcelloMetal4EngineOpaque *eng,
-    __strong id<MTLLibrary> &lazyLib,
-    const char *mslSourceUTF8,
-    NSString *fnName,
-    NSUInteger reqThreads,
-    NSError **outError
-) {
-    if (lazyLib == nil) {
-        MTLCompileOptions *co = [[MTLCompileOptions alloc] init];
-        co.languageVersion = MTLLanguageVersion4_1;
-        lazyLib = [eng->device newLibraryWithSource:@(mslSourceUTF8) options:co error:outError];
-        if (!lazyLib) return nil;
-    }
-
-    MTL4LibraryFunctionDescriptor *fn = [[MTL4LibraryFunctionDescriptor alloc] init];
-    fn.library = lazyLib;
-    fn.name = fnName;
-    MTL4ComputePipelineDescriptor *pd = [[MTL4ComputePipelineDescriptor alloc] init];
-    pd.computeFunctionDescriptor = fn;
-    if (reqThreads > 0) {
-        pd.requiredThreadsPerThreadgroup = MTLSizeMake(reqThreads, 1, 1);
-    }
-
-    // 1. Fast warm path: load directly from MTL4Archive when present on disk
-    if (eng->loadedArchive != nil) {
-        NSError *archErr = nil;
-        id<MTLComputePipelineState> cached = [eng->loadedArchive newComputePipelineStateWithDescriptor:pd error:&archErr];
-        if (cached != nil) {
-            return cached;
-        }
-        eng->psoArchiveHadMiss = true;
-    } else {
-        eng->psoArchiveHadMiss = true;
-    }
-
-    // 2. Fallback / cold path: compile via MTL4Compiler (with lookupArchives if archive existed)
-    return [eng->compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:eng->lookupTaskOpts error:outError];
-}
-
-} // namespace upcello
-
 namespace {
 
 #pragma pack(push, 1)
@@ -257,7 +213,6 @@ inline void encodeMatmulProjection(
         [eng->argTable setAddress:(eng->bufParams.gpuAddress + k2ParamSlot) atIndex:6];
         [enc setComputePipelineState:eng->psoMatmulBF16];
     }
-    [enc setArgumentTable:eng->argTable];
     [enc dispatchThreadgroups:MTLSizeMake(wb.N / 64u, kSeqLen / 64u, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
@@ -282,7 +237,6 @@ bool snapshotXResToFloat(UpcelloMetal4EngineOpaque *eng, float *dstFloat, NSStri
 
     [eng->allocator reset];
     [eng->cmdBuf beginCommandBufferWithAllocator:eng->allocator];
-    [eng->cmdBuf useResidencySet:eng->arenaResidencySet];
     id<MTL4ComputeCommandEncoder> enc = [eng->cmdBuf computeCommandEncoder];
     [enc copyFromBuffer:eng->bufXRes
            sourceOffset:0
@@ -314,12 +268,36 @@ UpcelloEngineRef upcello_engine_create(
     uint64_t activationHeapMiB,
     char errorMessageOut[512]
 ) {
+    return upcello_engine_create_with_metallib(
+        upcmFilePathUTF8,
+        nullptr,
+        ditMslSourceUTF8,
+        vaeMslSourceUTF8,
+        tilingMslSourceUTF8,
+        psoArchivePathUTF8,
+        activationHeapMiB,
+        errorMessageOut
+    );
+}
+
+UpcelloEngineRef upcello_engine_create_with_metallib(
+    const char *upcmFilePathUTF8,
+    const char *metallibPathUTF8,
+    const char *ditMslSourceUTF8,
+    const char *vaeMslSourceUTF8,
+    const char *tilingMslSourceUTF8,
+    const char *psoArchivePathUTF8,
+    uint64_t activationHeapMiB,
+    char errorMessageOut[512]
+) {
     @autoreleasepool {
       try { @try {
         const double initStart = CFAbsoluteTimeGetCurrent();
         if (errorMessageOut) errorMessageOut[0] = '\0';
-        if (!upcmFilePathUTF8 || !ditMslSourceUTF8) {
-            copyErr(errorMessageOut, @"Missing UPCM path or DiT MSL 4.1 source.");
+        const bool hasMetallibPath = (metallibPathUTF8 != nullptr && metallibPathUTF8[0] != '\0');
+        const bool hasDitSource = (ditMslSourceUTF8 != nullptr && ditMslSourceUTF8[0] != '\0');
+        if (!upcmFilePathUTF8 || (!hasMetallibPath && !hasDitSource)) {
+            copyErr(errorMessageOut, @"Missing UPCM path or Metal 4.1 shader library/source.");
             return nullptr;
         }
 
@@ -328,6 +306,9 @@ UpcelloEngineRef upcello_engine_create(
             copyErr(errorMessageOut, @"Apple10 + Metal 4 device required.");
             return nullptr;
         }
+#if !TARGET_OS_IPHONE
+        device.shouldMaximizeConcurrentCompilation = YES;
+#endif
 
         int fd = open(upcmFilePathUTF8, O_RDONLY);
         if (fd < 0) {
@@ -411,7 +392,8 @@ UpcelloEngineRef upcello_engine_create(
             return nullptr;
         }
 
-        UpcelloMetal4EngineOpaque *eng = new UpcelloMetal4EngineOpaque();
+        std::unique_ptr<UpcelloMetal4EngineOpaque> engOwner(new UpcelloMetal4EngineOpaque());
+        UpcelloMetal4EngineOpaque *eng = engOwner.get();
         eng->device = device;
         eng->mmapBuf = mmapBuf;
         eng->fileSize = fileSize;
@@ -424,10 +406,22 @@ UpcelloEngineRef upcello_engine_create(
         for (id item in tsArr) {
             if (![item isKindOfClass:[NSNumber class]]) {
                 copyErr(errorMessageOut, @"UPCM manifest baked_timesteps contains non-numeric entry.");
-                delete eng;
                 return nullptr;
             }
             eng->bakedTimesteps.push_back([(NSNumber *)item floatValue]);
+        }
+
+        // Index manifest tensors early so we know whether VAE weights are present before launching PSO batch
+        id rawTensors = manifest[@"tensors"];
+        if (![rawTensors isKindOfClass:[NSArray class]]) {
+            copyErr(errorMessageOut, @"UPCM manifest missing tensors array.");
+            return nullptr;
+        }
+        NSMutableDictionary<NSString *, NSDictionary *> *tensorMap = [NSMutableDictionary dictionary];
+        for (id entry in (NSArray *)rawTensors) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            id name = ((NSDictionary *)entry)[@"name"];
+            if ([name isKindOfClass:[NSString class]]) tensorMap[(NSString *)name] = (NSDictionary *)entry;
         }
 
         eng->queue = [device newMTL4CommandQueueWithDescriptor:[[MTL4CommandQueueDescriptor alloc] init] error:&error];
@@ -457,9 +451,12 @@ UpcelloEngineRef upcello_engine_create(
 
         MTL4CompilerDescriptor *cd = [[MTL4CompilerDescriptor alloc] init];
         cd.label = @"UpcelloMetal4Compiler";
-        if (serializer != nil) {
-            cd.pipelineDataSetSerializer = serializer;
-        }
+        // NOTE: Do NOT attach `pipelineDataSetSerializer` to the concurrent async compiler.
+        // On macOS 27.2 (`Metal 383.1`), concurrent async `MTL4Compiler` tasks with an attached
+        // `MTL4PipelineDataSetSerializer` race inside `MTLHashKey::getHashTools` / `_MTLBinaryArchive`
+        // under cold XPC compilation (including `MTL_DEBUG_LAYER=1`). Instead, compile all PSOs in
+        // parallel on `eng->compiler` (fast multi-core path), then record into a dedicated serial
+        // `serializerCompiler` once Metal's device cache is warm.
         eng->compiler = [device newCompilerWithDescriptor:cd error:&error];
         MTL4ArgumentTableDescriptor *ad = [[MTL4ArgumentTableDescriptor alloc] init];
         ad.maxBufferBindCount = 12;
@@ -467,47 +464,190 @@ UpcelloEngineRef upcello_engine_create(
         eng->argTable = [device newArgumentTableWithDescriptor:ad error:&error];
         if (!eng->queue || !eng->allocator || !eng->cmdBuf || !eng->compiler || !eng->argTable) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"Metal 4.1 queue/compiler init failed: %@", error.localizedDescription]);
-            delete eng;
             return nullptr;
         }
 
-        // Compile DiT PSOs (with MTL4Archive fast lookup!)
+        // Load precompiled `.metallib` (fast path) OR compile `.metal` sources concurrently via MTL4Compiler
         const double psoStart = CFAbsoluteTimeGetCurrent();
         __strong id<MTLLibrary> ditLib = nil;
-        auto makePSO = [&](NSString *fnName, NSUInteger reqThreads, NSError **outErr) -> id<MTLComputePipelineState> {
-            return compileCachedPSO(eng, ditLib, ditMslSourceUTF8, fnName, reqThreads, outErr);
+        __strong id<MTLLibrary> vaeLib = nil;
+        __strong id<MTLLibrary> tilingLib = nil;
+        bool wantVAE = (vaeMslSourceUTF8 != nullptr && vaeMslSourceUTF8[0] != '\0');
+        bool wantTiling = (tilingMslSourceUTF8 != nullptr && tilingMslSourceUTF8[0] != '\0');
+
+        if (hasMetallibPath) {
+            NSError *libErr = nil;
+            NSURL *libURL = [NSURL fileURLWithPath:@(metallibPathUTF8)];
+            id<MTLLibrary> unifiedLib = [device newLibraryWithURL:libURL error:&libErr];
+            if (unifiedLib != nil) {
+                ditLib = unifiedLib;
+                if (tensorMap[@"vae.encoder.conv_in.weight_hwio"] != nil) {
+                    vaeLib = unifiedLib;
+                    wantVAE = true;
+                }
+                tilingLib = unifiedLib;
+                wantTiling = true;
+            } else if (!hasDitSource) {
+                copyErr(errorMessageOut, [NSString stringWithFormat:@"Failed loading precompiled metallib '%s': %@", metallibPathUTF8, libErr.localizedDescription]);
+                return nullptr;
+            }
+        }
+
+        if (ditLib == nil) {
+            struct AsyncLibState {
+                std::mutex mtx;
+                NSError *firstErr = nil;
+            };
+            auto libState = std::make_shared<AsyncLibState>();
+            dispatch_group_t libGroup = dispatch_group_create();
+            NSMutableArray<id<MTL4CompilerTask>> *libTasks = [NSMutableArray arrayWithCapacity:3];
+            NSMutableArray<MTL4LibraryDescriptor *> *libDescs = [NSMutableArray arrayWithCapacity:3];
+            auto compileLibAsync = [&](const char *srcUTF8, NSString *libName, __strong id<MTLLibrary> *outLib) {
+                if (!srcUTF8 || srcUTF8[0] == '\0') return;
+                MTLCompileOptions *co = [[MTLCompileOptions alloc] init];
+                co.languageVersion = MTLLanguageVersion4_1;
+                MTL4LibraryDescriptor *ld = [[MTL4LibraryDescriptor alloc] init];
+                ld.source = @(srcUTF8);
+                ld.options = co;
+                ld.name = libName;
+                [libDescs addObject:ld];
+                dispatch_group_enter(libGroup);
+                id<MTL4CompilerTask> task = [eng->compiler newLibraryWithDescriptor:ld completionHandler:^(id<MTLLibrary> lib, NSError *err) {
+                    {
+                        std::lock_guard<std::mutex> lk(libState->mtx);
+                        if (lib != nil) {
+                            *outLib = lib;
+                        } else if (libState->firstErr == nil) {
+                            libState->firstErr = err ?: [NSError errorWithDomain:@"UpcelloEngine" code:21
+                                                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"MSL library compile failed for '%@'.", libName]}];
+                        }
+                    }
+                    dispatch_group_leave(libGroup);
+                }];
+                if (task != nil) {
+                    [libTasks addObject:task];
+                }
+            };
+
+            compileLibAsync(ditMslSourceUTF8, @"UpcelloDiTKernels", &ditLib);
+            if (wantVAE) {
+                compileLibAsync(vaeMslSourceUTF8, @"UpcelloVAEKernels", &vaeLib);
+            }
+            if (wantTiling) {
+                compileLibAsync(tilingMslSourceUTF8, @"UpcelloTilingKernels", &tilingLib);
+            }
+            for (id<MTL4CompilerTask> task in libTasks) {
+                [task waitUntilCompleted];
+            }
+            dispatch_group_wait(libGroup, DISPATCH_TIME_FOREVER);
+            [libTasks removeAllObjects];
+            [libDescs removeAllObjects];
+
+            if (!ditLib || (wantVAE && !vaeLib) || (wantTiling && !tilingLib)) {
+                copyErr(errorMessageOut, [NSString stringWithFormat:@"MSL 4.1 library compilation failed: %@", libState->firstErr.localizedDescription]);
+                return nullptr;
+            }
+        }
+
+        // Assemble unified PSO batch (DiT + VAE + Tiling) — all 36 kernels dispatch exact multiples of 32 threads!
+        std::vector<PSOBatchItem> psoBatch;
+        psoBatch.reserve(36);
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_patchify_in_layer",     0,   true, &eng->psoPatchify});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_adaln_quant",           0,   true, &eng->psoAdaLNQuant});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_quantize_tokens",       0,   true, &eng->psoQuantTokens});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_matmul_w8a8",           128, true, &eng->psoMatmulW8A8});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_matmul_bf16",           128, true, &eng->psoMatmulBF16});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_qk_rmsnorm_rope_split", 0,   true, &eng->psoQKRopeSplit});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_flash_attention_d128",  128, true, &eng->psoFlashAttnD128});
+        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_out_unpatchify_flow",   0,   true, &eng->psoOutUnpatchFlow});
+        if (wantVAE) {
+            collectVAEPSOs(eng, vaeLib, psoBatch);
+        }
+        if (wantTiling) {
+            collectTilingPSOs(eng, tilingLib, psoBatch);
+        }
+
+        // Launch warm MTL4Archive lookups synchronously and cold compiles in parallel via async MTL4Compiler!
+        // Declared AFTER engOwner so RAII destroys psoWaitGuard BEFORE engOwner on any early error return.
+        struct AsyncPSOState {
+            std::mutex mtx;
+            NSError *firstErr = nil;
+            bool anyFailed = false;
         };
+        auto psoState = std::make_shared<AsyncPSOState>();
+        dispatch_group_t psoGroup = dispatch_group_create();
+        NSMutableArray<id<MTL4CompilerTask>> *psoTasks = [NSMutableArray arrayWithCapacity:psoBatch.size()];
+        NSMutableArray<MTL4ComputePipelineDescriptor *> *psoDescs = [NSMutableArray arrayWithCapacity:psoBatch.size()];
+        struct GroupWaitGuard {
+            dispatch_group_t group;
+            NSMutableArray<id<MTL4CompilerTask>> *tasks;
+            bool active = false;
+            void waitNow() {
+                if (active) {
+                    for (id<MTL4CompilerTask> task in tasks) {
+                        [task waitUntilCompleted];
+                    }
+                    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+                    [tasks removeAllObjects];
+                    active = false;
+                }
+            }
+            ~GroupWaitGuard() { waitNow(); }
+        } psoWaitGuard{psoGroup, psoTasks, false};
 
-        eng->psoPatchify       = makePSO(@"dit_patchify_in_layer", 0, &error);
-        eng->psoAdaLNQuant     = makePSO(@"dit_adaln_quant", 0, &error);
-        eng->psoQuantTokens    = makePSO(@"dit_quantize_tokens", 0, &error);
-        eng->psoMatmulW8A8     = makePSO(@"dit_matmul_w8a8", 128, &error);
-        eng->psoMatmulBF16     = makePSO(@"dit_matmul_bf16", 128, &error);
-        eng->psoQKRopeSplit    = makePSO(@"dit_qk_rmsnorm_rope_split", 0, &error);
-        eng->psoFlashAttnD128  = makePSO(@"dit_flash_attention_d128", 128, &error);
-        eng->psoOutUnpatchFlow = makePSO(@"dit_out_unpatchify_flow", 0, &error);
+        for (const PSOBatchItem &item : psoBatch) {
+            MTL4LibraryFunctionDescriptor *fn = [[MTL4LibraryFunctionDescriptor alloc] init];
+            fn.library = item.library;
+            fn.name = item.fnName;
+            MTL4ComputePipelineDescriptor *pd = [[MTL4ComputePipelineDescriptor alloc] init];
+            pd.computeFunctionDescriptor = fn;
+            pd.threadGroupSizeIsMultipleOfThreadExecutionWidth = item.tgMultipleOf32 ? YES : NO;
+            if (item.reqThreads > 0) {
+                pd.requiredThreadsPerThreadgroup = MTLSizeMake(item.reqThreads, 1, 1);
+            }
 
-        if (!eng->psoPatchify || !eng->psoAdaLNQuant || !eng->psoQuantTokens ||
-            !eng->psoMatmulW8A8 || !eng->psoMatmulBF16 ||
-            !eng->psoQKRopeSplit || !eng->psoFlashAttnD128 || !eng->psoOutUnpatchFlow) {
-            copyErr(errorMessageOut, [NSString stringWithFormat:@"DiT PSO creation failed: %@", error.localizedDescription]);
-            delete eng;
-            return nullptr;
+            if (eng->loadedArchive != nil) {
+                NSError *archErr = nil;
+                id<MTLComputePipelineState> cached = [eng->loadedArchive newComputePipelineStateWithDescriptor:pd error:&archErr];
+                if (cached != nil) {
+                    *(item.targetSlot) = cached;
+                    continue;
+                }
+                eng->psoArchiveHadMiss = true;
+            } else {
+                eng->psoArchiveHadMiss = true;
+            }
+
+            psoWaitGuard.active = true;
+            [psoDescs addObject:pd];
+            __strong id<MTLComputePipelineState> *slot = item.targetSlot;
+            NSString *nameCopy = item.fnName;
+            dispatch_group_enter(psoGroup);
+            id<MTL4CompilerTask> task = [eng->compiler newComputePipelineStateWithDescriptor:pd
+                                                                         compilerTaskOptions:eng->lookupTaskOpts
+                                                                           completionHandler:^(id<MTLComputePipelineState> pso, NSError *err) {
+                {
+                    std::lock_guard<std::mutex> lk(psoState->mtx);
+                    if (pso != nil) {
+                        *slot = pso;
+                    } else {
+                        psoState->anyFailed = true;
+                        if (psoState->firstErr == nil) {
+                            psoState->firstErr = err ?: [NSError errorWithDomain:@"UpcelloEngine" code:20
+                                                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Async PSO creation failed for '%@'.", nameCopy]}];
+                        }
+                    }
+                }
+                dispatch_group_leave(psoGroup);
+            }];
+            if (task != nil) {
+                [psoTasks addObject:task];
+            }
         }
-        double psoElapsedMs = (CFAbsoluteTimeGetCurrent() - psoStart) * 1000.0;
 
-        // Index manifest tensors safely
-        id rawTensors = manifest[@"tensors"];
-        if (![rawTensors isKindOfClass:[NSArray class]]) {
-            copyErr(errorMessageOut, @"UPCM manifest missing tensors array.");
-            delete eng;
-            return nullptr;
-        }
-        NSMutableDictionary<NSString *, NSDictionary *> *tensorMap = [NSMutableDictionary dictionary];
-        for (id entry in (NSArray *)rawTensors) {
-            if (![entry isKindOfClass:[NSDictionary class]]) continue;
-            id name = ((NSDictionary *)entry)[@"name"];
-            if ([name isKindOfClass:[NSString class]]) tensorMap[(NSString *)name] = (NSDictionary *)entry;
+        double psoElapsedMs = 0.0;
+        if (!psoWaitGuard.active) {
+            psoElapsedMs = (CFAbsoluteTimeGetCurrent() - psoStart) * 1000.0;
         }
 
         auto requireOffset = ^bool(NSString *name, uint64_t requiredBytes, uint64_t &outOff) {
@@ -543,11 +683,10 @@ UpcelloEngineRef upcello_engine_create(
             !requireOffset(@"rope.sin_h", ropeTableBytes, eng->ropeSinHOffset) ||
             !requireOffset(@"rope.cos_w", ropeTableBytes, eng->ropeCosWOffset) ||
             !requireOffset(@"rope.sin_w", ropeTableBytes, eng->ropeSinWOffset)) {
-            delete eng;
             return nullptr;
         }
 
-        // Bind all DiT blocks zero-copy
+        // Bind all DiT blocks zero-copy (runs in parallel with async shader compilation!)
         eng->weightAllocations = [NSMutableArray array];
         eng->vaeAuxAllocations = [NSMutableArray array];
         [eng->weightAllocations addObject:eng->mmapBuf];
@@ -580,7 +719,6 @@ UpcelloEngineRef upcello_engine_create(
                 if (error && errorMessageOut && errorMessageOut[0] == '\0') {
                     copyErr(errorMessageOut, error.localizedDescription);
                 }
-                delete eng;
                 return nullptr;
             }
         }
@@ -589,7 +727,6 @@ UpcelloEngineRef upcello_engine_create(
         const uint64_t heapMiB = (activationHeapMiB > 0) ? activationHeapMiB : 768ull;
         if (heapMiB < 512ull || heapMiB > 4096ull) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"Invalid activationHeapMiB %llu (must be 512..4096 MiB).", heapMiB]);
-            delete eng;
             return nullptr;
         }
         eng->heapSizeBytes = heapMiB * 1024ull * 1024ull;
@@ -602,7 +739,6 @@ UpcelloEngineRef upcello_engine_create(
         eng->activationHeap = [device newHeapWithDescriptor:hd];
         if (!eng->activationHeap) {
             copyErr(errorMessageOut, @"Failed allocating unified placement MTLHeap.");
-            delete eng;
             return nullptr;
         }
 
@@ -634,7 +770,6 @@ UpcelloEngineRef upcello_engine_create(
         if (!eng->bufXRes || !eng->bufHBF16 || !eng->bufQ || !eng->bufK || !eng->bufV ||
             !eng->bufOBF16 || !eng->bufHI8 || !eng->bufActScale || !eng->bufDecInNHWC) {
             copyErr(errorMessageOut, @"Failed sub-allocating DiT activation buffers inside placement heap.");
-            delete eng;
             return nullptr;
         }
 
@@ -661,7 +796,6 @@ UpcelloEngineRef upcello_engine_create(
         if (!eng->tenHBF16_2560 || !eng->tenHBF16_10240 || !eng->tenOBF16_2560 ||
             !eng->tenHI8_2560 || !eng->tenHI8_10240 || !eng->tenQ || !eng->tenK || !eng->tenV) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"Activation MTLTensor bind failed: %@", error.localizedDescription]);
-            delete eng;
             return nullptr;
         }
 
@@ -678,7 +812,6 @@ UpcelloEngineRef upcello_engine_create(
         if (!eng->bufZLqShared || !eng->bufPredShared || !eng->bufZHrShared || !eng->bufRgbShared ||
             !eng->bufParams || !eng->bufVAEParams || !eng->bufDummy) {
             copyErr(errorMessageOut, @"Failed allocating Metal 4.1 shared staging/parameter buffers.");
-            delete eng;
             return nullptr;
         }
         std::memset(eng->bufParams.contents, 0, 4096);
@@ -703,50 +836,79 @@ UpcelloEngineRef upcello_engine_create(
         writeParam(kSlotK2_FFIn,       &pK2FFIn,      sizeof(K2Params));
         writeParam(kSlotK2_FFOut,      &pK2FFOut,     sizeof(K2Params));
 
-        // Optional FLUX.1-schnell VAE initialization (adds VAE weights to weightAllocations & VAE bufs to vaeAuxAllocations)
-        if (vaeMslSourceUTF8 && vaeMslSourceUTF8[0] != '\0') {
-            const double vaePsoStart = CFAbsoluteTimeGetCurrent();
-            if (!initVAE(eng, vaeMslSourceUTF8, tensorMap, &error)) {
+        // Optional FLUX.1-schnell VAE weight & placement heap binding (runs in parallel with async shader compile!)
+        if (wantVAE) {
+            if (!initVAEWeightsAndHeap(eng, tensorMap, &error)) {
                 copyErr(errorMessageOut, [NSString stringWithFormat:@"VAE init failed: %@", error.localizedDescription]);
-                delete eng;
                 return nullptr;
             }
-            psoElapsedMs += (CFAbsoluteTimeGetCurrent() - vaePsoStart) * 1000.0;
         }
 
-        // Optional K7 Tiling kernels initialization
-        if (tilingMslSourceUTF8 && tilingMslSourceUTF8[0] != '\0') {
-            const double tilPsoStart = CFAbsoluteTimeGetCurrent();
-            if (!initTiling(eng, tilingMslSourceUTF8, &error)) {
-                copyErr(errorMessageOut, [NSString stringWithFormat:@"Tiling init failed: %@", error.localizedDescription]);
-                delete eng;
+        // Wait for all parallel async PSO compilations to finish before archive serialization & residency build
+        if (psoWaitGuard.active) {
+            psoWaitGuard.waitNow();
+            psoElapsedMs = (CFAbsoluteTimeGetCurrent() - psoStart) * 1000.0;
+        }
+        if (psoState->anyFailed) {
+            copyErr(errorMessageOut, [NSString stringWithFormat:@"Metal 4.1 PSO creation failed: %@", psoState->firstErr.localizedDescription]);
+            return nullptr;
+        }
+        for (const PSOBatchItem &item : psoBatch) {
+            if (*(item.targetSlot) == nil) {
+                copyErr(errorMessageOut, [NSString stringWithFormat:@"Missing compiled Metal 4.1 PSO '%@'.", item.fnName]);
                 return nullptr;
             }
-            psoElapsedMs += (CFAbsoluteTimeGetCurrent() - tilPsoStart) * 1000.0;
+        }
+        if (wantTiling) {
+            eng->hasTiling = true;
         }
 
         // Flush newly captured PSO binaries to disk MTL4Archive (backup-excluded per Guideline 2.23).
+        // Record into `serializer` sequentially on a dedicated serializer-attached compiler after the
+        // parallel compile has warmed Metal's shader cache (avoids concurrent MTL4PipelineDataSetSerializer
+        // race in macOS 27.2 `MTLHashKey::getHashTools`), then flush atomically to disk.
         // If an existing archive missed any PSO (e.g., partial/stale driver cache), unlink it so the
         // next launch cleanly serializes a complete archive instead of cold-compiling forever.
-        if (serializer != nil && archiveURL != nil) {
-            NSURL *parentDir = [archiveURL URLByDeletingLastPathComponent];
-            [[NSFileManager defaultManager] createDirectoryAtURL:parentDir withIntermediateDirectories:YES attributes:nil error:nil];
-            [parentDir setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
-            NSURL *tmpURL = [parentDir URLByAppendingPathComponent:[NSString stringWithFormat:@".%@.tmp-%u", archiveURL.lastPathComponent, arc4random()]];
-            NSError *serErr = nil;
-            if ([serializer serializeAsArchiveAndFlushToURL:tmpURL error:&serErr]) {
-                [[NSFileManager defaultManager] removeItemAtURL:archiveURL error:nil];
-                if ([[NSFileManager defaultManager] moveItemAtURL:tmpURL toURL:archiveURL error:nil]) {
-                    [archiveURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+        if (serializer != nil && archiveURL != nil && psoDescs.count > 0) {
+            MTL4CompilerDescriptor *serCd = [[MTL4CompilerDescriptor alloc] init];
+            serCd.label = @"UpcelloMetal4ArchiveSerializer";
+            serCd.pipelineDataSetSerializer = serializer;
+            NSError *serCompErr = nil;
+            id<MTL4Compiler> serCompiler = [device newCompilerWithDescriptor:serCd error:&serCompErr];
+            bool allCaptured = (serCompiler != nil);
+            if (allCaptured) {
+                for (MTL4ComputePipelineDescriptor *pd in psoDescs) {
+                    NSError *capErr = nil;
+                    id<MTLComputePipelineState> capPSO = [serCompiler newComputePipelineStateWithDescriptor:pd
+                                                                                        compilerTaskOptions:nil
+                                                                                                      error:&capErr];
+                    if (capPSO == nil) {
+                        allCaptured = false;
+                        break;
+                    }
+                }
+            }
+            if (allCaptured) {
+                NSURL *parentDir = [archiveURL URLByDeletingLastPathComponent];
+                [[NSFileManager defaultManager] createDirectoryAtURL:parentDir withIntermediateDirectories:YES attributes:nil error:nil];
+                [parentDir setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+                NSURL *tmpURL = [parentDir URLByAppendingPathComponent:[NSString stringWithFormat:@".%@.tmp-%u", archiveURL.lastPathComponent, arc4random()]];
+                NSError *serErr = nil;
+                if ([serializer serializeAsArchiveAndFlushToURL:tmpURL error:&serErr]) {
+                    [[NSFileManager defaultManager] removeItemAtURL:archiveURL error:nil];
+                    if ([[NSFileManager defaultManager] moveItemAtURL:tmpURL toURL:archiveURL error:nil]) {
+                        [archiveURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+                    } else {
+                        [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:nil];
+                    }
                 } else {
                     [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:nil];
                 }
-            } else {
-                [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:nil];
             }
         } else if (eng->loadedArchive != nil && eng->psoArchiveHadMiss && archiveURL != nil) {
             [[NSFileManager defaultManager] removeItemAtURL:archiveURL error:nil];
         }
+        [psoDescs removeAllObjects];
         eng->psoArchiveHit = (eng->loadedArchive != nil && !eng->psoArchiveHadMiss);
         eng->psoCompileMilliseconds = psoElapsedMs;
 
@@ -756,7 +918,6 @@ UpcelloEngineRef upcello_engine_create(
         eng->weightResidencySet = [device newResidencySetWithDescriptor:wrd error:&error];
         if (!eng->weightResidencySet) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"Weight residency set failed: %@", error.localizedDescription]);
-            delete eng;
             return nullptr;
         }
         std::vector<id<MTLAllocation>> rawWAllocs(eng->weightAllocations.count);
@@ -786,7 +947,6 @@ UpcelloEngineRef upcello_engine_create(
         eng->arenaResidencySet = [device newResidencySetWithDescriptor:ard error:&error];
         if (!eng->arenaResidencySet) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"Arena residency set failed: %@", error.localizedDescription]);
-            delete eng;
             return nullptr;
         }
         [eng->arenaResidencySet addAllocations:arenaList.data() count:arenaList.size()];
@@ -795,7 +955,7 @@ UpcelloEngineRef upcello_engine_create(
         eng->signpostLog = os_log_create("com.patricedery.upcello.engine", "Metal4");
 
         eng->totalInitMilliseconds = (CFAbsoluteTimeGetCurrent() - initStart) * 1000.0;
-        return eng;
+        return engOwner.release();
       } @catch (NSException *ex) {
         copyErr(errorMessageOut, [NSString stringWithFormat:@"Objective-C exception while initializing engine: %@ (%@)", ex.name, ex.reason]);
         return nullptr;
@@ -920,12 +1080,12 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             return engine->outCondOffset + elemIdx * sizeof(float);
         };
 
-        auto encodeBlockSafe = [&](id<MTL4ComputeCommandEncoder> enc, uint32_t i) {
+        auto encodeBlockSafe = [&](id<MTL4ComputeCommandEncoder> enc, uint32_t i, BarrierKind trailingBarrier) {
             const DiTBlockBinding &blk = engine->blocks[i];
             const uint64_t k1QKVSlot = (blk.qkv.dtype == 45u) ? kSlotK1_SQ_2560 : kSlotK1_BF16;
             const uint64_t qkvSmoothGPU = (blk.qkv.smoothScaleOffset != 0) ? (mmapGPU + blk.qkv.smoothScaleOffset) : dummyGPU;
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ADALN_QUANT);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ADALN_QUANT, BarrierKind::Compute);
                 [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:0];
                 [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 0u)) atIndex:1];
                 [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 1u)) atIndex:2];
@@ -935,19 +1095,16 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                 [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:6];
                 [engine->argTable setAddress:(paramsGPU + k1QKVSlot) atIndex:7];
                 [enc setComputePipelineState:engine->psoAdaLNQuant];
-                [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            encodeBarrier(enc);
 
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_QKV_LINEAR);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_QKV_LINEAR, BarrierKind::Compute);
                 encodeMatmulProjection(engine, enc, blk.qkv, engine->tenOBF16_2560, engine->tenHI8_2560, engine->bufHBF16, 0, 0, kSlotK2_QKV);
             }
-            encodeBarrier(enc);
 
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_QK_ROPE_SPLIT);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_QK_ROPE_SPLIT, BarrierKind::Compute);
                 [engine->argTable setAddress:engine->bufHBF16.gpuAddress atIndex:0];
                 [engine->argTable setAddress:(mmapGPU + blk.qNormOffset) atIndex:1];
                 [engine->argTable setAddress:(mmapGPU + blk.kNormOffset) atIndex:2];
@@ -959,25 +1116,21 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                 [engine->argTable setAddress:engine->bufK.gpuAddress atIndex:8];
                 [engine->argTable setAddress:engine->bufV.gpuAddress atIndex:9];
                 [enc setComputePipelineState:engine->psoQKRopeSplit];
-                [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(kNumHeads, kSeqLen, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
-            encodeBarrier(enc);
 
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FLASH_ATTN);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FLASH_ATTN, BarrierKind::Compute);
                 [engine->argTable setResource:engine->tenQ.gpuResourceID atBufferIndex:0];
                 [engine->argTable setResource:engine->tenK.gpuResourceID atBufferIndex:1];
                 [engine->argTable setResource:engine->tenV.gpuResourceID atBufferIndex:2];
                 [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:3];
                 [enc setComputePipelineState:engine->psoFlashAttnD128];
-                [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(kSeqLen / 64u, kNumHeads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-            encodeBarrier(enc);
 
             if (blk.attnOut.dtype == 45u) {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ATTN_OUT_QUANT);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ATTN_OUT_QUANT, BarrierKind::Compute);
                 const uint64_t sqGPU = (blk.attnOut.smoothScaleOffset != 0) ? (mmapGPU + blk.attnOut.smoothScaleOffset) : dummyGPU;
                 [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:0];
                 [engine->argTable setAddress:sqGPU atIndex:1];
@@ -985,13 +1138,11 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                 [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:3];
                 [engine->argTable setAddress:(paramsGPU + kSlotK1_SQ_2560) atIndex:4];
                 [enc setComputePipelineState:engine->psoQuantTokens];
-                [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                encodeBarrier(enc);
             }
 
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ATTN_OUT_LINEAR);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ATTN_OUT_LINEAR, BarrierKind::Compute);
                 encodeMatmulProjection(
                     engine, enc, blk.attnOut,
                     engine->tenOBF16_2560, engine->tenHI8_2560,
@@ -1001,12 +1152,11 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                     kSlotK2_AttnOut
                 );
             }
-            encodeBarrier(enc);
 
             const uint64_t k1FFSlot = (blk.ffIn.dtype == 45u) ? kSlotK1_SQ_2560 : kSlotK1_BF16;
             const uint64_t ffSmoothGPU = (blk.ffIn.smoothScaleOffset != 0) ? (mmapGPU + blk.ffIn.smoothScaleOffset) : dummyGPU;
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ADALN_QUANT);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ADALN_QUANT, BarrierKind::Compute);
                 [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:0];
                 [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 4u)) atIndex:1];
                 [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 5u)) atIndex:2];
@@ -1016,35 +1166,28 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                 [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:6];
                 [engine->argTable setAddress:(paramsGPU + k1FFSlot) atIndex:7];
                 [enc setComputePipelineState:engine->psoAdaLNQuant];
-                [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            encodeBarrier(enc);
 
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_IN_W8_BF16);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_IN_W8_BF16, BarrierKind::Compute);
                 encodeMatmulProjection(engine, enc, blk.ffIn, engine->tenOBF16_2560, engine->tenHI8_2560, engine->bufHBF16, 0, 0, kSlotK2_FFIn);
             }
-            encodeBarrier(enc);
 
             if (blk.ffOut.dtype == 45u) {
-                {
-                    ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_OUT_QUANT);
-                    const uint64_t sqGPU = (blk.ffOut.smoothScaleOffset != 0) ? (mmapGPU + blk.ffOut.smoothScaleOffset) : dummyGPU;
-                    [engine->argTable setAddress:engine->bufHBF16.gpuAddress atIndex:0];
-                    [engine->argTable setAddress:sqGPU atIndex:1];
-                    [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:2];
-                    [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:3];
-                    [engine->argTable setAddress:(paramsGPU + kSlotK1_SQ_10240) atIndex:4];
-                    [enc setComputePipelineState:engine->psoQuantTokens];
-                    [enc setArgumentTable:engine->argTable];
-                    [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                }
-                encodeBarrier(enc);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_OUT_QUANT, BarrierKind::Compute);
+                const uint64_t sqGPU = (blk.ffOut.smoothScaleOffset != 0) ? (mmapGPU + blk.ffOut.smoothScaleOffset) : dummyGPU;
+                [engine->argTable setAddress:engine->bufHBF16.gpuAddress atIndex:0];
+                [engine->argTable setAddress:sqGPU atIndex:1];
+                [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:2];
+                [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:3];
+                [engine->argTable setAddress:(paramsGPU + kSlotK1_SQ_10240) atIndex:4];
+                [enc setComputePipelineState:engine->psoQuantTokens];
+                [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
 
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_OUT_W8_BF16);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_OUT_W8_BF16, trailingBarrier);
                 encodeMatmulProjection(
                     engine, enc, blk.ffOut,
                     engine->tenHBF16_10240, engine->tenHI8_10240,
@@ -1054,7 +1197,6 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                     kSlotK2_FFOut
                 );
             }
-            encodeBarrier(enc);
         };
 
         const bool wantDiags = (diagPatchOut || diagBlk0Out || diagBlk25Out || diagBlk49Out);
@@ -1068,9 +1210,8 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             }
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
-            [engine->cmdBuf useResidencySet:engine->weightResidencySet];
-            [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
             id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            [enc setArgumentTable:engine->argTable];
             beginCBProfile(engine, enc);
             encodeWork(enc);
             endCBProfile(engine, enc);
@@ -1085,52 +1226,46 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             return true;
         };
 
-        auto encodePatchify = ^(id<MTL4ComputeCommandEncoder> enc) {
-            {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_PATCHIFY);
-                [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:0];
-                [engine->argTable setAddress:(mmapGPU + engine->inLayerWeightOffset) atIndex:1];
-                [engine->argTable setAddress:(mmapGPU + engine->inLayerBiasOffset) atIndex:2];
-                [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:3];
-                [enc setComputePipelineState:engine->psoPatchify];
-                [enc setArgumentTable:engine->argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(kModelDim / 64u, kSeqLen, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            }
-            encodeBarrier(enc);
+        auto encodePatchify = ^(id<MTL4ComputeCommandEncoder> enc, BarrierKind trailingBarrier) {
+            ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_PATCHIFY, trailingBarrier);
+            [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:0];
+            [engine->argTable setAddress:(mmapGPU + engine->inLayerWeightOffset) atIndex:1];
+            [engine->argTable setAddress:(mmapGPU + engine->inLayerBiasOffset) atIndex:2];
+            [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:3];
+            [enc setComputePipelineState:engine->psoPatchify];
+            [enc dispatchThreadgroups:MTLSizeMake(kModelDim / 64u, kSeqLen, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         };
 
         auto encodeFinalOut = ^(id<MTL4ComputeCommandEncoder> enc) {
-            {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FINAL_OUT);
-                [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:0];
-                [engine->argTable setAddress:(mmapGPU + outCondSlotOffset(0u)) atIndex:1];
-                [engine->argTable setAddress:(mmapGPU + outCondSlotOffset(1u)) atIndex:2];
-                [engine->argTable setAddress:dummyGPU atIndex:3];
-                [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:4];
-                [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:5];
-                [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:6];
-                [engine->argTable setAddress:(paramsGPU + kSlotK1_BF16) atIndex:7];
-                [enc setComputePipelineState:engine->psoAdaLNQuant];
-                [enc setArgumentTable:engine->argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                encodeBarrier(enc);
+            ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FINAL_OUT, BarrierKind::None);
+            [engine->argTable setAddress:engine->bufXRes.gpuAddress atIndex:0];
+            [engine->argTable setAddress:(mmapGPU + outCondSlotOffset(0u)) atIndex:1];
+            [engine->argTable setAddress:(mmapGPU + outCondSlotOffset(1u)) atIndex:2];
+            [engine->argTable setAddress:dummyGPU atIndex:3];
+            [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:4];
+            [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:5];
+            [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:6];
+            [engine->argTable setAddress:(paramsGPU + kSlotK1_BF16) atIndex:7];
+            [enc setComputePipelineState:engine->psoAdaLNQuant];
+            [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            encodeComputeBarrier(enc);
 
-                [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:0];
-                [engine->argTable setAddress:(mmapGPU + engine->outLayerWeightOffset) atIndex:1];
-                [engine->argTable setAddress:(mmapGPU + engine->outLayerBiasOffset) atIndex:2];
-                [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:3];
-                [engine->argTable setAddress:engine->bufPredShared.gpuAddress atIndex:4];
-                [engine->argTable setAddress:engine->bufZHrShared.gpuAddress atIndex:5];
-                [engine->argTable setAddress:decInTarget.gpuAddress atIndex:6];
-                [engine->argTable setAddress:(paramsGPU + kSlotK5b_Flow) atIndex:7];
-                [enc setComputePipelineState:engine->psoOutUnpatchFlow];
-                [enc setArgumentTable:engine->argTable];
-                [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            }
+            [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:0];
+            [engine->argTable setAddress:(mmapGPU + engine->outLayerWeightOffset) atIndex:1];
+            [engine->argTable setAddress:(mmapGPU + engine->outLayerBiasOffset) atIndex:2];
+            [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:3];
+            [engine->argTable setAddress:engine->bufPredShared.gpuAddress atIndex:4];
+            [engine->argTable setAddress:engine->bufZHrShared.gpuAddress atIndex:5];
+            [engine->argTable setAddress:decInTarget.gpuAddress atIndex:6];
+            [engine->argTable setAddress:(paramsGPU + kSlotK5b_Flow) atIndex:7];
+            [enc setComputePipelineState:engine->psoOutUnpatchFlow];
+            [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         };
 
         if (wantDiags) {
-            if (!runChunk(encodePatchify)) {
+            if (!runChunk(^(id<MTL4ComputeCommandEncoder> enc) {
+                encodePatchify(enc, BarrierKind::None);
+            })) {
                 copyErr(report.errorMessage, [NSString stringWithFormat:@"Patchify CB failed: %@", errText]);
                 return report;
             }
@@ -1151,7 +1286,9 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                     const uint32_t sB = startBlk;
                     const uint32_t eB = std::min(endBlk, startBlk + 15u);
                     if (!runChunk(^(id<MTL4ComputeCommandEncoder> enc) {
-                        for (uint32_t b = sB; b <= eB; ++b) encodeBlockSafe(enc, b);
+                        for (uint32_t b = sB; b <= eB; ++b) {
+                            encodeBlockSafe(enc, b, (b < eB) ? BarrierKind::Compute : BarrierKind::None);
+                        }
                     })) {
                         copyErr(report.errorMessage, [NSString stringWithFormat:@"DiT blocks %u..%u failed: %@", sB, eB, errText]);
                         return report;
@@ -1181,8 +1318,11 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                 const bool isFirst = (sB == 0u);
                 const bool isLast = (eB == engine->numBlocks - 1u);
                 if (!runChunk(^(id<MTL4ComputeCommandEncoder> enc) {
-                    if (isFirst) encodePatchify(enc);
-                    for (uint32_t b = sB; b <= eB; ++b) encodeBlockSafe(enc, b);
+                    if (isFirst) encodePatchify(enc, BarrierKind::Compute);
+                    for (uint32_t b = sB; b <= eB; ++b) {
+                        const BarrierKind tail = (b < eB || isLast) ? BarrierKind::Compute : BarrierKind::None;
+                        encodeBlockSafe(enc, b, tail);
+                    }
                     if (isLast) encodeFinalOut(enc);
                 })) {
                     copyErr(report.errorMessage, [NSString stringWithFormat:@"DiT chunk %u..%u failed: %@", sB, eB, errText]);
@@ -1212,6 +1352,26 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
 
 UpcelloEngineRef upcello_engine_create(
     const char * /* upcmFilePathUTF8 */,
+    const char * /* ditMslSourceUTF8 */,
+    const char * /* vaeMslSourceUTF8 */,
+    const char * /* tilingMslSourceUTF8 */,
+    const char * /* psoArchivePathUTF8 */,
+    uint64_t /* activationHeapMiB */,
+    char errorMessageOut[512]
+) {
+    if (errorMessageOut != nullptr) {
+        std::snprintf(
+            errorMessageOut,
+            512,
+            "Metal 4.1 Apple10 GPU hardware is unavailable in the iOS Simulator."
+        );
+    }
+    return nullptr;
+}
+
+UpcelloEngineRef upcello_engine_create_with_metallib(
+    const char * /* upcmFilePathUTF8 */,
+    const char * /* metallibPathUTF8 */,
     const char * /* ditMslSourceUTF8 */,
     const char * /* vaeMslSourceUTF8 */,
     const char * /* tilingMslSourceUTF8 */,

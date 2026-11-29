@@ -87,7 +87,7 @@ typedef struct {
     double totalInitMilliseconds;
 } UpcelloEngineStats;
 
-#define UPCELLO_PROFILE_BUCKET_COUNT 25
+#define UPCELLO_PROFILE_BUCKET_COUNT 27
 
 typedef enum {
     UPCELLO_PROF_DIT_PATCHIFY = 0,
@@ -105,16 +105,18 @@ typedef enum {
     UPCELLO_PROF_VAE_ENC_CONV3X3 = 12,
     UPCELLO_PROF_VAE_ENC_CONV1X1 = 13,
     UPCELLO_PROF_VAE_ENC_GROUPNORM = 14,
-    UPCELLO_PROF_VAE_ENC_MID_ATTN = 15,
-    UPCELLO_PROF_VAE_DEC_IO_RGB = 16,
-    UPCELLO_PROF_VAE_DEC_CONV3X3 = 17,
-    UPCELLO_PROF_VAE_DEC_CONV1X1 = 18,
-    UPCELLO_PROF_VAE_DEC_GROUPNORM = 19,
-    UPCELLO_PROF_VAE_DEC_MID_ATTN = 20,
-    UPCELLO_PROF_VAE_DEC_UPSAMPLE_STRIP = 21,
-    UPCELLO_PROF_TILING_BICUBIC = 22,
-    UPCELLO_PROF_TILING_HANN_BLEND = 23,
-    UPCELLO_PROF_TILING_ROW_FINALIZE = 24
+    UPCELLO_PROF_VAE_ENC_MID_FLASH_ATTN = 15,
+    UPCELLO_PROF_VAE_ENC_MID_LINEAR = 16,
+    UPCELLO_PROF_VAE_DEC_IO_RGB = 17,
+    UPCELLO_PROF_VAE_DEC_CONV3X3 = 18,
+    UPCELLO_PROF_VAE_DEC_CONV1X1 = 19,
+    UPCELLO_PROF_VAE_DEC_GROUPNORM = 20,
+    UPCELLO_PROF_VAE_DEC_MID_FLASH_ATTN = 21,
+    UPCELLO_PROF_VAE_DEC_MID_LINEAR = 22,
+    UPCELLO_PROF_VAE_DEC_UPSAMPLE_STRIP = 23,
+    UPCELLO_PROF_TILING_BICUBIC = 24,
+    UPCELLO_PROF_TILING_HANN_BLEND = 25,
+    UPCELLO_PROF_TILING_ROW_FINALIZE = 26
 } UpcelloProfileBucket;
 
 typedef struct {
@@ -156,6 +158,27 @@ typedef UpcelloTileBoundaryAction (*UpcelloTileBoundaryCallback)(
     void *userData
 );
 
+typedef UpcelloTileBoundaryAction (*UpcelloTileBoundaryRawCallback)(
+    uint32_t completedTiles,
+    uint32_t totalTiles,
+    uint32_t emittedRows,
+    uint32_t newlyEmittedStartRow,
+    uint32_t newlyEmittedRowCount,
+    const void *ringBufferBytes,
+    uint64_t ringBufferLength,
+    uint32_t activeRingRowStart,
+    uint32_t activeRingRowCount,
+    uint32_t ringRowStrideBytes,
+    double tileGpuMilliseconds,
+    void *userData
+);
+
+typedef void (*UpcelloBeforeRingAccumulateCallback)(
+    uint32_t nextTileIndex,
+    uint32_t totalTiles,
+    void *userData
+);
+
 typedef struct {
     uint32_t resumeCompletedTiles;
     uint32_t resumeEmittedRows;
@@ -163,6 +186,9 @@ typedef struct {
     uint64_t resumeRingLength;
     UpcelloTileBoundaryCallback boundaryCallback;
     void *boundaryUserData;
+    UpcelloTileBoundaryRawCallback boundaryRawCallback;
+    UpcelloBeforeRingAccumulateCallback beforeRingAccumulateCallback;
+    void *rawCallbackUserData;
 } UpcelloTileResumeConfig;
 
 typedef struct {
@@ -188,6 +214,19 @@ typedef struct {
 
 UpcelloEngineRef upcello_engine_create(
     const char *upcmFilePathUTF8,
+    const char *ditMslSourceUTF8,
+    const char *vaeMslSourceUTF8,
+    const char *tilingMslSourceUTF8,
+    const char *psoArchivePathUTF8,
+    uint64_t activationHeapMiB,
+    char errorMessageOut[512]
+);
+
+/// Creates a Metal 4.1 engine using an optional precompiled `.metallib` (skipping runtime MSL
+/// source parsing on warm/cold launch) with clean fallback to UTF-8 `.metal` sources when nil.
+UpcelloEngineRef upcello_engine_create_with_metallib(
+    const char *upcmFilePathUTF8,
+    const char *metallibPathUTF8,
     const char *ditMslSourceUTF8,
     const char *vaeMslSourceUTF8,
     const char *tilingMslSourceUTF8,

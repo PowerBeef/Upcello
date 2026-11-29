@@ -33,6 +33,9 @@ settings:
     SWIFT_COMPILATION_MODE: $(UPCELLO_OWNED_SWIFT_COMPILATION_MODE)
     GCC_OPTIMIZATION_LEVEL: $(UPCELLO_OWNED_GCC_OPTIMIZATION)
     ENABLE_TESTABILITY: $(UPCELLO_OWNED_TESTABILITY)
+    MTL_LANGUAGE_REVISION: Metal41
+    MTL_TREAT_WARNINGS_AS_ERRORS: YES
+    MTL_ENABLE_DEBUG_INFO: NO
 
 packages:
   UpcelloRuntime:
@@ -130,6 +133,7 @@ schemes:
 targets:
   UpcelloPolicies:
     type: framework.static
+    requiresObjCLinking: false
     supportedDestinations: [iOS, macOS]
     sources:
       - path: Sources/UpcelloPolicies
@@ -145,6 +149,7 @@ targets:
 
   UpcelloCore:
     type: framework.static
+    requiresObjCLinking: false
     supportedDestinations: [iOS, macOS]
     sources:
       - path: Sources/UpcelloCore
@@ -165,6 +170,7 @@ targets:
 
   UpcelloUI:
     type: framework.static
+    requiresObjCLinking: false
     supportedDestinations: [iOS, macOS]
     sources:
       - path: Sources/UpcelloUI
@@ -185,6 +191,7 @@ targets:
 
   UpcelloDesktopCore:
     type: framework.static
+    requiresObjCLinking: false
     platform: macOS
     sources:
       - path: Sources/UpcelloDesktopCore
@@ -204,6 +211,7 @@ targets:
 
   UpcelloCLICore:
     type: framework.static
+    requiresObjCLinking: false
     platform: macOS
     sources:
       - path: Sources/UpcelloCLICore
@@ -227,6 +235,9 @@ targets:
     platform: macOS
     sources:
       - path: Sources/UpcelloCLI
+      - path: Packages/UpcelloRuntime/Sources/UpcelloKernels/Shaders
+        includes:
+          - "*.metal"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.cli
@@ -239,6 +250,19 @@ targets:
         INFOPLIST_KEY_CFBundleShortVersionString: "$(MARKETING_VERSION)"
         INFOPLIST_KEY_CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CODE_SIGN_IDENTITY: "-"
+    postBuildScripts:
+      - name: Bundle Precompiled UpcelloKernels.metallib
+        basedOnDependencyAnalysis: false
+        script: |
+          METALLIB_SRC="${BUILT_PRODUCTS_DIR}/default.metallib"
+          BUNDLE_DIR="${BUILT_PRODUCTS_DIR}/UpcelloRuntime_UpcelloKernels.bundle"
+          if [[ -f "$METALLIB_SRC" && -d "$BUNDLE_DIR" ]]; then
+            if [[ -d "$BUNDLE_DIR/Contents/Resources" ]]; then
+              cp -f "$METALLIB_SRC" "$BUNDLE_DIR/Contents/Resources/UpcelloKernels.metallib"
+            else
+              cp -f "$METALLIB_SRC" "$BUNDLE_DIR/UpcelloKernels.metallib"
+            fi
+          fi
     dependencies:
       - target: UpcelloCLICore
       - target: UpcelloDesktopCore
@@ -255,6 +279,9 @@ targets:
         excludes:
           - Info.plist
           - UpcelloMac.entitlements
+      - path: Packages/UpcelloRuntime/Sources/UpcelloKernels/Shaders
+        includes:
+          - "*.metal"
       - path: Sources/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Sources/Resources/Assets.xcassets
@@ -298,6 +325,9 @@ targets:
           - Info.plist
           - UpcelloiOS.entitlements
           - UpcelloiOSRelease.entitlements
+      - path: Packages/UpcelloRuntime/Sources/UpcelloKernels/Shaders
+        includes:
+          - "*.metal"
       - path: Sources/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Sources/Resources/Assets.xcassets

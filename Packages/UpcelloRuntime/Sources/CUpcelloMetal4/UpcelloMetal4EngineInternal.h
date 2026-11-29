@@ -227,14 +227,51 @@ struct CommitSyncState {
     NSString *errText = nil;
 };
 
-inline void encodeBarrier(id<MTL4ComputeCommandEncoder> enc, bool alias = false) {
-    MTL4VisibilityOptions vis = alias
-        ? (MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)
-        : MTL4VisibilityOptionDevice;
+enum class BarrierKind : uint8_t {
+    None = 0,
+    Compute = 1,
+    Blit = 2,
+    AliasCompute = 3,
+    AliasBlit = 4,
+};
+
+inline void encodeComputeBarrier(id<MTL4ComputeCommandEncoder> enc) {
+    [enc barrierAfterEncoderStages:MTLStageDispatch
+               beforeEncoderStages:MTLStageDispatch
+                 visibilityOptions:MTL4VisibilityOptionDevice];
+}
+
+inline void encodeBlitBarrier(id<MTL4ComputeCommandEncoder> enc) {
     const MTLStages stages = MTLStageDispatch | MTLStageBlit;
     [enc barrierAfterEncoderStages:stages
                beforeEncoderStages:stages
-                 visibilityOptions:vis];
+                 visibilityOptions:MTL4VisibilityOptionDevice];
+}
+
+inline void encodeAliasBarrier(id<MTL4ComputeCommandEncoder> enc, bool hasBlit = false) {
+    const MTLStages stages = hasBlit ? (MTLStageDispatch | MTLStageBlit) : MTLStageDispatch;
+    [enc barrierAfterEncoderStages:stages
+               beforeEncoderStages:stages
+                 visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+}
+
+inline void encodeBarrierKind(id<MTL4ComputeCommandEncoder> enc, BarrierKind kind) {
+    switch (kind) {
+        case BarrierKind::None:
+            break;
+        case BarrierKind::Compute:
+            encodeComputeBarrier(enc);
+            break;
+        case BarrierKind::Blit:
+            encodeBlitBarrier(enc);
+            break;
+        case BarrierKind::AliasCompute:
+            encodeAliasBarrier(enc, false);
+            break;
+        case BarrierKind::AliasBlit:
+            encodeAliasBarrier(enc, true);
+            break;
+    }
 }
 
 struct LinearWeightBinding {
@@ -502,6 +539,7 @@ struct UpcelloMetal4EngineOpaque {
     uint32_t cbStartSlot = 0;
     uint32_t cbEndSlot = 0;
     bool cbProfileActive = false;
+    bool cbNeedsEndTimestamp = false;
     struct ProfileSpan {
         uint32_t bucket;
         uint32_t startSlot;
@@ -536,12 +574,28 @@ inline void ensureCounterHeap(UpcelloMetal4EngineOpaque *eng) {
     }
 }
 
+inline void sampleEngineFootprint(UpcelloMetal4EngineOpaque *eng) {
+    if (!eng) return;
+    const uint64_t fp = queryProcessFootprintBytes();
+    if (fp > eng->lastProfile.peakFootprintBytes) {
+        eng->lastProfile.peakFootprintBytes = fp;
+    }
+    if (eng->device) {
+        const uint64_t alloc = static_cast<uint64_t>(eng->device.currentAllocatedSize);
+        if (alloc > eng->lastProfile.metalAllocatedBytes) {
+            eng->lastProfile.metalAllocatedBytes = alloc;
+        }
+    }
+}
+
 struct ProfileSessionScope {
     UpcelloMetal4EngineOpaque *eng = nullptr;
     os_signpost_id_t spid = OS_SIGNPOST_ID_INVALID;
     const char *stageLabel = nullptr;
+    bool sampleFootprintOnExit = false;
 
-    ProfileSessionScope(UpcelloMetal4EngineOpaque *e, const char *label) : eng(e), stageLabel(label) {
+    ProfileSessionScope(UpcelloMetal4EngineOpaque *e, const char *label, bool sampleOnExit = false)
+        : eng(e), stageLabel(label), sampleFootprintOnExit(sampleOnExit) {
         if (!eng) return;
         if (eng->profileNestDepth == 0u) {
             std::memset(&eng->lastProfile, 0, sizeof(eng->lastProfile));
@@ -567,13 +621,9 @@ struct ProfileSessionScope {
         }
         if (eng->profileNestDepth == 0u) {
             eng->lastProfile.totalWallMilliseconds = (CFAbsoluteTimeGetCurrent() - eng->profileSessionStartWall) * 1000.0;
-            const uint64_t fp = queryProcessFootprintBytes();
-            if (fp > eng->lastProfile.peakFootprintBytes) {
-                eng->lastProfile.peakFootprintBytes = fp;
-            }
-            if (eng->device) {
-                eng->lastProfile.metalAllocatedBytes = static_cast<uint64_t>(eng->device.currentAllocatedSize);
-            }
+            sampleEngineFootprint(eng);
+        } else if (sampleFootprintOnExit && !eng->profilingEnabled) {
+            sampleEngineFootprint(eng);
         }
     }
 };
@@ -586,6 +636,7 @@ inline void beginCBProfile(UpcelloMetal4EngineOpaque *eng, id<MTL4ComputeCommand
     eng->cbStartSlot = 0u;
     eng->cbEndSlot = 0u;
     eng->cbProfileActive = false;
+    eng->cbNeedsEndTimestamp = false;
     if (!eng->profilingEnabled) return;
     ensureCounterHeap(eng);
     if (!eng->counterHeap || eng->counterHeap.count < 4u) return;
@@ -598,10 +649,16 @@ inline void beginCBProfile(UpcelloMetal4EngineOpaque *eng, id<MTL4ComputeCommand
 
 inline void endCBProfile(UpcelloMetal4EngineOpaque *eng, id<MTL4ComputeCommandEncoder> enc) {
     if (!eng || !eng->cbProfileActive || !eng->counterHeap) return;
+    if (!eng->cbNeedsEndTimestamp) {
+        eng->cbEndSlot = eng->lastTimestampSlot;
+        return;
+    }
     if (eng->nextCounterSlot < eng->counterHeap.count) {
-        encodeBarrier(enc);
+        encodeBlitBarrier(enc);
         eng->cbEndSlot = eng->nextCounterSlot++;
         [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:eng->counterHeap atIndex:eng->cbEndSlot];
+        eng->lastTimestampSlot = eng->cbEndSlot;
+        eng->cbNeedsEndTimestamp = false;
     } else {
         eng->cbProfileActive = false;
     }
@@ -611,16 +668,12 @@ inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
     if (!eng) return;
     eng->lastProfile.commandBufferCount += 1u;
     eng->lastProfile.totalGpuMilliseconds += cbGpuMs;
-    const uint64_t fp = queryProcessFootprintBytes();
-    if (fp > eng->lastProfile.peakFootprintBytes) {
-        eng->lastProfile.peakFootprintBytes = fp;
+    if (!eng->profilingEnabled) {
+        eng->cbProfileActive = false;
+        eng->cbSpans.clear();
+        return;
     }
-    if (eng->device) {
-        const uint64_t alloc = static_cast<uint64_t>(eng->device.currentAllocatedSize);
-        if (alloc > eng->lastProfile.metalAllocatedBytes) {
-            eng->lastProfile.metalAllocatedBytes = alloc;
-        }
-    }
+    sampleEngineFootprint(eng);
     if (!eng->cbProfileActive || !eng->counterHeap || eng->nextCounterSlot < 2u) {
         eng->cbProfileActive = false;
         eng->cbSpans.clear();
@@ -716,10 +769,15 @@ struct ScopedGpuProfile {
     id<MTL4ComputeCommandEncoder> enc = nil;
     uint32_t bucket = 0;
     uint32_t startSlot = 0;
+    BarrierKind trailingBarrier = BarrierKind::None;
     bool active = false;
 
-    ScopedGpuProfile(UpcelloMetal4EngineOpaque *e, id<MTL4ComputeCommandEncoder> encoder, uint32_t b)
-        : eng(e), enc(encoder), bucket(b) {
+    ScopedGpuProfile(
+        UpcelloMetal4EngineOpaque *e,
+        id<MTL4ComputeCommandEncoder> encoder,
+        uint32_t b,
+        BarrierKind barrier = BarrierKind::None
+    ) : eng(e), enc(encoder), bucket(b), trailingBarrier(barrier) {
         if (!eng || !eng->cbProfileActive || !eng->counterHeap || !enc) return;
         // Reserve 1 trailing slot for cbEndSlot
         if (eng->nextCounterSlot + 2u <= eng->counterHeap.count) {
@@ -729,13 +787,21 @@ struct ScopedGpuProfile {
     }
 
     ~ScopedGpuProfile() {
-        if (!active) return;
-        // Drain the just-dispatched kernel before stamping its end GPU timestamp
-        encodeBarrier(enc);
-        const uint32_t endSlot = eng->nextCounterSlot++;
-        [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:eng->counterHeap atIndex:endSlot];
-        eng->lastTimestampSlot = endSlot;
-        eng->cbSpans.push_back({bucket, startSlot, endSlot});
+        if (active) {
+            // Drain the just-dispatched kernel using at least Compute visibility before stamping its
+            // end timestamp, reusing the caller's trailing barrier so we NEVER double-barrier!
+            const BarrierKind drainKind = (trailingBarrier == BarrierKind::None)
+                ? BarrierKind::Compute
+                : trailingBarrier;
+            encodeBarrierKind(enc, drainKind);
+            const uint32_t endSlot = eng->nextCounterSlot++;
+            [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:eng->counterHeap atIndex:endSlot];
+            eng->lastTimestampSlot = endSlot;
+            eng->cbSpans.push_back({bucket, startSlot, endSlot});
+            eng->cbNeedsEndTimestamp = false;
+        } else if (trailingBarrier != BarrierKind::None) {
+            encodeBarrierKind(enc, trailingBarrier);
+        }
     }
 };
 
@@ -850,26 +916,30 @@ inline bool resolveTimestepIndex(
     return false;
 }
 
-id<MTLComputePipelineState> compileCachedPSO(
+struct PSOBatchItem {
+    id<MTLLibrary> library = nil;
+    NSString *fnName = nil;
+    NSUInteger reqThreads = 0;
+    bool tgMultipleOf32 = true;
+    __strong id<MTLComputePipelineState> *targetSlot = nullptr;
+};
+
+void collectVAEPSOs(
     UpcelloMetal4EngineOpaque *eng,
-    __strong id<MTLLibrary> &lazyLib,
-    const char *mslSourceUTF8,
-    NSString *fnName,
-    NSUInteger reqThreads,
-    NSError **outError
+    id<MTLLibrary> vaeLib,
+    std::vector<PSOBatchItem> &outBatch
 );
 
-bool initVAE(
+bool initVAEWeightsAndHeap(
     UpcelloMetal4EngineOpaque *eng,
-    const char *vaeMslSourceUTF8,
     NSDictionary<NSString *, NSDictionary *> *tensorMap,
     NSError **outError
 );
 
-bool initTiling(
+void collectTilingPSOs(
     UpcelloMetal4EngineOpaque *eng,
-    const char *tilingMslSourceUTF8,
-    NSError **outError
+    id<MTLLibrary> tilingLib,
+    std::vector<PSOBatchItem> &outBatch
 );
 
 } // namespace upcello
