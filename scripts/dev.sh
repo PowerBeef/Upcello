@@ -19,27 +19,30 @@ resolve_metal_bin() {
     return 1
 }
 
-compile_metal_smoke() {
-    echo "==> Verifying offline MSL 4.1 compilation (metal -std=metal4.1)..."
+compile_metal_shaders() {
+    echo "==> Verifying offline MSL 4.1 compilation (metal -std=metal4.1 -Werror)..."
     mkdir -p "$PROJECT_DIR/build/metal"
-    local sdk_path metal_bin
+    local sdk_path metal_bin shader base air_out
     sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
-    if metal_bin="$(resolve_metal_bin)"; then
-        "$metal_bin/metal" -isysroot "$sdk_path" -std=metal4.1 -c \
-            Packages/UpcelloRuntime/Sources/UpcelloKernels/Shaders/UpcelloSmokeKernels.metal \
-            -o "$PROJECT_DIR/build/metal/UpcelloSmokeKernels.air"
-        "$metal_bin/metallib" \
-            "$PROJECT_DIR/build/metal/UpcelloSmokeKernels.air" \
-            -o "$PROJECT_DIR/build/metal/UpcelloSmokeKernels.metallib"
+    metal_bin="$(resolve_metal_bin || true)"
+    local air_files=()
+    for shader in Packages/UpcelloRuntime/Sources/UpcelloKernels/Shaders/*.metal; do
+        base="$(basename "$shader" .metal)"
+        air_out="$PROJECT_DIR/build/metal/${base}.air"
+        echo "    Compiling $base.metal..."
+        if [[ -n "$metal_bin" ]]; then
+            "$metal_bin/metal" -isysroot "$sdk_path" -std=metal4.1 -Werror -c "$shader" -o "$air_out"
+        else
+            xcrun -sdk macosx metal -std=metal4.1 -Werror -c "$shader" -o "$air_out"
+        fi
+        air_files+=("$air_out")
+    done
+    if [[ -n "$metal_bin" ]]; then
+        "$metal_bin/metallib" "${air_files[@]}" -o "$PROJECT_DIR/build/metal/UpcelloKernels.metallib"
     else
-        xcrun -sdk macosx metal -std=metal4.1 -c \
-            Packages/UpcelloRuntime/Sources/UpcelloKernels/Shaders/UpcelloSmokeKernels.metal \
-            -o "$PROJECT_DIR/build/metal/UpcelloSmokeKernels.air"
-        xcrun -sdk macosx metallib \
-            "$PROJECT_DIR/build/metal/UpcelloSmokeKernels.air" \
-            -o "$PROJECT_DIR/build/metal/UpcelloSmokeKernels.metallib"
+        xcrun -sdk macosx metallib "${air_files[@]}" -o "$PROJECT_DIR/build/metal/UpcelloKernels.metallib"
     fi
-    echo "==> Compiled build/metal/UpcelloSmokeKernels.metallib cleanly."
+    echo "==> Compiled build/metal/UpcelloKernels.metallib cleanly (${#air_files[@]} shaders)."
 }
 
 case "$CMD" in
@@ -47,7 +50,7 @@ case "$CMD" in
         bash "$SCRIPT_DIR/regenerate_project.sh"
         ;;
     metal-check)
-        compile_metal_smoke
+        compile_metal_shaders
         ;;
     runtime-test)
         swift test --package-path Packages/UpcelloRuntime -c release
@@ -80,7 +83,7 @@ case "$CMD" in
         ;;
     check)
         bash "$SCRIPT_DIR/regenerate_project.sh"
-        compile_metal_smoke
+        compile_metal_shaders
         swift test --package-path Packages/UpcelloRuntime -c release
         xcodebuild -project Upcello.xcodeproj -scheme UpcelloMac -configuration Release \
             -derivedDataPath "$DERIVED_DATA" CODE_SIGNING_ALLOWED=NO test

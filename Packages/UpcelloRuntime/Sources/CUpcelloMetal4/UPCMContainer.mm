@@ -371,7 +371,8 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
                 copyErr(report.errorMessage, @"INT4 data_offset must be 16 KiB aligned.");
                 return report;
             }
-            const NSUInteger subLen = ((fileSize - dataOff + 16383u) / 16384u) * 16384u;
+            const NSUInteger rawTensorBytes = (static_cast<NSUInteger>(K) * static_cast<NSUInteger>(N)) / 2u;
+            const NSUInteger subLen = ((rawTensorBytes + 16383u) / 16384u) * 16384u;
             id<MTLBuffer> ownerRef = mmapBuf;
             id<MTLBuffer> w4SliceBuf = [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(bytes + dataOff)
                                                                  length:subLen

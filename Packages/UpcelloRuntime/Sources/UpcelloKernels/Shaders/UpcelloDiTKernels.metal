@@ -624,11 +624,15 @@ kernel void dit_flash_attention_d128(
     const int32_t kvHeadBase = head * S;
 
     // Shared K/V staging tile in TG memory: [32, 128] BF16 each = 8 KiB + 8 KiB = 16 KiB
+    // Plus per-SIMD-group P staging tile: 4 x [16, 32] BF16 = 4 KiB (total 20 KiB TG memory;
+    // 100% layout-agnostic for opPV without cooperative_tensor layout conversion assumptions!)
     threadgroup bfloat tgK[32 * 128];
     threadgroup bfloat tgV[32 * 128];
+    threadgroup bfloat tgP[4][16 * 32];
 
     auto tK_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgK, dextents<int32_t, 2>(128, 32));
     auto tV_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgV, dextents<int32_t, 2>(128, 32));
+    auto tP_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(tgP[sg], dextents<int32_t, 2>(32, 16));
 
     constexpr auto descQK = matmul2d_descriptor(
         16, 32, 128,
@@ -648,7 +652,6 @@ kernel void dit_flash_attention_d128(
 
     // Cooperative tensors for online softmax state & output accumulator
     auto sT  = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
-    auto pBf = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), bfloat>();
     auto mTile = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
     auto lTile = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
 
@@ -656,21 +659,24 @@ kernel void dit_flash_attention_d128(
     auto lRunning = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
     auto scaleRow = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(tK_tg), float>();
 
-    auto pLeftInit = opPV.get_left_input_cooperative_tensor<bfloat, bfloat, float>(pBf);
-    auto oAcc = opPV.get_destination_cooperative_tensor<remove_addrspace_t<decltype(pLeftInit)>, decltype(tV_tg), float>();
+    auto oAcc = opPV.get_destination_cooperative_tensor<decltype(tP_tg), decltype(tV_tg), float>();
 
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < mRunning.get_capacity(); ++i) {
-        mRunning[i] = -INFINITY;
-        lRunning[i] = 0.0f;
+        if (mRunning.is_valid_element(i)) {
+            mRunning[i] = -INFINITY;
+            lRunning[i] = 0.0f;
+        }
     }
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
-        oAcc[i] = 0.0f;
+        if (oAcc.is_valid_element(i)) {
+            oAcc[i] = 0.0f;
+        }
     }
 
-    // Also stash running row stats in small per-SIMD TG array (16 floats/SIMD = 256 B total)
-    // so rescaling oAcc (whose cooperative layout is 16x128) is 100% layout-agnostic & exact!
+    // Small per-SIMD TG arrays (16 floats/SIMD = 256 B total) for row-wise online softmax stats.
+    // IMPORTANT: row_reduction_destination_cooperative_tensor has RANK == 1 (`midx[0]`, NOT `midx[1]`)!
     threadgroup float tgRowScale[4][16];
     threadgroup float tgRowMax[4][16];
     threadgroup float tgRowInvL[4][16];
@@ -690,7 +696,7 @@ kernel void dit_flash_attention_d128(
         // 1. S = Q * K^T -> [16, 32] FP32
         opQK.run(tQ, tK_tg, sT);
 
-        // 2. Row max in FP32 with explicit -INFINITY identity!
+        // 2. Row max in FP32 with explicit -INFINITY/lowest identity!
         reduce_rows(sT, mTile, reduction_operation::max, reduction_operation_identity<float>::max_identity);
 
         // 3. Update running max & publish per-row rescale factor into tgRowScale[sg][row]
@@ -698,12 +704,13 @@ kernel void dit_flash_attention_d128(
         for (uint16_t i = 0; i < mTile.get_capacity(); ++i) {
             if (mTile.is_valid_element(i)) {
                 auto midx = mTile.get_multidimensional_index(i);
+                int32_t row = midx[0];
                 float mNew = max(mRunning[i], mTile[i] * kScaleLog2E);
                 float alpha = (mRunning[i] == -INFINITY) ? 0.0f : exp2(mRunning[i] - mNew);
                 mRunning[i] = mNew;
                 scaleRow[i] = alpha;
-                tgRowMax[sg][midx[1]] = mNew;
-                tgRowScale[sg][midx[1]] = alpha;
+                tgRowMax[sg][row] = mNew;
+                tgRowScale[sg][row] = alpha;
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -717,16 +724,17 @@ kernel void dit_flash_attention_d128(
             }
         }
 
-        // 5. P = exp2(S * scale_log2e - mNew) -> FP32 (for sum) & BF16 (for PV matmul)
+        // 5. P = exp2(S * scale_log2e - mNew) -> FP32 (for sum) & BF16 into tgP[sg][row*32 + col]
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < sT.get_capacity(); ++i) {
             if (sT.is_valid_element(i)) {
                 auto sidx = sT.get_multidimensional_index(i);
                 float p = exp2(sT[i] * kScaleLog2E - tgRowMax[sg][sidx[1]]);
                 sT[i] = p;
-                pBf[i] = bfloat(p);
+                tgP[sg][uint32_t(sidx[1]) * 32u + uint32_t(sidx[0])] = bfloat(p);
             }
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 
         // 6. Row sum of P and update lRunning
         reduce_rows(sT, lTile, reduction_operation::sum, reduction_operation_identity<float>::sum_identity);
@@ -737,9 +745,8 @@ kernel void dit_flash_attention_d128(
             }
         }
 
-        // 7. O_acc += P_bf16 * V_tg
-        auto pLeft = opPV.get_left_input_cooperative_tensor<bfloat, bfloat, float>(pBf);
-        opPV.run(pLeft, tV_tg, oAcc);
+        // 7. O_acc += P_tg * V_tg
+        opPV.run(tP_tg, tV_tg, oAcc);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -749,7 +756,7 @@ kernel void dit_flash_attention_d128(
     for (uint16_t i = 0; i < lRunning.get_capacity(); ++i) {
         if (lRunning.is_valid_element(i)) {
             auto lidx = lRunning.get_multidimensional_index(i);
-            tgRowInvL[sg][lidx[1]] = 1.0f / max(lRunning[i], 1e-20f);
+            tgRowInvL[sg][lidx[0]] = 1.0f / max(lRunning[i], 1e-20f);
         }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);

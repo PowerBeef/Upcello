@@ -1,0 +1,1376 @@
+#import "UpcelloMetal4EngineInternal.h"
+
+using namespace upcello;
+
+namespace {
+
+uint64_t tensorCacheKey(id<MTLBuffer> buf, uint32_t rankTag, uint32_t d0, uint32_t d1, uint32_t d2) {
+    uint64_t addr = buf.gpuAddress;
+    uint64_t h = addr * 0x9E3779B97F4A7C15ull;
+    h ^= (static_cast<uint64_t>(rankTag) << 56) ^ (static_cast<uint64_t>(d0) << 32) ^ (static_cast<uint64_t>(d1) << 16) ^ static_cast<uint64_t>(d2);
+    return h;
+}
+
+id<MTLTensor> getOrRegisterTensor4D(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTLBuffer> buf,
+    uint32_t C,
+    uint32_t W,
+    uint32_t H,
+    NSError **outError
+) {
+    uint64_t key = tensorCacheKey(buf, 4u, C, W, H);
+    auto it = eng->vaeTensorCache.find(key);
+    if (it != eng->vaeTensorCache.end()) {
+        return it->second;
+    }
+    MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
+    td.dataType = MTLTensorDataTypeBFloat16;
+    td.dimensions = makeExtents4D(C, W, H, 1);
+    td.strides = makeExtents4D(1, C, static_cast<NSInteger>(C) * W, static_cast<NSInteger>(C) * W * H);
+    td.usage = MTLTensorUsageCompute;
+    td.storageMode = MTLStorageModePrivate;
+    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    id<MTLTensor> t = [buf newTensorWithDescriptor:td offset:0 error:outError];
+    if (!t) return nil;
+    eng->vaeTensorCache[key] = t;
+    [eng->vaeAuxAllocations addObject:t];
+    return t;
+}
+
+id<MTLTensor> getOrRegisterTensor2D(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTLBuffer> buf,
+    uint32_t d0,
+    uint32_t d1,
+    NSError **outError
+) {
+    uint64_t key = tensorCacheKey(buf, 2u, d0, d1 & 0xFFFFu, d1 >> 16);
+    auto it = eng->vaeTensorCache.find(key);
+    if (it != eng->vaeTensorCache.end()) {
+        return it->second;
+    }
+    MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
+    td.dataType = MTLTensorDataTypeBFloat16;
+    td.dimensions = makeExtents2D(d0, d1);
+    td.strides = makeExtents2D(1, d0);
+    td.usage = MTLTensorUsageCompute;
+    td.storageMode = MTLStorageModePrivate;
+    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    id<MTLTensor> t = [buf newTensorWithDescriptor:td offset:0 error:outError];
+    if (!t) return nil;
+    eng->vaeTensorCache[key] = t;
+    [eng->vaeAuxAllocations addObject:t];
+    return t;
+}
+
+bool bindNorm(
+    NSDictionary<NSString *, NSDictionary *> *map,
+    NSString *prefix,
+    VaeNormBinding &outNorm,
+    NSError **outError
+) {
+    NSDictionary *w = map[[prefix stringByAppendingString:@".weight"]];
+    NSDictionary *b = map[[prefix stringByAppendingString:@".bias"]];
+    if (!w || !b) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloVAE" code:1
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing VAE GroupNorm '%@'.", prefix]}];
+        }
+        return false;
+    }
+    outNorm.weightOffset = [w[@"data_offset"] unsignedLongLongValue];
+    outNorm.biasOffset = [b[@"data_offset"] unsignedLongLongValue];
+    NSArray<NSNumber *> *shape = w[@"shape"];
+    outNorm.channels = shape[0].unsignedIntValue;
+    return true;
+}
+
+bool bindConv3x3(
+    UpcelloMetal4EngineOpaque *eng,
+    NSDictionary<NSString *, NSDictionary *> *map,
+    NSString *prefix,
+    bool createMPPTensor,
+    VaeConv3x3Binding &outConv,
+    NSError **outError
+) {
+    NSDictionary *w = map[[prefix stringByAppendingString:@".weight_hwio"]];
+    NSDictionary *b = map[[prefix stringByAppendingString:@".bias"]];
+    if (!w || !b) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloVAE" code:2
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing VAE Conv3x3 '%@'.", prefix]}];
+        }
+        return false;
+    }
+    NSArray<NSNumber *> *shape = w[@"shape"]; // [O, C, 3, 3]
+    outConv.outCh = shape[0].unsignedIntValue;
+    outConv.inCh  = shape[1].unsignedIntValue;
+    outConv.weightOffset = [w[@"data_offset"] unsignedLongLongValue];
+    outConv.biasOffset   = [b[@"data_offset"] unsignedLongLongValue];
+    outConv.weightTensor = nil;
+
+    if (createMPPTensor) {
+        MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
+        td.dataType = MTLTensorDataTypeBFloat16;
+        td.dimensions = makeExtents4D(outConv.outCh, outConv.inCh, 3, 3);
+        td.strides = makeExtents4D(1, outConv.outCh,
+                                   static_cast<NSInteger>(outConv.outCh) * outConv.inCh,
+                                   static_cast<NSInteger>(outConv.outCh) * outConv.inCh * 3);
+        td.usage = MTLTensorUsageCompute;
+        td.storageMode = MTLStorageModeShared;
+        outConv.weightTensor = [eng->mmapBuf newTensorWithDescriptor:td offset:static_cast<NSUInteger>(outConv.weightOffset) error:outError];
+        if (!outConv.weightTensor) return false;
+        [eng->weightAllocations addObject:outConv.weightTensor];
+    }
+    return true;
+}
+
+bool bindConv1x1(
+    UpcelloMetal4EngineOpaque *eng,
+    NSDictionary<NSString *, NSDictionary *> *map,
+    NSString *prefix,
+    VaeConv1x1Binding &outSC,
+    NSError **outError
+) {
+    NSDictionary *w = map[[prefix stringByAppendingString:@".weight_hwio"]];
+    if (!w) {
+        outSC.present = false;
+        return true;
+    }
+    NSDictionary *b = map[[prefix stringByAppendingString:@".bias"]];
+    if (!b) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloVAE" code:3
+                                        userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing VAE Conv1x1 bias '%@'.", prefix]}];
+        }
+        return false;
+    }
+    NSArray<NSNumber *> *shape = w[@"shape"]; // [O, C, 1, 1]
+    outSC.outCh = shape[0].unsignedIntValue;
+    outSC.inCh  = shape[1].unsignedIntValue;
+    outSC.biasOffset = [b[@"data_offset"] unsignedLongLongValue];
+    outSC.present = true;
+
+    const uint64_t dataOff = [w[@"data_offset"] unsignedLongLongValue];
+    MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
+    td.dataType = MTLTensorDataTypeBFloat16;
+    td.dimensions = makeExtents2D(outSC.outCh, outSC.inCh);
+    td.strides = makeExtents2D(1, outSC.outCh);
+    td.usage = MTLTensorUsageCompute;
+    td.storageMode = MTLStorageModeShared;
+    outSC.weightTensor = [eng->mmapBuf newTensorWithDescriptor:td offset:static_cast<NSUInteger>(dataOff) error:outError];
+    if (!outSC.weightTensor) return false;
+    [eng->weightAllocations addObject:outSC.weightTensor];
+    return true;
+}
+
+bool bindResnet(
+    UpcelloMetal4EngineOpaque *eng,
+    NSDictionary<NSString *, NSDictionary *> *map,
+    NSString *prefix,
+    VaeResnetBinding &outRes,
+    NSError **outError
+) {
+    return bindNorm(map, [prefix stringByAppendingString:@".norm1"], outRes.norm1, outError) &&
+           bindConv3x3(eng, map, [prefix stringByAppendingString:@".conv1"], true, outRes.conv1, outError) &&
+           bindNorm(map, [prefix stringByAppendingString:@".norm2"], outRes.norm2, outError) &&
+           bindConv3x3(eng, map, [prefix stringByAppendingString:@".conv2"], true, outRes.conv2, outError) &&
+           bindConv1x1(eng, map, [prefix stringByAppendingString:@".conv_shortcut"], outRes.shortcut, outError);
+}
+
+bool bindMidAttn(
+    UpcelloMetal4EngineOpaque *eng,
+    NSDictionary<NSString *, NSDictionary *> *map,
+    NSString *prefix,
+    VaeMidAttnBinding &outAttn,
+    NSError **outError
+) {
+    if (!bindNorm(map, [prefix stringByAppendingString:@".group_norm"], outAttn.groupNorm, outError)) {
+        return false;
+    }
+    auto bindLin = [&](NSString *wKey, NSString *bKey, __strong id<MTLTensor> &outTen, uint64_t &outBias) -> bool {
+        NSDictionary *w = map[wKey];
+        NSDictionary *b = map[bKey];
+        if (!w || !b) {
+            if (outError) {
+                *outError = [NSError errorWithDomain:@"UpcelloVAE" code:4
+                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing VAE mid-attn tensor '%@'.", wKey]}];
+            }
+            return false;
+        }
+        NSArray<NSNumber *> *shape = w[@"shape"]; // [K, N]
+        const uint32_t K = shape[0].unsignedIntValue;
+        const uint32_t N = shape[1].unsignedIntValue;
+        const uint64_t dataOff = [w[@"data_offset"] unsignedLongLongValue];
+        outBias = [b[@"data_offset"] unsignedLongLongValue];
+        MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
+        td.dataType = MTLTensorDataTypeBFloat16;
+        td.dimensions = makeExtents2D(K, N);
+        td.strides = makeExtents2D(1, K);
+        td.usage = MTLTensorUsageCompute;
+        td.storageMode = MTLStorageModeShared;
+        outTen = [eng->mmapBuf newTensorWithDescriptor:td offset:static_cast<NSUInteger>(dataOff) error:outError];
+        if (!outTen) return false;
+        [eng->weightAllocations addObject:outTen];
+        return true;
+    };
+    return bindLin([prefix stringByAppendingString:@".to_qkv.weight"],
+                   [prefix stringByAppendingString:@".to_qkv.bias"],
+                   outAttn.qkvWeight, outAttn.qkvBiasOffset) &&
+           bindLin([prefix stringByAppendingString:@".to_out.0.weight"],
+                   [prefix stringByAppendingString:@".to_out.0.bias"],
+                   outAttn.outWeight, outAttn.outBiasOffset);
+}
+
+// Allocate an immutable 256-byte param slot in bufVAEParams for the active CB
+template <typename T>
+uint64_t pushVaeParam(UpcelloMetal4EngineOpaque *eng, const T &val) {
+    uint64_t off = eng->vaeParamCursor;
+    eng->vaeParamCursor += 256u;
+    std::memcpy(static_cast<uint8_t *>(eng->bufVAEParams.contents) + off, &val, sizeof(T));
+    return eng->bufVAEParams.gpuAddress + off;
+}
+
+id<MTLComputePipelineState> conv3x3PSOFor(UpcelloMetal4EngineOpaque *eng, uint32_t srcW, uint32_t srcH, uint32_t stride) {
+    if (stride == 1u) {
+        if (srcW == 128u  && srcH == 128u)  return eng->psoVaeConvS1_128;
+        if (srcW == 256u  && srcH == 256u)  return eng->psoVaeConvS1_256;
+        if (srcW == 512u  && srcH == 512u)  return eng->psoVaeConvS1_512;
+        if (srcW == 1024u && srcH == 1024u) return eng->psoVaeConvS1_1024;
+        if (srcW == 512u  && srcH == 130u)  return eng->psoVaeConvS1_512x130;
+        if (srcW == 1024u && srcH == 68u)   return eng->psoVaeConvS1_1024x68;
+        if (srcW == 1024u && srcH == 66u)   return eng->psoVaeConvS1_1024x66;
+        return eng->psoVaeConvS1_1024;
+    } else {
+        if (srcW == 256u)  return eng->psoVaeConvS2_256;
+        if (srcW == 512u)  return eng->psoVaeConvS2_512;
+        return eng->psoVaeConvS2_1024;
+    }
+}
+
+void encodeGNStatsPartial(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> inBuf,
+    uint32_t W,
+    uint32_t H,
+    uint32_t C,
+    uint32_t srcRowOffset,
+    uint32_t blockOffset
+) {
+    GNParams p{W, H, C, blockOffset, 0u, 0u, srcRowOffset, 0u, 0, 0};
+    uint64_t pGPU = pushVaeParam(eng, p);
+    [eng->argTable setAddress:inBuf.gpuAddress atIndex:0];
+    [eng->argTable setAddress:eng->vaeBufGNPartials.gpuAddress atIndex:1];
+    [eng->argTable setAddress:pGPU atIndex:2];
+    [enc setComputePipelineState:eng->psoVaeGNPartial];
+    [enc setArgumentTable:eng->argTable];
+    [enc dispatchThreadgroups:MTLSizeMake(32u, H / 16u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    encodeBarrier(enc);
+}
+
+void encodeGNStatsFinalize(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> meanBuf,
+    id<MTLBuffer> invStdBuf,
+    uint32_t totalBlocks
+) {
+    GNParams p{0u, 0u, 0u, 0u, totalBlocks, 0u, 0u, 0u, 0, 0};
+    uint64_t pGPU = pushVaeParam(eng, p);
+    [eng->argTable setAddress:eng->vaeBufGNPartials.gpuAddress atIndex:0];
+    [eng->argTable setAddress:meanBuf.gpuAddress atIndex:1];
+    [eng->argTable setAddress:invStdBuf.gpuAddress atIndex:2];
+    [eng->argTable setAddress:pGPU atIndex:3];
+    [enc setComputePipelineState:eng->psoVaeGNFinalize];
+    [enc setArgumentTable:eng->argTable];
+    [enc dispatchThreadgroups:MTLSizeMake(32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+    encodeBarrier(enc);
+}
+
+void encodeGNApply(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> inBuf,
+    id<MTLBuffer> outBuf,
+    id<MTLBuffer> meanBuf,
+    id<MTLBuffer> invStdBuf,
+    const VaeNormBinding &norm,
+    uint32_t W,
+    uint32_t H,
+    uint32_t applySiLU,
+    uint32_t srcRowOffset = 0u,
+    uint32_t dstRowOffset = 0u,
+    int32_t globalYStart = 0,
+    int32_t globalH = 0
+) {
+    const uint64_t mmapGPU = eng->mmapBuf.gpuAddress;
+    GNParams p{W, H, norm.channels, 0u, 0u, applySiLU, srcRowOffset, dstRowOffset, globalYStart, globalH};
+    uint64_t pGPU = pushVaeParam(eng, p);
+    [eng->argTable setAddress:inBuf.gpuAddress atIndex:0];
+    [eng->argTable setAddress:outBuf.gpuAddress atIndex:1];
+    [eng->argTable setAddress:meanBuf.gpuAddress atIndex:2];
+    [eng->argTable setAddress:invStdBuf.gpuAddress atIndex:3];
+    [eng->argTable setAddress:(mmapGPU + norm.weightOffset) atIndex:4];
+    [eng->argTable setAddress:(mmapGPU + norm.biasOffset) atIndex:5];
+    [eng->argTable setAddress:pGPU atIndex:6];
+    [enc setComputePipelineState:eng->psoVaeGNApply];
+    [enc setArgumentTable:eng->argTable];
+    [enc dispatchThreadgroups:MTLSizeMake((norm.channels + 31u) / 32u, (W + 7u) / 8u, H)
+        threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+    encodeBarrier(enc);
+}
+
+void encodeGNFull(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> inBuf,
+    id<MTLBuffer> outBuf,
+    const VaeNormBinding &norm,
+    uint32_t W,
+    uint32_t H,
+    uint32_t applySiLU
+) {
+    encodeGNStatsPartial(eng, enc, inBuf, W, H, norm.channels, 0u, 0u);
+    encodeGNStatsFinalize(eng, enc, eng->vaeBufGNMean, eng->vaeBufGNInvStd, H / 16u);
+    encodeGNApply(eng, enc, inBuf, outBuf, eng->vaeBufGNMean, eng->vaeBufGNInvStd, norm, W, H, applySiLU);
+}
+
+void encodeConv3x3(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> inBuf,
+    id<MTLBuffer> outBuf,
+    id<MTLBuffer> resBuf,
+    const VaeConv3x3Binding &conv,
+    uint32_t srcW,
+    uint32_t srcH,
+    uint32_t dstW,
+    uint32_t dstH,
+    uint32_t stride,
+    int32_t offX,
+    int32_t offY,
+    int32_t dstYOffset,
+    int32_t resYOffset,
+    uint32_t epilogueMode
+) {
+    NSError *err = nil;
+    id<MTLTensor> tIn = getOrRegisterTensor4D(eng, inBuf, conv.inCh, srcW, srcH, &err);
+    const uint64_t mmapGPU = eng->mmapBuf.gpuAddress;
+    VaeConvParams p{
+        offX, offY,
+        static_cast<int32_t>(dstW),
+        static_cast<int32_t>(dstH),
+        static_cast<int32_t>(conv.outCh),
+        dstYOffset, resYOffset, epilogueMode
+    };
+    uint64_t pGPU = pushVaeParam(eng, p);
+    [eng->argTable setResource:tIn.gpuResourceID atBufferIndex:0];
+    [eng->argTable setResource:conv.weightTensor.gpuResourceID atBufferIndex:1];
+    [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
+    [eng->argTable setAddress:(mmapGPU + conv.biasOffset) atIndex:3];
+    [eng->argTable setAddress:(resBuf ? resBuf.gpuAddress : eng->bufDummy.gpuAddress) atIndex:4];
+    [eng->argTable setAddress:pGPU atIndex:5];
+    [enc setComputePipelineState:conv3x3PSOFor(eng, srcW, srcH, stride)];
+    [enc setArgumentTable:eng->argTable];
+    [enc dispatchThreadgroups:MTLSizeMake((conv.outCh + 31u) / 32u, (dstW + 7u) / 8u, (dstH + 7u) / 8u)
+        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    encodeBarrier(enc);
+}
+
+void encodeConv1x1(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> inBuf,
+    id<MTLBuffer> outBuf,
+    const VaeConv1x1Binding &sc,
+    uint32_t numPixels,
+    uint32_t addResidual
+) {
+    NSError *err = nil;
+    id<MTLTensor> tIn = getOrRegisterTensor2D(eng, inBuf, sc.inCh, numPixels, &err);
+    VaeMatmulParams p{numPixels, sc.outCh, addResidual, 0u};
+    uint64_t pGPU = pushVaeParam(eng, p);
+    [eng->argTable setResource:tIn.gpuResourceID atBufferIndex:0];
+    [eng->argTable setResource:sc.weightTensor.gpuResourceID atBufferIndex:1];
+    [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
+    [eng->argTable setAddress:(eng->mmapBuf.gpuAddress + sc.biasOffset) atIndex:3];
+    [eng->argTable setAddress:pGPU atIndex:4];
+    [enc setComputePipelineState:eng->psoVaeConv1x1];
+    [enc setArgumentTable:eng->argTable];
+    [enc dispatchThreadgroups:MTLSizeMake((sc.outCh + 63u) / 64u, (numPixels + 63u) / 64u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    encodeBarrier(enc);
+}
+
+void encodeUpsample2x(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> srcBuf,
+    id<MTLBuffer> dstBuf,
+    uint32_t srcW,
+    uint32_t srcH,
+    uint32_t C,
+    int32_t dstYStart,
+    uint32_t dstRows
+) {
+    VaeUpsampleParams p{srcW, srcH, C, dstYStart, dstRows, 0u};
+    uint64_t pGPU = pushVaeParam(eng, p);
+    [eng->argTable setAddress:srcBuf.gpuAddress atIndex:0];
+    [eng->argTable setAddress:dstBuf.gpuAddress atIndex:1];
+    [eng->argTable setAddress:pGPU atIndex:2];
+    [enc setComputePipelineState:eng->psoVaeUpsample2x];
+    [enc setArgumentTable:eng->argTable];
+    [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (srcW * 2u + 7u) / 8u, dstRows)
+        threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+    encodeBarrier(enc);
+}
+
+void encodeGatherStrip(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> mainBuf,
+    id<MTLBuffer> savedPrev,
+    id<MTLBuffer> dstStrip,
+    uint32_t W,
+    uint32_t totalH,
+    uint32_t C,
+    uint32_t outYStart,
+    int32_t gatherYStart,
+    uint32_t gatherRows,
+    uint32_t savedCount
+) {
+    VaeStripGatherParams p{W, totalH, C, outYStart, gatherYStart, gatherRows, savedCount, 0u};
+    uint64_t pGPU = pushVaeParam(eng, p);
+    [eng->argTable setAddress:mainBuf.gpuAddress atIndex:0];
+    [eng->argTable setAddress:savedPrev.gpuAddress atIndex:1];
+    [eng->argTable setAddress:dstStrip.gpuAddress atIndex:2];
+    [eng->argTable setAddress:pGPU atIndex:3];
+    [enc setComputePipelineState:eng->psoVaeGatherStrip];
+    [enc setArgumentTable:eng->argTable];
+    [enc dispatchThreadgroups:MTLSizeMake((C + 31u) / 32u, (W + 7u) / 8u, gatherRows)
+        threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+    encodeBarrier(enc);
+}
+
+// Standard full-res ResNet block where inCh == outCh (`xBuf` updated in-place; `hAct` & `hConv` non-overlapping)
+void encodeResnetSameChFull(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> xBuf,
+    id<MTLBuffer> hActBuf,
+    id<MTLBuffer> hConvBuf,
+    const VaeResnetBinding &res,
+    uint32_t W,
+    uint32_t H
+) {
+    encodeGNFull(eng, enc, xBuf, hActBuf, res.norm1, W, H, 1u);
+    encodeConv3x3(eng, enc, hActBuf, hConvBuf, nil, res.conv1, W, H, W, H, 1u, 0, 0, 0, 0, 0u);
+    encodeGNFull(eng, enc, hConvBuf, hConvBuf, res.norm2, W, H, 1u);
+    encodeConv3x3(eng, enc, hConvBuf, xBuf, nil, res.conv2, W, H, W, H, 1u, 0, 0, 0, 0, 1u);
+}
+
+// Channel-changing ResNet block with 1x1 shortcut (`xBuf` may be overwritten after shortcut!)
+void encodeResnetShortcutFull(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> xBuf,
+    id<MTLBuffer> outResBuf,
+    id<MTLBuffer> hConvBuf,
+    const VaeResnetBinding &res,
+    uint32_t W,
+    uint32_t H
+) {
+    encodeConv1x1(eng, enc, xBuf, outResBuf, res.shortcut, W * H, 0u);
+    encodeGNFull(eng, enc, xBuf, xBuf, res.norm1, W, H, 1u); // safe in-place: shortcut already consumed xBuf!
+    encodeConv3x3(eng, enc, xBuf, hConvBuf, nil, res.conv1, W, H, W, H, 1u, 0, 0, 0, 0, 0u);
+    encodeGNFull(eng, enc, hConvBuf, hConvBuf, res.norm2, W, H, 1u);
+    encodeConv3x3(eng, enc, hConvBuf, outResBuf, nil, res.conv2, W, H, W, H, 1u, 0, 0, 0, 0, 1u);
+}
+
+// 512 MiB exact 2-pass strip-tiled 1024x1024x128 same-channel ResNet (peak 316 MiB, 0.000000 seam error!)
+void encodeResnet1024StripPass1(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> xBuf,
+    const VaeResnetBinding &res
+) {
+    // 1. Exact global GN1 stats on xBuf -> vaeBufGNMean / vaeBufGNInvStd
+    encodeGNStatsPartial(eng, enc, xBuf, 1024u, 1024u, 128u, 0u, 0u);
+    encodeGNStatsFinalize(eng, enc, eng->vaeBufGNMean, eng->vaeBufGNInvStd, 64u);
+
+    // 2. 16 x 64-row fixed-height (66-row zero-padded halo) strips -> exact global GN2 stats
+    for (uint32_t s = 0; s < 16u; ++s) {
+        const uint32_t y0 = s * 64u;
+        const int32_t gY0 = static_cast<int32_t>(y0) - 1;
+        encodeGatherStrip(eng, enc, xBuf, eng->vaeBufSave2Rows, eng->vaeResStripA,
+                          1024u, 1024u, 128u, y0, gY0, 66u, 0u);
+        encodeGNApply(eng, enc, eng->vaeResStripA, eng->vaeResStripA,
+                      eng->vaeBufGNMean, eng->vaeBufGNInvStd, res.norm1,
+                      1024u, 66u, 1u, 0u, 0u, gY0, 1024);
+        encodeConv3x3(eng, enc, eng->vaeResStripA, eng->vaeResStripB, nil, res.conv1,
+                      1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 0u);
+        encodeGNStatsPartial(eng, enc, eng->vaeResStripB, 1024u, 64u, 128u, 0u, s * 4u);
+    }
+    encodeGNStatsFinalize(eng, enc, eng->vaeBufGNMean2, eng->vaeBufGNInvStd2, 64u);
+}
+
+void encodeResnet1024StripPass2(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> xBuf,
+    const VaeResnetBinding &res
+) {
+    const NSUInteger rowBytes = 1024u * 128u * sizeof(uint16_t);
+    for (uint32_t s = 0; s < 16u; ++s) {
+        const uint32_t y0 = s * 64u;
+        const uint32_t y1 = y0 + 64u;
+        const int32_t h1Y0 = static_cast<int32_t>(y0) - 1;
+        const int32_t xY0  = static_cast<int32_t>(y0) - 2;
+
+        // Gather fixed 68-row zero-padded halo x[y0-2..y1+2) preserving 2 pre-overwrite rows from vaeBufSave2Rows
+        encodeGatherStrip(eng, enc, xBuf, eng->vaeBufSave2Rows, eng->vaeResStripA,
+                          1024u, 1024u, 128u, y0, xY0, 68u, (s > 0u) ? 2u : 0u);
+        encodeGNApply(eng, enc, eng->vaeResStripA, eng->vaeResStripA,
+                      eng->vaeBufGNMean, eng->vaeBufGNInvStd, res.norm1,
+                      1024u, 68u, 1u, 0u, 0u, xY0, 1024);
+        encodeConv3x3(eng, enc, eng->vaeResStripA, eng->vaeResStripB, nil, res.conv1,
+                      1024u, 68u, 1024u, 66u, 1u, 0, 1, 0, 0, 0u);
+        encodeGNApply(eng, enc, eng->vaeResStripB, eng->vaeResStripB,
+                      eng->vaeBufGNMean2, eng->vaeBufGNInvStd2, res.norm2,
+                      1024u, 66u, 1u, 0u, 0u, h1Y0, 1024);
+        // conv2 + residual xBuf[y0..y1] -> vaeResStripC[0..64)
+        encodeConv3x3(eng, enc, eng->vaeResStripB, eng->vaeResStripC, xBuf, res.conv2,
+                      1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, static_cast<int32_t>(y0), 2u);
+
+        // Save original x[y1 - 2 .. y1 - 1] before overwriting x[y0..y1]!
+        if (s < 15u) {
+            [enc copyFromBuffer:xBuf sourceOffset:(static_cast<NSUInteger>(y1 - 2u) * rowBytes)
+                       toBuffer:eng->vaeBufSave2Rows destinationOffset:0 size:(2u * rowBytes)];
+            encodeBarrier(enc);
+        }
+        [enc copyFromBuffer:eng->vaeResStripC sourceOffset:0
+                   toBuffer:xBuf destinationOffset:(static_cast<NSUInteger>(y0) * rowBytes)
+                       size:(64u * rowBytes)];
+        encodeBarrier(enc);
+    }
+}
+
+void encodeMidAttention(
+    UpcelloMetal4EngineOpaque *eng,
+    id<MTL4ComputeCommandEncoder> enc,
+    id<MTLBuffer> xBuf,
+    const VaeMidAttnBinding &attn
+) {
+    NSError *err = nil;
+    // 1. GroupNorm (no SiLU!) xBuf [0..16] -> vaeMidNorm [16..32]
+    encodeGNFull(eng, enc, xBuf, eng->vaeMidNorm, attn.groupNorm, 128u, 128u, 0u);
+
+    // 2. Fused QKV Linear [16384, 512] x [1536, 512]^T -> vaeMidQKV [32..80]
+    id<MTLTensor> tNorm = getOrRegisterTensor2D(eng, eng->vaeMidNorm, 512u, 16384u, &err);
+    {
+        VaeMatmulParams p{16384u, 1536u, 0u, 0u};
+        uint64_t pGPU = pushVaeParam(eng, p);
+        [eng->argTable setResource:tNorm.gpuResourceID atBufferIndex:0];
+        [eng->argTable setResource:attn.qkvWeight.gpuResourceID atBufferIndex:1];
+        [eng->argTable setAddress:eng->vaeMidQKV.gpuAddress atIndex:2];
+        [eng->argTable setAddress:(eng->mmapBuf.gpuAddress + attn.qkvBiasOffset) atIndex:3];
+        [eng->argTable setAddress:pGPU atIndex:4];
+        [enc setComputePipelineState:eng->psoVaeLinear];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake(1536u / 64u, 16384u / 64u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        encodeBarrier(enc);
+    }
+
+    // 3. Split QKV -> Q [80..96], K [96..112], V [112..128]
+    {
+        [eng->argTable setAddress:eng->vaeMidQKV.gpuAddress atIndex:0];
+        [eng->argTable setAddress:eng->vaeMidQ.gpuAddress atIndex:1];
+        [eng->argTable setAddress:eng->vaeMidK.gpuAddress atIndex:2];
+        [eng->argTable setAddress:eng->vaeMidV.gpuAddress atIndex:3];
+        [enc setComputePipelineState:eng->psoVaeSplitQKV512];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 32u, 16384u / 8u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+        encodeBarrier(enc);
+    }
+
+    // 4. FlashAttention (H=1, D=512, S=16384) -> vaeMidOut [128..144]
+    {
+        id<MTLTensor> tQ = getOrRegisterTensor2D(eng, eng->vaeMidQ, 512u, 16384u, &err);
+        id<MTLTensor> tK = getOrRegisterTensor2D(eng, eng->vaeMidK, 512u, 16384u, &err);
+        id<MTLTensor> tV = getOrRegisterTensor2D(eng, eng->vaeMidV, 512u, 16384u, &err);
+        [eng->argTable setResource:tQ.gpuResourceID atBufferIndex:0];
+        [eng->argTable setResource:tK.gpuResourceID atBufferIndex:1];
+        [eng->argTable setResource:tV.gpuResourceID atBufferIndex:2];
+        [eng->argTable setAddress:eng->vaeMidOut.gpuAddress atIndex:3];
+        [enc setComputePipelineState:eng->psoVaeMidFlashAttn];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake(16384u / 64u, 4u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        encodeBarrier(enc);
+    }
+
+    // 5. to_out.0 Linear + In-Place Residual Add into xBuf [0..16]
+    {
+        id<MTLTensor> tOut = getOrRegisterTensor2D(eng, eng->vaeMidOut, 512u, 16384u, &err);
+        VaeMatmulParams p{16384u, 512u, 1u, 0u};
+        uint64_t pGPU = pushVaeParam(eng, p);
+        [eng->argTable setResource:tOut.gpuResourceID atBufferIndex:0];
+        [eng->argTable setResource:attn.outWeight.gpuResourceID atBufferIndex:1];
+        [eng->argTable setAddress:xBuf.gpuAddress atIndex:2];
+        [eng->argTable setAddress:(eng->mmapBuf.gpuAddress + attn.outBiasOffset) atIndex:3];
+        [eng->argTable setAddress:pGPU atIndex:4];
+        [enc setComputePipelineState:eng->psoVaeLinear];
+        [enc setArgumentTable:eng->argTable];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 64u, 16384u / 64u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        encodeBarrier(enc);
+    }
+}
+
+bool snapshotMid128x512NCHW(UpcelloMetal4EngineOpaque *eng, id<MTLBuffer> nhwcBuf, float *dstNCHW, NSString **outErr) {
+    if (!dstNCHW) return true;
+    const NSUInteger bytes = 128u * 128u * 512u * sizeof(uint16_t); // 16 MiB
+    if (!eng->bufDiagShared || eng->bufDiagShared.length < bytes) {
+        eng->bufDiagShared = [eng->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!eng->bufDiagShared) {
+            if (outErr) *outErr = @"Failed allocating VAE mid-block readback buffer.";
+            return false;
+        }
+        [eng->arenaResidencySet addAllocation:eng->bufDiagShared];
+        [eng->arenaResidencySet commit];
+    }
+    [eng->allocator reset];
+    [eng->cmdBuf beginCommandBufferWithAllocator:eng->allocator];
+    [eng->cmdBuf useResidencySet:eng->arenaResidencySet];
+    id<MTL4ComputeCommandEncoder> enc = [eng->cmdBuf computeCommandEncoder];
+    [enc copyFromBuffer:nhwcBuf sourceOffset:0 toBuffer:eng->bufDiagShared destinationOffset:0 size:bytes];
+    [enc endEncoding];
+    [eng->cmdBuf endCommandBuffer];
+    if (!commitAndWaitSync(eng->queue, eng->cmdBuf, nullptr, outErr)) return false;
+
+    // Transpose NHWC [128, 128, 512] BF16 -> NCHW [512, 128, 128] FP32
+    const uint16_t *src = static_cast<const uint16_t *>(eng->bufDiagShared.contents);
+    for (uint32_t y = 0; y < 128u; ++y) {
+        for (uint32_t x = 0; x < 128u; ++x) {
+            const uint32_t pix = y * 128u + x;
+            const uint16_t *row = src + pix * 512u;
+            for (uint32_t c = 0; c < 512u; ++c) {
+                dstNCHW[c * 16384u + pix] = bf16ToFloat(row[c]);
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+namespace upcello {
+
+bool initVAE(
+    UpcelloMetal4EngineOpaque *eng,
+    const char *vaeMslSourceUTF8,
+    NSDictionary<NSString *, NSDictionary *> *tensorMap,
+    NSError **outError
+) {
+    // 1. Compile VAE MSL 4.1 PSOs via shared MTL4Archive-backed cache
+    __strong id<MTLLibrary> vaeLib = nil;
+    auto makePSO = [&](NSString *fnName, NSUInteger reqThreads, NSError **errOut) -> id<MTLComputePipelineState> {
+        return compileCachedPSO(eng, vaeLib, vaeMslSourceUTF8, fnName, reqThreads, errOut);
+    };
+
+    eng->psoVaeRgbToNhwc    = makePSO(@"vae_rgb_nchw_to_nhwc_bf16", 0, outError);
+    eng->psoVaeConv3x3In3   = makePSO(@"vae_conv3x3_in3", 0, outError);
+    eng->psoVaeEncConvOut16 = makePSO(@"vae_encoder_conv_out_16", 0, outError);
+    eng->psoVaeDecConvOutRgb = makePSO(@"vae_decoder_conv_out_rgb", 0, outError);
+    eng->psoVaeGNPartial    = makePSO(@"vae_gn_stats_partial", 0, outError);
+    eng->psoVaeGNFinalize   = makePSO(@"vae_gn_stats_finalize", 0, outError);
+    eng->psoVaeGNApply      = makePSO(@"vae_gn_apply", 0, outError);
+    eng->psoVaeConvS1_128     = makePSO(@"vae_conv3x3_s1_128x128", 128, outError);
+    eng->psoVaeConvS1_256     = makePSO(@"vae_conv3x3_s1_256x256", 128, outError);
+    eng->psoVaeConvS1_512     = makePSO(@"vae_conv3x3_s1_512x512", 128, outError);
+    eng->psoVaeConvS1_1024    = makePSO(@"vae_conv3x3_s1_1024x1024", 128, outError);
+    eng->psoVaeConvS1_512x130 = makePSO(@"vae_conv3x3_s1_512x130", 128, outError);
+    eng->psoVaeConvS1_1024x68 = makePSO(@"vae_conv3x3_s1_1024x68", 128, outError);
+    eng->psoVaeConvS1_1024x66 = makePSO(@"vae_conv3x3_s1_1024x66", 128, outError);
+    eng->psoVaeConvS2_256     = makePSO(@"vae_conv3x3_s2_256x256", 128, outError);
+    eng->psoVaeConvS2_512     = makePSO(@"vae_conv3x3_s2_512x512", 128, outError);
+    eng->psoVaeConvS2_1024    = makePSO(@"vae_conv3x3_s2_1024x1024", 128, outError);
+    eng->psoVaeConv1x1        = makePSO(@"vae_conv1x1_hwio_bf16", 128, outError);
+    eng->psoVaeLinear         = makePSO(@"vae_linear_bf16", 128, outError);
+    eng->psoVaeUpsample2x     = makePSO(@"vae_upsample_nearest_2x", 0, outError);
+    eng->psoVaeGatherStrip    = makePSO(@"vae_gather_strip_with_saved", 0, outError);
+    eng->psoVaeSplitQKV512    = makePSO(@"vae_split_qkv_512", 0, outError);
+    eng->psoVaeMidFlashAttn   = makePSO(@"vae_mid_flash_attention_d512", 128, outError);
+
+    if (!eng->psoVaeRgbToNhwc || !eng->psoVaeConv3x3In3 || !eng->psoVaeEncConvOut16 || !eng->psoVaeDecConvOutRgb ||
+        !eng->psoVaeGNPartial || !eng->psoVaeGNFinalize || !eng->psoVaeGNApply ||
+        !eng->psoVaeConvS1_128 || !eng->psoVaeConvS1_256 || !eng->psoVaeConvS1_512 || !eng->psoVaeConvS1_1024 ||
+        !eng->psoVaeConvS1_512x130 || !eng->psoVaeConvS1_1024x68 || !eng->psoVaeConvS1_1024x66 ||
+        !eng->psoVaeConvS2_256 || !eng->psoVaeConvS2_512 || !eng->psoVaeConvS2_1024 ||
+        !eng->psoVaeConv1x1 || !eng->psoVaeLinear || !eng->psoVaeUpsample2x ||
+        !eng->psoVaeGatherStrip || !eng->psoVaeSplitQKV512 || !eng->psoVaeMidFlashAttn) {
+        return false;
+    }
+
+    // 2. Bind all Encoder & Decoder weights zero-copy from UPCM mmapBuf
+    if (!bindConv3x3(eng, tensorMap, @"vae.encoder.conv_in", false, eng->vaeEnc.convIn, outError)) return false;
+    for (int d = 0; d < 4; ++d) {
+        for (int r = 0; r < 2; ++r) {
+            NSString *p = [NSString stringWithFormat:@"vae.encoder.down_blocks.%d.resnets.%d", d, r];
+            if (!bindResnet(eng, tensorMap, p, eng->vaeEnc.downRes[d][r], outError)) return false;
+        }
+        if (d < 3) {
+            NSString *dp = [NSString stringWithFormat:@"vae.encoder.down_blocks.%d.downsamplers.0.conv", d];
+            if (!bindConv3x3(eng, tensorMap, dp, true, eng->vaeEnc.downSamplers[d], outError)) return false;
+        }
+    }
+    if (!bindResnet(eng, tensorMap, @"vae.encoder.mid_block.resnets.0", eng->vaeEnc.midRes[0], outError) ||
+        !bindMidAttn(eng, tensorMap, @"vae.encoder.mid_block.attentions.0", eng->vaeEnc.midAttn, outError) ||
+        !bindResnet(eng, tensorMap, @"vae.encoder.mid_block.resnets.1", eng->vaeEnc.midRes[1], outError) ||
+        !bindNorm(tensorMap, @"vae.encoder.conv_norm_out", eng->vaeEnc.convNormOut, outError) ||
+        !bindConv3x3(eng, tensorMap, @"vae.encoder.conv_out", false, eng->vaeEnc.convOut, outError)) {
+        return false;
+    }
+
+    if (!bindConv3x3(eng, tensorMap, @"vae.decoder.conv_in", true, eng->vaeDec.convIn, outError) ||
+        !bindResnet(eng, tensorMap, @"vae.decoder.mid_block.resnets.0", eng->vaeDec.midRes[0], outError) ||
+        !bindMidAttn(eng, tensorMap, @"vae.decoder.mid_block.attentions.0", eng->vaeDec.midAttn, outError) ||
+        !bindResnet(eng, tensorMap, @"vae.decoder.mid_block.resnets.1", eng->vaeDec.midRes[1], outError)) {
+        return false;
+    }
+    for (int u = 0; u < 4; ++u) {
+        for (int r = 0; r < 3; ++r) {
+            NSString *p = [NSString stringWithFormat:@"vae.decoder.up_blocks.%d.resnets.%d", u, r];
+            if (!bindResnet(eng, tensorMap, p, eng->vaeDec.upRes[u][r], outError)) return false;
+        }
+        if (u < 3) {
+            NSString *up = [NSString stringWithFormat:@"vae.decoder.up_blocks.%d.upsamplers.0.conv", u];
+            if (!bindConv3x3(eng, tensorMap, up, true, eng->vaeDec.upSamplers[u], outError)) return false;
+        }
+    }
+    if (!bindNorm(tensorMap, @"vae.decoder.conv_norm_out", eng->vaeDec.convNormOut, outError) ||
+        !bindConv3x3(eng, tensorMap, @"vae.decoder.conv_out", false, eng->vaeDec.convOut, outError)) {
+        return false;
+    }
+
+    // 3. Sub-allocate aliased VAE activation buffers inside the unified placement activationHeap!
+    const MTLResourceOptions privOpts = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
+    constexpr NSUInteger MiB = 1024u * 1024u;
+    auto placeAt = [&](NSUInteger offsetMiB, NSUInteger lenMiB) -> id<MTLBuffer> {
+        id<MTLBuffer> b = [eng->activationHeap newBufferWithLength:(lenMiB * MiB) options:privOpts offset:(offsetMiB * MiB)];
+        if (b) [eng->vaeAuxAllocations addObject:b];
+        return b;
+    };
+
+    eng->vaeBuf0_256M       = placeAt(0,   256);
+    eng->vaeBuf0_128M       = placeAt(0,   128);
+    eng->vaeBuf0_64M        = placeAt(0,    64);
+    eng->vaeBuf0_16M        = placeAt(0,    16);
+    eng->vaeBuf1_256M       = placeAt(256, 256);
+    eng->vaeBuf1_128M       = placeAt(128, 128);
+    eng->vaeBuf1_256M_off128 = placeAt(128, 256);
+    eng->vaeBuf2_128M       = placeAt(256, 128);
+    eng->vaeBuf2_64M        = placeAt(64,   64);
+    eng->vaeBuf3_64M        = placeAt(128,  64);
+    if (eng->heapSizeBytes >= 768ull * MiB) {
+        eng->vaeBuf2_256M_768 = placeAt(512, 256);
+    }
+
+    eng->vaeMidNorm = placeAt(16,  16);
+    eng->vaeMidQKV  = placeAt(32,  48);
+    eng->vaeMidQ    = placeAt(80,  16);
+    eng->vaeMidK    = placeAt(96,  16);
+    eng->vaeMidV    = placeAt(112, 16);
+    eng->vaeMidOut  = placeAt(128, 16);
+
+    eng->vaeUp1Strip  = placeAt(64,  136);
+    eng->vaeStrip384  = placeAt(384,  36);
+    eng->vaeStrip420  = placeAt(420,  36);
+    eng->vaeStrip456  = placeAt(456,  20);
+    eng->vaeStrip476  = placeAt(476,  20);
+    eng->vaeResStripA = placeAt(256,  20);
+    eng->vaeResStripB = placeAt(276,  20);
+    eng->vaeResStripC = placeAt(296,  20);
+
+    // Small dedicated private aux buffers (< 1.1 MiB total)
+    auto makePrivAux = [&](NSUInteger bytes) -> id<MTLBuffer> {
+        id<MTLBuffer> b = [eng->device newBufferWithLength:alignUp(bytes, 256u)
+                                                   options:(MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked)];
+        if (b) [eng->vaeAuxAllocations addObject:b];
+        return b;
+    };
+    eng->vaeBufGNPartials = makePrivAux(64u * 32u * 16u);
+    eng->vaeBufGNMean     = makePrivAux(32u * sizeof(float));
+    eng->vaeBufGNInvStd   = makePrivAux(32u * sizeof(float));
+    eng->vaeBufGNMean2    = makePrivAux(32u * sizeof(float));
+    eng->vaeBufGNInvStd2  = makePrivAux(32u * sizeof(float));
+    eng->vaeBufSave2Rows  = makePrivAux(2u * 1024u * 128u * sizeof(uint16_t));
+    eng->vaeBufDecIn      = makePrivAux(128u * 128u * 16u * sizeof(uint16_t));
+
+    if (!eng->vaeBuf0_256M || !eng->vaeBuf1_256M || !eng->vaeBuf1_256M_off128 || !eng->vaeStrip476 ||
+        !eng->vaeBufGNPartials || !eng->vaeBufSave2Rows || !eng->vaeBufDecIn) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"UpcelloVAE" code:5
+                                        userInfo:@{NSLocalizedDescriptionKey: @"Failed sub-allocating VAE placement heap buffers."}];
+        }
+        return false;
+    }
+
+    // 4. Pre-register EVERY MTLTensor view used by VAE Encoder & Decoder (immutable arenaResidencySet!)
+    auto pre4D = [&](id<MTLBuffer> b, uint32_t C, uint32_t W, uint32_t H) -> bool {
+        if (!b) return true;
+        return getOrRegisterTensor4D(eng, b, C, W, H, outError) != nil;
+    };
+    auto pre2D = [&](id<MTLBuffer> b, uint32_t d0, uint32_t d1) -> bool {
+        if (!b) return true;
+        return getOrRegisterTensor2D(eng, b, d0, d1, outError) != nil;
+    };
+
+    // Full-res 4D conv views
+    if (!pre4D(eng->vaeBufDecIn, 16, 128, 128) ||
+        !pre4D(eng->vaeBuf0_256M, 128, 1024, 1024) ||
+        !pre4D(eng->vaeBuf1_256M, 128, 1024, 1024) ||
+        !pre4D(eng->vaeBuf2_256M_768, 128, 1024, 1024) ||
+        !pre4D(eng->vaeBuf1_256M, 512, 512, 512) ||
+        !pre4D(eng->vaeBuf0_128M, 256, 512, 512) ||
+        !pre4D(eng->vaeBuf1_128M, 256, 512, 512) ||
+        !pre4D(eng->vaeBuf2_128M, 128, 512, 512) ||
+        !pre4D(eng->vaeBuf2_128M, 256, 512, 512) ||
+        !pre4D(eng->vaeBuf0_64M,  512, 256, 256) ||
+        !pre4D(eng->vaeBuf2_64M,  512, 256, 256) ||
+        !pre4D(eng->vaeBuf3_64M,  256, 256, 256) ||
+        !pre4D(eng->vaeBuf3_64M,  512, 256, 256) ||
+        !pre4D(eng->vaeBuf0_16M,  512, 128, 128) ||
+        !pre4D(eng->vaeMidNorm,   512, 128, 128) ||
+        !pre4D(eng->vaeMidOut,    512, 128, 128)) {
+        return false;
+    }
+
+    // Fixed-height strip 4D conv views (up1 512x130, up2/up3.res0 & 1024x128 strip ResNet 1024x66 & 1024x68)
+    if (!pre4D(eng->vaeUp1Strip,  512, 512, 130) ||
+        !pre4D(eng->vaeStrip384,  256, 1024, 66) ||
+        !pre4D(eng->vaeStrip384,  256, 1024, 68) ||
+        !pre4D(eng->vaeStrip420,  256, 1024, 66) ||
+        !pre4D(eng->vaeStrip456,  128, 1024, 66) ||
+        !pre4D(eng->vaeResStripA, 128, 1024, 66) ||
+        !pre4D(eng->vaeResStripA, 128, 1024, 68) ||
+        !pre4D(eng->vaeResStripB, 128, 1024, 66)) {
+        return false;
+    }
+
+    // 2D matmul views (shortcuts + mid-block attention)
+    if (!pre2D(eng->vaeBuf2_128M, 128, 512u * 512u) ||
+        !pre2D(eng->vaeBuf3_64M,  256, 256u * 256u) ||
+        !pre2D(eng->vaeBuf1_256M, 512, 512u * 512u) ||
+        !pre2D(eng->vaeStrip420,  256, 64u  * 1024u) ||
+        !pre2D(eng->vaeMidNorm,   512, 16384u) ||
+        !pre2D(eng->vaeMidQ,      512, 16384u) ||
+        !pre2D(eng->vaeMidK,      512, 16384u) ||
+        !pre2D(eng->vaeMidV,      512, 16384u) ||
+        !pre2D(eng->vaeMidOut,    512, 16384u)) {
+        return false;
+    }
+
+    eng->hasVAE = true;
+    return true;
+}
+
+} // namespace upcello
+
+UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
+    UpcelloEngineRef engine,
+    const float *rgbInNCHW,
+    bool forceStrip512MiB,
+    float *zLqOutNCHW,
+    float *diagMidAttnOut
+) {
+    UpcelloEngineRunReport report{};
+    if (!engine || !engine->hasVAE) {
+        copyErr(report.errorMessage, @"VAE not initialized.");
+        return report;
+    }
+
+    @autoreleasepool {
+        report.tierId = engine->tierId;
+        report.numBlocks = engine->numBlocks;
+        report.heapSizeBytes = engine->heapSizeBytes;
+
+        const size_t rgbBytes = 3u * 1024u * 1024u * sizeof(float);
+        if (rgbInNCHW != nullptr && rgbInNCHW != static_cast<const float *>(engine->bufRgbShared.contents)) {
+            std::memcpy(engine->bufRgbShared.contents, rgbInNCHW, rgbBytes);
+        }
+
+        const bool useStrip = forceStrip512MiB || (engine->vaeBuf2_256M_768 == nil);
+        double totalMs = 0.0;
+        NSString *errText = nil;
+
+        auto runCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
+            engine->vaeParamCursor = 0u;
+            [engine->allocator reset];
+            [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
+            [engine->cmdBuf useResidencySet:engine->weightResidencySet];
+            [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
+            id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            work(enc);
+            [enc endEncoding];
+            [engine->cmdBuf endCommandBuffer];
+            double ms = 0.0;
+            if (!commitAndWaitSync(engine->queue, engine->cmdBuf, &ms, &errText)) return false;
+            totalMs += ms;
+            return true;
+        };
+
+        // CB0: rgb_nchw -> nhwc_bf16 + conv_in (3->128) + down_blocks.0.res0
+        if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+            // rgb -> vaeBuf2_128M [256..262 MiB]
+            {
+                VaeRgbParams p{1024u, 1024u};
+                uint64_t pGPU = pushVaeParam(engine, p);
+                [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:0];
+                [engine->argTable setAddress:engine->vaeBuf2_128M.gpuAddress atIndex:1];
+                [engine->argTable setAddress:pGPU atIndex:2];
+                [enc setComputePipelineState:engine->psoVaeRgbToNhwc];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(1024u / 16u, 1024u / 16u, 1u) threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+                encodeBarrier(enc);
+            }
+            // conv_in: vaeBuf2_128M -> vaeBuf0_256M [0..256 MiB]
+            {
+                VaeSmallConvParams p{1024u, 1024u, 3u, 128u, 1.0f, 0u};
+                uint64_t pGPU = pushVaeParam(engine, p);
+                [engine->argTable setAddress:engine->vaeBuf2_128M.gpuAddress atIndex:0];
+                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeEnc.convIn.weightOffset) atIndex:1];
+                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeEnc.convIn.biasOffset) atIndex:2];
+                [engine->argTable setAddress:engine->vaeBuf0_256M.gpuAddress atIndex:3];
+                [engine->argTable setAddress:pGPU atIndex:4];
+                [enc setComputePipelineState:engine->psoVaeConv3x3In3];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(1024u / 8u, 1024u / 8u, 128u / 16u) threadsPerThreadgroup:MTLSizeMake(8u, 8u, 4u)];
+                encodeBarrier(enc, true);
+            }
+            if (!useStrip) {
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeEnc.downRes[0][0], 1024u, 1024u);
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeEnc.downRes[0][1], 1024u, 1024u);
+            } else {
+                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][0]);
+                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][0]);
+            }
+        })) {
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Enc CB0 failed: %@", errText]);
+            return report;
+        }
+
+        if (useStrip) {
+            if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][1]);
+                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeEnc.downRes[0][1]);
+            })) {
+                copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Enc CB0b failed: %@", errText]);
+                return report;
+            }
+        }
+
+        // CB1: down0.ds -> down1 -> down2 -> down3 -> mid_block.res0 + mid_block.attn
+        if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+            // down_blocks.0.downsamplers.0: 1024x1024x128 [0..256] -> 512x512x128 [256..320] (asym pad 0,1,0,1 -> off=+1,+1!)
+            encodeConv3x3(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf2_128M, nil, engine->vaeEnc.downSamplers[0],
+                          1024u, 1024u, 512u, 512u, 2u, 1, 1, 0, 0, 0u);
+            encodeBarrier(enc, true);
+
+            // down_blocks.1: 512x512x128 [256..320] -> 512x512x256 [0..128]
+            encodeResnetShortcutFull(engine, enc, engine->vaeBuf2_128M, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeEnc.downRes[1][0], 512u, 512u);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeEnc.downRes[1][1], 512u, 512u);
+
+            // down_blocks.1.downsamplers.0: 512x512x256 [0..128] -> 256x256x256 [128..160]
+            encodeConv3x3(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf3_64M, nil, engine->vaeEnc.downSamplers[1],
+                          512u, 512u, 256u, 256u, 2u, 1, 1, 0, 0, 0u);
+            encodeBarrier(enc, true);
+
+            // down_blocks.2: 256x256x256 [128..160] -> 256x256x512 [0..64]
+            encodeResnetShortcutFull(engine, enc, engine->vaeBuf3_64M, engine->vaeBuf0_64M, engine->vaeBuf2_64M, engine->vaeEnc.downRes[2][0], 256u, 256u);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_64M, engine->vaeBuf2_64M, engine->vaeBuf3_64M, engine->vaeEnc.downRes[2][1], 256u, 256u);
+
+            // down_blocks.2.downsamplers.0: 256x256x512 [0..64] -> 128x128x512 [64..80], then blit to vaeBuf0_16M [0..16]
+            encodeConv3x3(engine, enc, engine->vaeBuf0_64M, engine->vaeBuf2_64M, nil, engine->vaeEnc.downSamplers[2],
+                          256u, 256u, 128u, 128u, 2u, 1, 1, 0, 0, 0u);
+            encodeBarrier(enc, true);
+            [enc copyFromBuffer:engine->vaeBuf2_64M sourceOffset:0 toBuffer:engine->vaeBuf0_16M destinationOffset:0 size:(16u * 1024u * 1024u)];
+            encodeBarrier(enc, true);
+
+            // down_blocks.3: 128x128x512 [0..16]
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.downRes[3][0], 128u, 128u);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.downRes[3][1], 128u, 128u);
+
+            // mid_block.res0 + mid_block.attentions.0
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.midRes[0], 128u, 128u);
+            encodeMidAttention(engine, enc, engine->vaeBuf0_16M, engine->vaeEnc.midAttn);
+        })) {
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Enc CB1 failed: %@", errText]);
+            return report;
+        }
+
+        if (diagMidAttnOut) {
+            if (!snapshotMid128x512NCHW(engine, engine->vaeBuf0_16M, diagMidAttnOut, &errText)) {
+                copyErr(report.errorMessage, errText);
+                return report;
+            }
+        }
+
+        // CB2: mid_block.res1 + conv_norm_out + conv_out (512->16 * 0.3611 -> bufZLqShared)
+        if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeEnc.midRes[1], 128u, 128u);
+            encodeGNFull(engine, enc, engine->vaeBuf0_16M, engine->vaeBuf0_16M, engine->vaeEnc.convNormOut, 128u, 128u, 1u);
+
+            VaeSmallConvParams p{128u, 128u, 512u, 16u, kVAEScalingFactor, 0u};
+            uint64_t pGPU = pushVaeParam(engine, p);
+            [engine->argTable setAddress:engine->vaeBuf0_16M.gpuAddress atIndex:0];
+            [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeEnc.convOut.weightOffset) atIndex:1];
+            [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeEnc.convOut.biasOffset) atIndex:2];
+            [engine->argTable setAddress:engine->bufZLqShared.gpuAddress atIndex:3];
+            [engine->argTable setAddress:pGPU atIndex:4];
+            [enc setComputePipelineState:engine->psoVaeEncConvOut16];
+            [enc setArgumentTable:engine->argTable];
+            [enc dispatchThreadgroups:MTLSizeMake(128u, 128u, 16u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+        })) {
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Enc CB2 failed: %@", errText]);
+            return report;
+        }
+
+        if (zLqOutNCHW) {
+            std::memcpy(zLqOutNCHW, engine->bufZLqShared.contents, 16u * 128u * 128u * sizeof(float));
+        }
+
+        report.succeeded = true;
+        report.vaeEncGpuMilliseconds = totalMs;
+        report.totalGpuMilliseconds = totalMs;
+        return report;
+    }
+}
+
+UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
+    UpcelloEngineRef engine,
+    const float *zHrInNCHW,
+    bool forceStrip512MiB,
+    float *rgbOutNCHW,
+    float *diagMidAttnOut
+) {
+    UpcelloEngineRunReport report{};
+    if (!engine || !engine->hasVAE) {
+        copyErr(report.errorMessage, @"VAE not initialized.");
+        return report;
+    }
+
+    @autoreleasepool {
+        report.tierId = engine->tierId;
+        report.numBlocks = engine->numBlocks;
+        report.heapSizeBytes = engine->heapSizeBytes;
+
+        const bool useStrip = forceStrip512MiB || (engine->vaeBuf2_256M_768 == nil);
+        double totalMs = 0.0;
+        NSString *errText = nil;
+
+        // If caller supplied external zHrInNCHW (standalone decode test), convert to dec_in_nhwc BF16 -> vaeBufDecIn
+        if (zHrInNCHW != nullptr) {
+            const NSUInteger decInBytes = 128u * 128u * 16u * sizeof(uint16_t);
+            id<MTLBuffer> tmpStage = [engine->device newBufferWithLength:decInBytes options:MTLResourceStorageModeShared];
+            uint16_t *dst = static_cast<uint16_t *>(tmpStage.contents);
+            const float invScale = 1.0f / kVAEScalingFactor;
+            for (uint32_t y = 0; y < 128u; ++y) {
+                for (uint32_t x = 0; x < 128u; ++x) {
+                    const uint32_t pix = y * 128u + x;
+                    for (uint32_t c = 0; c < 16u; ++c) {
+                        dst[pix * 16u + c] = floatToBF16(zHrInNCHW[c * 16384u + pix] * invScale);
+                    }
+                }
+            }
+            MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
+            rd.initialCapacity = 2;
+            NSError *rErr = nil;
+            id<MTLResidencySet> tmpRS = [engine->device newResidencySetWithDescriptor:rd error:&rErr];
+            [tmpRS addAllocation:tmpStage];
+            [tmpRS commit];
+            [engine->allocator reset];
+            [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
+            [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
+            [engine->cmdBuf useResidencySet:tmpRS];
+            id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            [enc copyFromBuffer:tmpStage sourceOffset:0 toBuffer:engine->vaeBufDecIn destinationOffset:0 size:decInBytes];
+            [enc endEncoding];
+            [engine->cmdBuf endCommandBuffer];
+            if (!commitAndWaitSync(engine->queue, engine->cmdBuf, nullptr, &errText)) {
+                copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec stage upload failed: %@", errText]);
+                return report;
+            }
+        }
+
+        auto runCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
+            engine->vaeParamCursor = 0u;
+            [engine->allocator reset];
+            [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
+            [engine->cmdBuf useResidencySet:engine->weightResidencySet];
+            [engine->cmdBuf useResidencySet:engine->arenaResidencySet];
+            id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
+            work(enc);
+            [enc endEncoding];
+            [engine->cmdBuf endCommandBuffer];
+            double ms = 0.0;
+            if (!commitAndWaitSync(engine->queue, engine->cmdBuf, &ms, &errText)) return false;
+            totalMs += ms;
+            return true;
+        };
+
+        // CB0: conv_in (16->512) + mid_block.res0 + mid_block.attn
+        if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+            encodeConv3x3(engine, enc, engine->vaeBufDecIn, engine->vaeBuf0_16M, nil, engine->vaeDec.convIn,
+                          128u, 128u, 128u, 128u, 1u, 0, 0, 0, 0, 0u);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeDec.midRes[0], 128u, 128u);
+            encodeMidAttention(engine, enc, engine->vaeBuf0_16M, engine->vaeDec.midAttn);
+        })) {
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB0 failed: %@", errText]);
+            return report;
+        }
+
+        if (diagMidAttnOut) {
+            if (!snapshotMid128x512NCHW(engine, engine->vaeBuf0_16M, diagMidAttnOut, &errText)) {
+                copyErr(report.errorMessage, errText);
+                return report;
+            }
+        }
+
+        // CB1: mid_block.res1 + up_blocks.0 + up_blocks.1 + up_blocks.2 (ends with Y_512 at vaeBuf0_128M [0..128 MiB])
+        if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeDec.midRes[1], 128u, 128u);
+
+            // up_blocks.0: 3x 128x128x512 + upsample -> 256x256x512 [0..64]
+            for (int r = 0; r < 3; ++r) {
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_16M, engine->vaeMidNorm, engine->vaeMidOut, engine->vaeDec.upRes[0][r], 128u, 128u);
+            }
+            encodeBarrier(enc, true);
+            encodeUpsample2x(engine, enc, engine->vaeBuf0_16M, engine->vaeBuf2_64M, 128u, 128u, 512u, 0u, 256u);
+            encodeBarrier(enc, true);
+            encodeConv3x3(engine, enc, engine->vaeBuf2_64M, engine->vaeBuf0_64M, nil, engine->vaeDec.upSamplers[0],
+                          256u, 256u, 256u, 256u, 1u, 0, 0, 0, 0, 0u);
+            encodeBarrier(enc, true);
+
+            // up_blocks.1: 3x 256x256x512 [0..64] + 4x128-row strip upsample -> 512x512x512 [256..512] (0% conv recompute!)
+            for (int r = 0; r < 3; ++r) {
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_64M, engine->vaeBuf2_64M, engine->vaeBuf3_64M, engine->vaeDec.upRes[1][r], 256u, 256u);
+            }
+            encodeBarrier(enc, true);
+            for (uint32_t s = 0; s < 4u; ++s) {
+                const uint32_t y0 = s * 128u;
+                const int32_t u0 = static_cast<int32_t>(y0) - 1;
+                encodeUpsample2x(engine, enc, engine->vaeBuf0_64M, engine->vaeUp1Strip, 256u, 256u, 512u, u0, 130u);
+                encodeConv3x3(engine, enc, engine->vaeUp1Strip, engine->vaeBuf1_256M, nil, engine->vaeDec.upSamplers[1],
+                              512u, 130u, 512u, 128u, 1u, 0, 1, static_cast<int32_t>(y0), 0, 0u);
+            }
+            encodeBarrier(enc, true);
+
+            // up_blocks.2: res0 (512->256) [256..512] -> [0..128], then res1..2 (256->256) at [0..128]
+            encodeResnetShortcutFull(engine, enc, engine->vaeBuf1_256M, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeDec.upRes[2][0], 512u, 512u);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeDec.upRes[2][1], 512u, 512u);
+            encodeResnetSameChFull(engine, enc, engine->vaeBuf0_128M, engine->vaeBuf1_128M, engine->vaeBuf2_128M, engine->vaeDec.upRes[2][2], 512u, 512u);
+            encodeBarrier(enc, true);
+        })) {
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB1 failed: %@", errText]);
+            return report;
+        }
+
+        // CB2: Exact 3-pass 16x64-row strip-tiled up_blocks.2.up + up_blocks.3.res0 (Pass 1 + Pass 2)
+        // Y_512 stays untouched in vaeBuf0_128M [0..128]; H0_1 is materialized in vaeBuf1_256M_off128 [128..384];
+        // strips live in [384..496] (peak 496 MiB <= 512 MiB, 0.000000 seam error!)
+        const VaeConv3x3Binding &up2Conv = engine->vaeDec.upSamplers[2];
+        const VaeResnetBinding &up3Res0 = engine->vaeDec.upRes[3][0];
+
+        if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+            // Pass 1: Exact global GN1 stats of virtual T0 [1024, 1024, 256] (fixed 66-row zero-padded halo)
+            for (uint32_t s = 0; s < 16u; ++s) {
+                const uint32_t y0 = s * 64u;
+                const int32_t u0 = static_cast<int32_t>(y0) - 1;
+                encodeUpsample2x(engine, enc, engine->vaeBuf0_128M, engine->vaeStrip384, 512u, 512u, 256u, u0, 66u);
+                encodeConv3x3(engine, enc, engine->vaeStrip384, engine->vaeStrip420, nil, up2Conv,
+                              1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 0u);
+                encodeGNStatsPartial(engine, enc, engine->vaeStrip420, 1024u, 64u, 256u, 0u, s * 4u);
+            }
+            encodeGNStatsFinalize(engine, enc, engine->vaeBufGNMean, engine->vaeBufGNInvStd, 64u);
+        })) {
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB2a (up2/up3 Pass1) failed: %@", errText]);
+            return report;
+        }
+
+        if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+            // Pass 2: Materialize H0_1 [1024, 1024, 128] in vaeBuf1_256M_off128 + exact global GN2 stats
+            for (uint32_t s = 0; s < 16u; ++s) {
+                const uint32_t y0 = s * 64u;
+                const int32_t t0 = static_cast<int32_t>(y0) - 1;
+                const int32_t u0 = static_cast<int32_t>(y0) - 2;
+
+                encodeUpsample2x(engine, enc, engine->vaeBuf0_128M, engine->vaeStrip384, 512u, 512u, 256u, u0, 68u);
+                encodeConv3x3(engine, enc, engine->vaeStrip384, engine->vaeStrip420, nil, up2Conv,
+                              1024u, 68u, 1024u, 66u, 1u, 0, 1, 0, 0, 0u);
+                encodeGNApply(engine, enc, engine->vaeStrip420, engine->vaeStrip420,
+                              engine->vaeBufGNMean, engine->vaeBufGNInvStd, up3Res0.norm1,
+                              1024u, 66u, 1u, 0u, 0u, t0, 1024);
+                encodeConv3x3(engine, enc, engine->vaeStrip420, engine->vaeBuf1_256M_off128, nil, up3Res0.conv1,
+                              1024u, 66u, 1024u, 64u, 1u, 0, 1, static_cast<int32_t>(y0), 0, 0u);
+                encodeGNStatsPartial(engine, enc, engine->vaeBuf1_256M_off128, 1024u, 64u, 128u, y0, s * 4u);
+            }
+            encodeGNStatsFinalize(engine, enc, engine->vaeBufGNMean2, engine->vaeBufGNInvStd2, 64u);
+        })) {
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB2b (up2/up3 Pass2) failed: %@", errText]);
+            return report;
+        }
+
+        // CB3: Pass 3 of up2.up + up3.res0 -> T1 in-place over vaeBuf1_256M_off128, then move to vaeBuf0_256M [0..256]
+        if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+            // Apply GN2 + SiLU in-place across all 1024 rows of H0_1
+            encodeGNApply(engine, enc, engine->vaeBuf1_256M_off128, engine->vaeBuf1_256M_off128,
+                          engine->vaeBufGNMean2, engine->vaeBufGNInvStd2, up3Res0.norm2, 1024u, 1024u, 1u);
+
+            const NSUInteger rowBytes128 = 1024u * 128u * sizeof(uint16_t);
+            for (uint32_t s = 0; s < 16u; ++s) {
+                const uint32_t y0 = s * 64u;
+                const uint32_t y1 = y0 + 64u;
+                const int32_t u0 = static_cast<int32_t>(y0) - 1;
+
+                // Recompute T0[y0..y1] -> shortcut 1x1 into vaeStrip476 [64, 1024, 128]
+                encodeUpsample2x(engine, enc, engine->vaeBuf0_128M, engine->vaeStrip384, 512u, 512u, 256u, u0, 66u);
+                encodeConv3x3(engine, enc, engine->vaeStrip384, engine->vaeStrip420, nil, up2Conv,
+                              1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 0u);
+                encodeConv1x1(engine, enc, engine->vaeStrip420, engine->vaeStrip476, up3Res0.shortcut, 64u * 1024u, 0u);
+
+                // Gather fixed 66-row zero-padded H0_1_act[y0-1..y1+1) with 1 saved boundary row -> conv2 (+ in-place into vaeStrip476!)
+                encodeGatherStrip(engine, enc, engine->vaeBuf1_256M_off128, engine->vaeBufSave2Rows, engine->vaeStrip456,
+                                  1024u, 1024u, 128u, y0, u0, 66u, (s > 0u) ? 1u : 0u);
+                encodeConv3x3(engine, enc, engine->vaeStrip456, engine->vaeStrip476, nil, up3Res0.conv2,
+                              1024u, 66u, 1024u, 64u, 1u, 0, 1, 0, 0, 1u);
+
+                // Save H0_1_act[y1 - 1] before overwriting strip s in H0_1
+                if (s < 15u) {
+                    [enc copyFromBuffer:engine->vaeBuf1_256M_off128 sourceOffset:(static_cast<NSUInteger>(y1 - 1u) * rowBytes128)
+                               toBuffer:engine->vaeBufSave2Rows destinationOffset:0 size:rowBytes128];
+                    encodeBarrier(enc);
+                }
+                [enc copyFromBuffer:engine->vaeStrip476 sourceOffset:0
+                           toBuffer:engine->vaeBuf1_256M_off128 destinationOffset:(static_cast<NSUInteger>(y0) * rowBytes128)
+                               size:(64u * rowBytes128)];
+                encodeBarrier(enc);
+            }
+            // Y_512 is now dead! Move T1 from [128..384] -> [0..256] safely in two non-overlapping 128 MiB blits!
+            encodeBarrier(enc, true);
+            [enc copyFromBuffer:engine->vaeBuf1_256M_off128 sourceOffset:0
+                       toBuffer:engine->vaeBuf0_256M destinationOffset:0
+                           size:(128u * 1024u * 1024u)];
+            encodeBarrier(enc, true);
+            [enc copyFromBuffer:engine->vaeBuf1_256M_off128 sourceOffset:(128u * 1024u * 1024u)
+                       toBuffer:engine->vaeBuf0_256M destinationOffset:(128u * 1024u * 1024u)
+                           size:(128u * 1024u * 1024u)];
+            encodeBarrier(enc, true);
+        })) {
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB3 (up2/up3 Pass3) failed: %@", errText]);
+            return report;
+        }
+
+        // CB4: up_blocks.3.res1 + up_blocks.3.res2 + conv_norm_out + conv_out (128->3 -> bufRgbShared)
+        if (!useStrip) {
+            if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeDec.upRes[3][1], 1024u, 1024u);
+                encodeResnetSameChFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf1_256M, engine->vaeBuf2_256M_768, engine->vaeDec.upRes[3][2], 1024u, 1024u);
+                encodeGNFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf0_256M, engine->vaeDec.convNormOut, 1024u, 1024u, 1u);
+
+                VaeSmallConvParams p{1024u, 1024u, 128u, 3u, 1.0f, 0u};
+                uint64_t pGPU = pushVaeParam(engine, p);
+                [engine->argTable setAddress:engine->vaeBuf0_256M.gpuAddress atIndex:0];
+                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.weightOffset) atIndex:1];
+                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.biasOffset) atIndex:2];
+                [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:3];
+                [engine->argTable setAddress:pGPU atIndex:4];
+                [enc setComputePipelineState:engine->psoVaeDecConvOutRgb];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(1024u, 1024u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+            })) {
+                copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB4 (768 MiB) failed: %@", errText]);
+                return report;
+            }
+        } else {
+            if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][1]);
+                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][1]);
+            })) {
+                copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB4a (512 MiB res1) failed: %@", errText]);
+                return report;
+            }
+            if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
+                encodeResnet1024StripPass1(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][2]);
+                encodeResnet1024StripPass2(engine, enc, engine->vaeBuf0_256M, engine->vaeDec.upRes[3][2]);
+                encodeGNFull(engine, enc, engine->vaeBuf0_256M, engine->vaeBuf0_256M, engine->vaeDec.convNormOut, 1024u, 1024u, 1u);
+
+                VaeSmallConvParams p{1024u, 1024u, 128u, 3u, 1.0f, 0u};
+                uint64_t pGPU = pushVaeParam(engine, p);
+                [engine->argTable setAddress:engine->vaeBuf0_256M.gpuAddress atIndex:0];
+                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.weightOffset) atIndex:1];
+                [engine->argTable setAddress:(engine->mmapBuf.gpuAddress + engine->vaeDec.convOut.biasOffset) atIndex:2];
+                [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:3];
+                [engine->argTable setAddress:pGPU atIndex:4];
+                [enc setComputePipelineState:engine->psoVaeDecConvOutRgb];
+                [enc setArgumentTable:engine->argTable];
+                [enc dispatchThreadgroups:MTLSizeMake(1024u, 1024u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+            })) {
+                copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB4b (512 MiB res2+out) failed: %@", errText]);
+                return report;
+            }
+        }
+
+        if (rgbOutNCHW) {
+            std::memcpy(rgbOutNCHW, engine->bufRgbShared.contents, 3u * 1024u * 1024u * sizeof(float));
+        }
+
+        report.succeeded = true;
+        report.vaeDecGpuMilliseconds = totalMs;
+        report.totalGpuMilliseconds = totalMs;
+        return report;
+    }
+}
+
+UpcelloEngineRunReport upcello_engine_run_full_tile(
+    UpcelloEngineRef engine,
+    const float *rgbInNCHW,
+    float timestep,
+    uint32_t bakedTimestepIndex,
+    bool forceStrip512MiB,
+    float *rgbOutNCHW
+) {
+    UpcelloEngineRunReport report{};
+    if (!engine || !engine->hasVAE) {
+        copyErr(report.errorMessage, @"Engine/VAE not initialized.");
+        return report;
+    }
+
+    // Stage 1: VAE Encoder -> writes z_lq directly into engine->bufZLqShared
+    UpcelloEngineRunReport encRep = upcello_engine_run_vae_encode_tile(engine, rgbInNCHW, forceStrip512MiB, nullptr, nullptr);
+    if (!encRep.succeeded) return encRep;
+
+    // Stage 2: 50-Block DiT + 1-Step Rectified Flow -> reads bufZLqShared, writes dec_in_nhwc directly into engine->vaeBufDecIn!
+    UpcelloEngineRunReport ditRep = upcello_engine_run_dit_tile(
+        engine,
+        static_cast<const float *>(engine->bufZLqShared.contents),
+        timestep,
+        bakedTimestepIndex,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+    );
+    if (!ditRep.succeeded) return ditRep;
+
+    // Stage 3: VAE Decoder -> reads engine->vaeBufDecIn directly (zHrInNCHW == nullptr), writes rgb into bufRgbShared!
+    UpcelloEngineRunReport decRep = upcello_engine_run_vae_decode_tile(engine, nullptr, forceStrip512MiB, rgbOutNCHW, nullptr);
+    if (!decRep.succeeded) return decRep;
+
+    report.succeeded = true;
+    report.tierId = engine->tierId;
+    report.numBlocks = engine->numBlocks;
+    report.heapSizeBytes = engine->heapSizeBytes;
+    report.vaeEncGpuMilliseconds = encRep.vaeEncGpuMilliseconds;
+    report.ditGpuMilliseconds = ditRep.ditGpuMilliseconds;
+    report.vaeDecGpuMilliseconds = decRep.vaeDecGpuMilliseconds;
+    report.totalGpuMilliseconds = encRep.vaeEncGpuMilliseconds + ditRep.ditGpuMilliseconds + decRep.vaeDecGpuMilliseconds;
+    return report;
+}

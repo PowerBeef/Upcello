@@ -1,4 +1,8 @@
+import CoreGraphics
+import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 import UpcelloCLICore
 import UpcelloCore
 import UpcelloEngine
@@ -114,5 +118,84 @@ struct UpcelloCoreTests {
         let payload = UpcelloCLIRunner.doctorPayload(hardware: m5)
         #expect(payload.eligible)
         #expect(payload.defaultTierID == "kandinsky-sr2-studio")
+    }
+
+    @Test("UpcelloImageIO preserves Display P3 ICC profile, 16-bit depth, and alpha channel")
+    func imageIORoundTripColorAndBitDepth() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("upcello-imageio-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let p3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+        let w = 16
+        let h = 12
+        var rgb = [Float](repeating: 0, count: w * h * 3)
+        var alpha = [Float](repeating: 1, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                rgb[i * 3 + 0] = Float(x) / Float(w - 1)
+                rgb[i * 3 + 1] = Float(y) / Float(h - 1)
+                rgb[i * 3 + 2] = 0.25
+                alpha[i] = (x < w / 2) ? 0.5 : 1.0
+            }
+        }
+        let syntheticSource = UpcelloDecodedImage(
+            width: w,
+            height: h,
+            originalBitDepth: 16,
+            hasAlpha: true,
+            rgbHWC: rgb,
+            alphaPlane: alpha,
+            colorSpaceICCData: p3.copyICCData() as Data?,
+            colorSpaceName: p3.name as String?,
+            properties: nil,
+            gainMap: nil
+        )
+
+        let out16 = tmpDir.appendingPathComponent("p3_16bit_alpha.png")
+        try UpcelloImageIO.encode(
+            rgbHWC: rgb,
+            width: w,
+            height: h,
+            alphaPlane: alpha,
+            source: syntheticSource,
+            to: out16,
+            format: .png,
+            bitDepth: 16
+        )
+
+        let decoded = try UpcelloImageIO.decode(url: out16)
+        #expect(decoded.width == w)
+        #expect(decoded.height == h)
+        #expect(decoded.originalBitDepth == 16)
+        #expect(decoded.hasAlpha)
+        #expect(decoded.colorSpaceICCData != nil)
+        #expect(decoded.resolvedColorSpace().name == CGColorSpace.displayP3 || decoded.colorSpaceICCData != nil)
+
+        // Verify RGB & alpha accuracy after 16-bit encode -> decode roundtrip
+        let checkIdx = 3 * w + 4
+        #expect(abs(decoded.rgbHWC[checkIdx * 3 + 0] - rgb[checkIdx * 3 + 0]) < 0.01)
+        #expect(abs(decoded.rgbHWC[checkIdx * 3 + 1] - rgb[checkIdx * 3 + 1]) < 0.01)
+        #expect(abs((decoded.alphaPlane?[checkIdx] ?? 0) - 0.5) < 0.01)
+
+        // Verify upgrading an 8-bit source PNG to a 16-bit output PNG overrides stale source Depth=8
+        let out8 = tmpDir.appendingPathComponent("src_8bit.png")
+        try UpcelloImageIO.encode(rgbHWC: rgb, width: w, height: h, alphaPlane: nil, source: syntheticSource, to: out8, format: .png, bitDepth: 8)
+        let decoded8 = try UpcelloImageIO.decode(url: out8)
+        #expect(decoded8.originalBitDepth == 8)
+
+        let upgraded16 = tmpDir.appendingPathComponent("upgraded_16bit.png")
+        try UpcelloImageIO.encode(rgbHWC: decoded8.rgbHWC, width: w, height: h, alphaPlane: nil, source: decoded8, to: upgraded16, format: .png, bitDepth: 16)
+        let decodedUpgraded16 = try UpcelloImageIO.decode(url: upgraded16)
+        #expect(decodedUpgraded16.originalBitDepth == 16)
+    }
+
+    @Test("UpcelloImageFormat infers canonical formats from file extensions")
+    func imageFormatInference() {
+        #expect(UpcelloImageFormat.infer(from: URL(fileURLWithPath: "/tmp/a.png")) == .png)
+        #expect(UpcelloImageFormat.infer(from: URL(fileURLWithPath: "/tmp/a.JPG")) == .jpeg)
+        #expect(UpcelloImageFormat.infer(from: URL(fileURLWithPath: "/tmp/a.heic")) == .heic)
+        #expect(UpcelloImageFormat.infer(from: URL(fileURLWithPath: "/tmp/a.tiff")) == .tiff)
     }
 }

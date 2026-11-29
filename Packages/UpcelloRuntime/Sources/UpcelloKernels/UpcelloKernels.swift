@@ -23,4 +23,12 @@ public enum UpcelloKernelLibrary {
     public static func loadDiTShaderSource() throws -> String {
         try loadShaderSource(named: "UpcelloDiTKernels")
     }
+
+    public static func loadVAEShaderSource() throws -> String {
+        try loadShaderSource(named: "UpcelloVAEKernels")
+    }
+
+    public static func loadTilingShaderSource() throws -> String {
+        try loadShaderSource(named: "UpcelloTilingKernels")
+    }
 }
