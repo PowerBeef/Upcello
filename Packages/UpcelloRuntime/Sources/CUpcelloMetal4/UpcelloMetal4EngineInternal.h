@@ -71,11 +71,13 @@ struct GNParams {
     uint32_t C;
     uint32_t blockOffset;
     uint32_t totalBlocks;
-    uint32_t applySiLU;
+    uint32_t applySiLU;     // bit 0 = SiLU, bit 1 = read src via globalYStart (zero-pad outside [0, globalH))
     uint32_t srcRowOffset;
     uint32_t dstRowOffset;
     int32_t  globalYStart;
     int32_t  globalH;
+    uint32_t rowsPerBlock;
+    uint32_t reserved;
 };
 
 struct VaeConvParams {
@@ -114,6 +116,54 @@ struct VaeStripGatherParams {
     uint32_t gatherRows;
     uint32_t savedCount;
     uint32_t reserved;
+};
+
+// Phase 1 VAE structs (mirror UpcelloVAEKernels.metal)
+struct VaeConv1x1Params {
+    uint32_t M;
+    uint32_t N;
+    uint32_t addResidual;
+    uint32_t srcMOffset;
+    uint32_t dstMOffset;
+    uint32_t reserved;
+};
+
+struct VaeMidAttnSplitParams {
+    int32_t  kBegin;
+    int32_t  kEnd;
+    uint32_t flags; // bit 0 = isFirst, bit 1 = isLast
+    uint32_t reserved;
+};
+
+struct VaeUpConv2x2Params {
+    int32_t  baseOff;
+    int32_t  srcYStart;
+    int32_t  srcHOut;
+    int32_t  dstYOffset;
+    int32_t  O_total;
+    int32_t  reserved;
+};
+
+struct VaeQuant64Params {
+    uint32_t W;
+    uint32_t H;
+    uint32_t C;
+    uint32_t dstRowOffset;
+    uint32_t blockOffset;
+    uint32_t rowsPerBlock;
+    uint32_t reserved0;
+    uint32_t reserved1;
+};
+
+struct VaeDequantStripParams {
+    uint32_t W;
+    uint32_t totalH;
+    uint32_t C;
+    uint32_t outYStart;
+    int32_t  gatherYStart;
+    uint32_t gatherRows;
+    uint32_t savedCount;
+    uint32_t applySiLU;
 };
 
 // Mirror MSL structs in UpcelloTilingKernels.metal
@@ -548,6 +598,55 @@ struct UpcelloMetal4EngineOpaque {
     std::vector<ProfileSpan> cbSpans;
     UpcelloKernelProfileReport lastProfile{};
     os_log_t signpostLog = nil;
+
+    // === Phase 1 VAE fields ===
+    // A1: Mid-block Split-KV accumulators (reusing freed vaeMidQKV [32..80 MiB) -> 0 MiB extra heap!)
+    id<MTLBuffer> vaeMidOAccFP32 = nil;          // [32 .. 64 MiB) (16384 * 512 * 4 B = 32 MiB)
+    id<MTLBuffer> vaeMidML = nil;                // [64 .. 65 MiB) (16384 * 2 * 4 B = 128 KiB)
+
+    // V2: CPU-folded 2x2 upsampler weights (18 MiB shared, resident in weightResidencySet)
+    id<MTLBuffer> vaeBufFoldedUpWeights = nil;   // up0 (8M) + up1 (8M) + up2 (2M) = 18 MiB
+    id<MTLTensor> vaeFoldedUpTensors[3][4] = {}; // [upIdx 0..2][phase py*2+px 0..3]
+
+    // V1: 512 MiB Studio single-pass up2.up + up3.res0..2 buffers (all strictly inside [0..512 MiB))
+    id<MTLBuffer> vaeBuf512_T0Scales = nil;      // [128 .. 136 MiB) (8 MiB: 1024x1024x4 FP16)
+    id<MTLBuffer> vaeBuf512_H01Scales = nil;     // [136 .. 140 MiB) (4 MiB: 1024x1024x2 FP16)
+    id<MTLBuffer> vaeBuf512_StripT0 = nil;       // [140 .. 157 MiB) (17 MiB: 34x1024x256 BF16)
+    id<MTLBuffer> vaeBuf512_StripH1Act = nil;    // [140 .. 149 MiB) (9 MiB: 34x1024x128 BF16)
+    id<MTLBuffer> vaeBuf512_StripSC = nil;       // [157 .. 165 MiB) (8 MiB: 32x1024x128 BF16)
+    id<MTLBuffer> vaeBuf512_StripH1 = nil;       // [165 .. 173 MiB) (8 MiB: 32x1024x128 BF16)
+    id<MTLBuffer> vaeBufSaveScales = nil;        // 16 KiB private aux (1 row of T0_scales = 8 KiB)
+
+    // V1: 512 MiB strict-BF16 down0.res0..1 (and strict-BF16 up3) buffers (exact 512.0 MiB, 64-row tail)
+    id<MTLBuffer> vaeBuf512_Down0Main = nil;     // [256 .. 496 MiB) (240 MiB: 960x1024x128 BF16)
+    id<MTLBuffer> vaeBuf512_Down0Act34 = nil;    // [496 .. 505 MiB) (9 MiB: 34x1024x128 BF16)
+    id<MTLBuffer> vaeBuf512_Down0Act18 = nil;    // [496 .. 501 MiB) (5 MiB: 18x1024x128 BF16)
+    id<MTLBuffer> vaeBuf512_Down0Tmp16 = nil;    // [506 .. 510 MiB) (4 MiB: 16x1024x128 BF16)
+    id<MTLBuffer> vaeBuf512_Down0TailAct = nil;  // [256 .. 265 MiB) (9 MiB: 34x1024x128 BF16)
+
+    // V1: 768 MiB strict-BF16 1.00x up2.up + up3.res0 buffers (non-nil iff heap >= 768 MiB)
+    id<MTLBuffer> vaeBuf768_T0 = nil;            // [0   .. 512 MiB) (512 MiB: 1024x1024x256 BF16)
+    id<MTLBuffer> vaeBuf768_Y512 = nil;          // [640 .. 768 MiB) (128 MiB: 512x512x256 BF16)
+    id<MTLBuffer> vaeBuf768_StripA = nil;        // [640 .. 657 MiB) (17 MiB: s=0..15)
+    id<MTLBuffer> vaeBuf768_SC01 = nil;          // [665 .. 681 MiB) (16 MiB: SC[0..1] held until s=2)
+    id<MTLBuffer> vaeBuf768_StripB = nil;        // [200 .. 217 MiB) (17 MiB: s=16..23)
+    id<MTLBuffer> vaeBuf768_StripC = nil;        // [260 .. 277 MiB) (17 MiB: s=24..31)
+
+    // Phase 1 VAE PSOs
+    id<MTLComputePipelineState> psoVaeLinearQKVSplit512 = nil;
+    id<MTLComputePipelineState> psoVaeMidFlashAttn8SG = nil;
+    id<MTLComputePipelineState> psoVaeRgbToConvIn3 = nil;
+    id<MTLComputePipelineState> psoVaeDecGNConvOutRgb = nil;
+    id<MTLComputePipelineState> psoVaeGNPartialV2 = nil;
+    id<MTLComputePipelineState> psoVaeQuant64AndGNStats = nil;
+    id<MTLComputePipelineState> psoVaeDequant64GatherStrip = nil;
+    id<MTLComputePipelineState> psoVaeDequant64GNApplyStrip = nil;
+    id<MTLComputePipelineState> psoVaeConvS1_1024x34 = nil;
+    id<MTLComputePipelineState> psoVaeConvS1_1024x18 = nil;
+    id<MTLComputePipelineState> psoVaeConvS1_1024x960 = nil;
+    id<MTLComputePipelineState> psoVaeUpConv2x2_128 = nil;
+    id<MTLComputePipelineState> psoVaeUpConv2x2_256 = nil;
+    id<MTLComputePipelineState> psoVaeUpConv2x2_512 = nil;
 };
 
 namespace upcello {
