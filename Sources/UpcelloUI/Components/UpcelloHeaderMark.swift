@@ -1,7 +1,11 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
-/// Sculpted satin folded "U" ribbon emblem matching Upcello's AppIcon and `-ello` family identity.
-/// Ivory descending stroke -> Optical Prism Teal lower optical curve -> Champagne Gold rising rim.
+/// Upcello brand emblem matching the sculpted satin "U" AppIcon and `-ello` family identity.
+/// On macOS, renders the real bundled `AppIcon` artwork when available, falling back to the
+/// cross-platform sculpted vector ribbon mark on iOS and headless test targets.
 public struct UpcelloHeaderMark: View {
     private let size: CGFloat
 
@@ -10,10 +14,30 @@ public struct UpcelloHeaderMark: View {
     }
 
     public var body: some View {
+        #if os(macOS)
+        if let appIcon = NSImage(named: NSImage.applicationIconName),
+           appIcon.size.width >= 32,
+           Bundle.main.bundleURL.pathExtension == "app" {
+            Image(nsImage: appIcon)
+                .resizable()
+                .interpolation(.high)
+                .antialiased(true)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        } else {
+            vectorFallbackMark
+        }
+        #else
+        vectorFallbackMark
+        #endif
+    }
+
+    private var vectorFallbackMark: some View {
         let radius = size * 0.24
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
 
-        ZStack {
+        return ZStack {
             LinearGradient(
                 colors: [
                     Color(red: 0.180, green: 0.200, blue: 0.243),
@@ -30,7 +54,6 @@ public struct UpcelloHeaderMark: View {
                 endRadius: size * 0.62
             )
 
-            // Sculpted folded U path
             UpcelloRibbonUShape()
                 .stroke(
                     LinearGradient(
@@ -50,7 +73,6 @@ public struct UpcelloHeaderMark: View {
                 )
                 .shadow(color: Color.black.opacity(0.45), radius: size * 0.08, x: 0, y: size * 0.05)
 
-            // Crisp specular ribbon highlight along inner edge
             UpcelloRibbonUShape()
                 .stroke(
                     LinearGradient(

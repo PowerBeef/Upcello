@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="348" viewBox="0 0 880 348" role="img" aria-labelledby="title desc">
 <title id="title">End-to-end 1024x1024 tile latency by model tier on Apple M6</title>
-<desc id="desc">Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency on Apple M6: Compact 5.66 s (36.13 dB), Studio 5.60 s (44.08 dB), Reference 8.30 s (48.42 dB).</desc>
+<desc id="desc">Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency on Apple M6 in v1.0.0: Compact 5.17 s (36.14 dB), Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB).</desc>
 <defs><linearGradient id="canvas" x1="0" y1="0" x2="0.85" y2="1"><stop offset="0" stop-color="#161823"/><stop offset="0.48" stop-color="#1C1E26"/><stop offset="1" stop-color="#0A0B0E"/></linearGradient><radialGradient id="glow0" cx="748" cy="0" r="360" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#7AC4BA" stop-opacity="0.09"/><stop offset="1" stop-color="#7AC4BA" stop-opacity="0"/></radialGradient></defs>
 <rect width="880" height="348" rx="24" fill="url(#canvas)"/><rect width="880" height="348" rx="24" fill="url(#glow0)"/><rect x="0.5" y="0.5" width="879" height="347" rx="23.5" fill="none" stroke="#F7EBD1" stroke-opacity="0.10"/>
 <text x="34" y="42" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#F2F0EB">End-to-end 1024² tile latency by tier</text>

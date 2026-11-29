@@ -268,7 +268,7 @@ struct SettingsView: View {
                     title: "Models Directory",
                     tint: UpcelloTheme.Brand.silver
                 ) {
-                    Text(store.storageSummary?.modelsDirectoryPath ?? ModelStore.defaultModelsDirectory().path)
+                    Text(((store.storageSummary?.modelsDirectoryPath ?? ModelStore.defaultModelsDirectory().path) as NSString).abbreviatingWithTildeInPath)
                         .upcelloType(.caption)
                         .foregroundStyle(UpcelloTheme.Text.tertiary)
                         .lineLimit(1)
@@ -606,6 +606,7 @@ struct SettingsView: View {
                 .overlay(Capsule(style: .continuous).strokeBorder(UpcelloTheme.Surface.hairline, lineWidth: 0.8))
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
             .accessibilityIdentifier("settings_modelManage_\(entry.id)")
         } else {

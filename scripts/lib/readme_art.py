@@ -13,8 +13,12 @@ fixed float formatting so rebuilds are byte-identical, and accessible <title> +
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
+from pathlib import Path
 from xml.sax.saxutils import escape
+
+APP_ICON_ASSET = "Sources/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-macOS-128x128@2x.png"
 
 # --- Upcello -ello family design tokens (config/public-product-facts.json) ---
 
@@ -141,6 +145,9 @@ ICONS = {
     "spark": (
         '<path d="M12 3.5l1.9 5.6 5.6 1.9-5.6 1.9L12 18.5l-1.9-5.6-5.6-1.9 5.6-1.9z"/>'
         '<path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/>'
+    ),
+    "download": (
+        '<path d="M12 4v11"/><path d="M7.5 11l4.5 4.5 4.5-4.5"/><path d="M5 20h14"/>'
     ),
 }
 
@@ -329,57 +336,61 @@ def _arrow_down(x: float, y1: float, y2: float, *, color: str = MUTED) -> str:
     )
 
 
-# --- Upcello Satin Prism "U" App Emblem --------------------------------------
+# --- Upcello AppIcon Image Embedding (Single Source of Brand Truth) ----------
 
-def _upcello_mark(x: float, y: float, size: float, grad_prefix: str = "um") -> tuple[str, str]:
-    """Sculpted satin folded prism 'U' emblem matching the -ello family aesthetic."""
-    rx = size * 0.225
-    s = size / 68.0
-    defs = (
-        f'<linearGradient id="{grad_prefix}Bg" x1="0" y1="0" x2="1" y2="1">'
-        f'<stop offset="0" stop-color="#1E2330"/><stop offset="1" stop-color="#0B0D12"/></linearGradient>'
-        f'<radialGradient id="{grad_prefix}Glow" cx="0.28" cy="0.22" r="0.85">'
-        f'<stop offset="0" stop-color="{PRISM}" stop-opacity="0.34"/>'
-        f'<stop offset="0.6" stop-color="{GLACIER}" stop-opacity="0.10"/>'
-        f'<stop offset="1" stop-color="{DEEP}" stop-opacity="0"/></radialGradient>'
-        f'<linearGradient id="{grad_prefix}RibbonL" x1="0" y1="0" x2="0.4" y2="1">'
-        f'<stop offset="0" stop-color="#F7F5F0"/><stop offset="0.55" stop-color="{PRISM}"/>'
-        f'<stop offset="1" stop-color="#4A8F86"/></linearGradient>'
-        f'<linearGradient id="{grad_prefix}RibbonR" x1="0" y1="0" x2="1" y2="1">'
-        f'<stop offset="0" stop-color="#B7E7E0"/><stop offset="0.5" stop-color="{PRISM}"/>'
-        f'<stop offset="1" stop-color="{GLACIER}"/></linearGradient>'
+def app_icon_image(root: Path, x: float, y: float, size: float) -> str:
+    """Embed Upcello's real sculpted satin macOS AppIcon PNG directly as a base64 data URI."""
+    data = base64.b64encode((root / APP_ICON_ASSET).read_bytes()).decode("ascii")
+    return (
+        f'<image x="{num(x)}" y="{num(y)}" width="{num(size)}" height="{num(size)}" '
+        f'href="data:image/png;base64,{data}" preserveAspectRatio="xMidYMid meet"/>'
     )
-    markup = (
-        f'<rect x="{num(x)}" y="{num(y)}" width="{num(size)}" height="{num(size)}" rx="{num(rx)}" fill="url(#{grad_prefix}Bg)"/>'
-        f'<rect x="{num(x)}" y="{num(y)}" width="{num(size)}" height="{num(size)}" rx="{num(rx)}" fill="url(#{grad_prefix}Glow)"/>'
-        f'<g transform="translate({num(x)} {num(y)}) scale({num(s)})">'
-        # Left satin arm of U curving into base
-        f'<path d="M18 16 C18 14.2 19.4 13 21.2 13 L26.8 13 C28.6 13 30 14.2 30 16 L30 37.5 '
-        f'C30 41.8 32.1 44.2 34.8 44.2 C37.5 44.2 39.2 42.2 39.2 38.2 L39.2 49.5 '
-        f'C36.8 53.2 32.6 55 28.4 55 C21.8 55 18 49.4 18 40.6 Z" fill="url(#{grad_prefix}RibbonL)"/>'
-        # Right folded prism arm rising higher (optical expansion cue)
-        f'<path d="M38 14 C38 12.2 39.4 11 41.2 11 L46.8 11 C48.6 11 50 12.2 50 14 L50 40.6 '
-        f'C50 49.6 44.2 55 34.4 55 C29.8 55 26.2 53.5 23.8 50.8 C27.8 51.6 38 49.4 38 38.4 Z" '
-        f'fill="url(#{grad_prefix}RibbonR)" fill-opacity="0.94"/>'
-        # Subtle prism highlight facet
-        f'<path d="M41.2 11 L46.8 11 C48.6 11 50 12.2 50 14 L50 22 L38 28 L38 14 C38 12.2 39.4 11 41.2 11 Z" '
-        f'fill="#FFFFFF" fill-opacity="0.16"/>'
-        f'</g>'
-        f'<rect x="{num(x + 0.5)}" y="{num(y + 0.5)}" width="{num(size - 1)}" height="{num(size - 1)}" '
-        f'rx="{num(rx - 0.5)}" fill="none" stroke="#F7EBD1" stroke-opacity="0.20"/>'
-    )
-    return defs, markup
 
 
-def app_icon_svg() -> str:
-    defs, mark = _upcello_mark(4, 4, 120, grad_prefix="standalone")
+def app_icon_svg(root: Path) -> str:
     return svg(
         128,
         128,
-        "Upcello emblem",
-        "Sculpted satin prism U emblem in Brand.prism teal on an obsidian darkroom squircle.",
-        [mark],
-        defs,
+        "Upcello app icon",
+        "Upcello sculpted satin U app icon transitioning from warm ivory through prism teal to champagne gold on an obsidian darkroom squircle.",
+        [app_icon_image(root, 0, 0, 128)],
+    )
+
+
+def download_mac_cta(version: str = "1.0.0") -> str:
+    width, height = 248.0, 56.0
+    ink = "#111419"
+    body = [
+        f'<rect x="0.5" y="0.5" width="{num(width - 1)}" height="{num(height - 1)}" rx="27.5" '
+        f'fill="{PRISM}" stroke="#4E968D" stroke-opacity="0.65"/>',
+        icon("download", 24, 16, color=ink, size=24, width=2.0),
+        text(60, 25, "Download for Mac", size=16, weight=600, fill=ink),
+        text(60, 42, f"Upcello {version} · macOS 27+", size=12, weight=500, fill=ink, opacity=0.76),
+    ]
+    return svg(
+        width,
+        height,
+        f"Download Upcello {version} for macOS 27 or newer",
+        f"Download the signed and notarized Upcello {version} macOS DMG for Apple Silicon M5+ and macOS 27 or newer.",
+        body,
+    )
+
+
+def install_cli_cta(version: str = "1.0.0") -> str:
+    width, height = 248.0, 56.0
+    body = [
+        f'<rect x="0.5" y="0.5" width="{num(width - 1)}" height="{num(height - 1)}" rx="27.5" '
+        f'fill="{STAGE}" stroke="{PRISM}" stroke-opacity="0.52"/>',
+        icon("terminal", 24, 16, color=PRISM, size=24, width=2.0),
+        text(60, 25, "Install CLI & MCP", size=16, weight=600, fill=TEXT),
+        text(60, 42, f"upcello {version} · macOS 27+", size=12, weight=500, fill=TEXT, opacity=0.68),
+    ]
+    return svg(
+        width,
+        height,
+        f"Install the upcello {version} CLI and MCP server for macOS 27 or newer",
+        f"Download the signed and notarized upcello {version} CLI and stdio MCP server DMG for macOS 27 or newer.",
+        body,
     )
 
 
@@ -463,31 +474,30 @@ def _prism_stage_motif(x: float, y: float, w: float, h: float, *, compact: bool 
 
 # --- 1. Hero -----------------------------------------------------------------
 
-TAGLINE = ("Private AI image super-resolution,", "built natively for Apple Silicon.")
+TAGLINE = ("Private AI super-resolution,", "built natively for Apple Silicon.")
 HERO_COPY = (
-    "Upscale photographs and artwork 1×, 2×, or 4× right on your Mac, iPhone, and iPad "
-    "with Kandinsky-ImageSR-2.0 and a ground-up Metal 4.1 runtime. No cloud, no credits, no Python."
+    "Turn low-res photos, crops, and illustrations into crisp 1×, 2×, or 4× images up to 8K — "
+    "right on your Mac with Metal 4.1. Zero cloud, zero credits, zero Python."
 )
 
 
-def hero() -> str:
+def hero(root: Path) -> str:
     width, height = WIDE, 404
     defs, bg = card(
         width,
         height,
         glows=(
-            (110, 40, 440, PRISM, 0.20),
+            (110, 44, 440, PRISM, 0.20),
             (720, 80, 340, GLACIER, 0.14),
-            (760, 340, 300, LAVENDER, 0.12),
+            (760, 340, 300, GOLD, 0.11),
         ),
     )
-    mark_defs, mark_svg = _upcello_mark(48, 36, 68, grad_prefix="hero")
     stage_defs, stage_svg = _prism_stage_motif(546, 36, 298, 332, compact=False)
-    defs += mark_defs + stage_defs
+    defs += stage_defs
 
     body = [
         bg,
-        mark_svg,
+        app_icon_image(root, 38, 26, 86),
         text(134, 88, "Upcello", size=54, weight=700, family=DISPLAY),
         # macOS 1.0 release pill right beside wordmark
         f'<rect x="336" y="54" width="202" height="26" rx="13" fill="{PRISM}" fill-opacity="0.14" stroke="{PRISM}" stroke-opacity="0.48"/>',
@@ -514,20 +524,19 @@ def hero() -> str:
     return svg(
         width,
         height,
-        "Upcello: private AI image super-resolution, built natively for Apple Silicon",
-        "The Upcello satin prism U emblem and wordmark with Early Dev M2 Engine Live status badge, "
+        "Upcello: private AI super-resolution, built natively for Apple Silicon",
+        "The Upcello sculpted satin U app icon and wordmark with macOS 1.0 Signed and Notarized badge, "
         "tagline, split-curtain super-resolution motif, and x1 Enhance, x2 Upscale, and x4 Upscale pills.",
         body,
         defs,
     )
 
 
-def hero_narrow() -> str:
+def hero_narrow(root: Path) -> str:
     width = NARROW
-    mark_defs, mark_svg = _upcello_mark(96, 26, 52, grad_prefix="heron")
     body = [
-        mark_svg,
-        text(162, 66, "Upcello", size=40, weight=700, family=DISPLAY),
+        app_icon_image(root, 84, 18, 68),
+        text(160, 66, "Upcello", size=40, weight=700, family=DISPLAY),
         f'<rect x="82" y="92" width="236" height="25" rx="12.5" fill="{PRISM}" fill-opacity="0.14" stroke="{PRISM}" stroke-opacity="0.48"/>',
         f'<circle cx="96" cy="104.5" r="3.4" fill="{PRISM}"/>',
         text(107, 108.5, "macOS 1.0 · Signed & Notarized", size=11.3, fill=PRISM, weight=600),
@@ -562,15 +571,15 @@ def hero_narrow() -> str:
         height,
         glows=(
             (60, 30, 280, PRISM, 0.20),
-            (350, 260, 240, GLACIER, 0.14),
+            (350, 260, 240, GOLD, 0.12),
         ),
     )
-    defs += mark_defs + stage_defs
+    defs += stage_defs
     return svg(
         width,
         height,
-        "Upcello: private AI image super-resolution for Apple Silicon",
-        "Upcello emblem, Early Dev M2 Engine Live status, tagline, split-curtain super-resolution motif, and x1, x2, x4 pills.",
+        "Upcello: private AI super-resolution for Apple Silicon",
+        "Upcello sculpted satin U app icon, macOS 1.0 Signed and Notarized status, tagline, split-curtain super-resolution motif, and x1, x2, x4 pills.",
         [bg, *body],
         defs,
     )
@@ -705,9 +714,9 @@ def features(columns: int = 4) -> str:
     return svg(
         width,
         height,
-        "Built for local super-resolution: live engine today, native apps next",
-        "Eight capability tiles clearly labeled LIVE (Metal 4.1 engine, 8K Hann tiling, Color & HDR I/O, upcello CLI) "
-        "and upcoming milestones M3 to M5 (Batch & MCP, 120 Hz Darkroom, iOS 27 Studio).",
+        "Built for local super-resolution on macOS 27",
+        "Eight capability tiles labeled LIVE (Metal 4.1 engine, 8K Hann tiling, Color & HDR I/O, upcello CLI, Batch & MCP, 120 Hz Darkroom), "
+        "M5 (iOS 27 Studio), and ALWAYS (100% local-first privacy).",
         body,
         defs,
     )
@@ -877,8 +886,8 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
         width,
         height,
         "End-to-end 1024x1024 tile latency by model tier on Apple M6",
-        "Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency on Apple M6: "
-        "Compact 5.66 s (36.13 dB), Studio 5.60 s (44.08 dB), Reference 8.30 s (48.42 dB).",
+        "Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency on Apple M6 in v1.0.0: "
+        "Compact 5.17 s (36.14 dB), Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB).",
         body,
         defs,
     )
@@ -1088,8 +1097,8 @@ def roadmap(*, narrow: bool = False) -> str:
     return svg(
         width,
         height,
-        "Upcello development roadmap M0 to M6",
-        "Seven milestone cards: M0 Foundation, M1 Model Packer, and M2 Metal 4.1 Engine are DONE; M3 Core and CLI/MCP is NEXT; M4 macOS Studio, M5 iOS/iPadOS, and M6 v1.0 Launch are PLANNED.",
+        "Upcello release status: macOS 1.0 signed and notarized",
+        "Seven milestone cards: M0 Foundation, M1 Model Packer, M2 Metal 4.1 Engine, M3 Core and CLI/MCP, M4 macOS Studio, and v1.0 macOS Ship are DONE/LIVE; M5 iOS and iPadOS 27 Pocket Studio is NEXT.",
         body,
         defs,
     )
@@ -1112,11 +1121,13 @@ def highlight_icon(name: str, color: str) -> str:
     return svg(40, 40, f"{name} icon", f"Upcello {name} highlight icon.", body)
 
 
-def render(measured: Measured) -> dict[str, str]:
+def render(measured: Measured, root: Path) -> dict[str, str]:
     out: dict[str, str] = {
-        "icon.svg": app_icon_svg(),
-        "hero.svg": hero(),
-        "hero-narrow.svg": hero_narrow(),
+        "icon.svg": app_icon_svg(root),
+        "download-mac.svg": download_mac_cta("1.0.0"),
+        "install-cli.svg": install_cli_cta("1.0.0"),
+        "hero.svg": hero(root),
+        "hero-narrow.svg": hero_narrow(root),
         "modes.svg": modes(),
         "modes-narrow.svg": modes_narrow(),
         "features.svg": features(columns=4),

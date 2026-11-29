@@ -802,7 +802,7 @@ public enum UpcelloCLIRunner {
                 }
                 return 0
 
-            case "install":
+            case "install", "download":
                 guard args.count >= 3 else {
                     writeStderr("Usage: upcello models install <compact|studio|reference> [--allow-cellular] [--json]\n")
                     return UpcelloExitCode.usageError.rawValue
@@ -826,8 +826,16 @@ public enum UpcelloCLIRunner {
                         onProgress: { prog in
                             if !quiet {
                                 let pct = Int((prog.fractionCompleted * 100.0).rounded())
-                                let mbps = prog.bytesPerSecond / 1_048_576.0
-                                let line = "\r  [\(prog.phase)] \(entry.id): \(pct)% (\(mbps.formatted(.number.precision(.fractionLength(1)))) MiB/s)   "
+                                let mbps = prog.bytesPerSecond / 1_000_000.0
+                                let etaText: String = {
+                                    guard let eta = prog.estimatedSecondsRemaining, eta > 0 else { return "" }
+                                    let s = max(1, Int(eta.rounded()))
+                                    return s < 60 ? " · ~\(s)s left" : " · ~\(s / 60)m \(s % 60)s left"
+                                }()
+                                let phaseLabel = prog.phase == "downloading" && prog.activeStreams > 1
+                                    ? "downloading · \(prog.activeStreams) streams"
+                                    : prog.phase
+                                let line = "\r  [\(phaseLabel)] \(entry.id): \(pct)% (\(mbps.formatted(.number.precision(.fractionLength(1)))) MB/s\(etaText))   "
                                 if let d = line.data(using: .utf8) {
                                     try? FileHandle.standardError.write(contentsOf: d)
                                 }

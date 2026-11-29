@@ -214,6 +214,7 @@ public actor UpcelloInferenceEngine {
     private var handleBox: EngineHandleBox?
     private var loadedFingerprint: LoadedModelFingerprint?
     private var loadedArchivePath: String?
+    private var desiredProfilingEnabled = false
 
     public init() {}
 
@@ -300,6 +301,7 @@ public actor UpcelloInferenceEngine {
     ) throws -> EngineLoadStats {
         let nextFP = Self.fingerprint(for: url, activationHeapMiB: activationHeapMiB)
         if loadedFingerprint == nextFP, let existing = unsafe handleBox?.raw {
+            unsafe upcello_engine_set_profiling(existing, desiredProfilingEnabled)
             return unsafe Self.makeStats(from: existing, archivePath: loadedArchivePath)
         }
         unloadModel()
@@ -345,6 +347,9 @@ public actor UpcelloInferenceEngine {
         handleBox = unsafe EngineHandleBox(validRef)
         loadedFingerprint = nextFP
         loadedArchivePath = archivePath
+        if desiredProfilingEnabled {
+            unsafe upcello_engine_set_profiling(validRef, true)
+        }
         return unsafe Self.makeStats(from: validRef, archivePath: archivePath)
     }
 
@@ -806,6 +811,7 @@ public actor UpcelloInferenceEngine {
     }
 
     public func setProfilingEnabled(_ enabled: Bool) {
+        desiredProfilingEnabled = enabled
         guard let h = unsafe handleBox?.raw else { return }
         unsafe upcello_engine_set_profiling(h, enabled)
     }

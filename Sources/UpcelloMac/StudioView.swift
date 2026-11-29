@@ -375,6 +375,7 @@ struct StudioView: View {
                 .overlay(Capsule(style: .continuous).strokeBorder(UpcelloTheme.Surface.hairline, lineWidth: 0.7))
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
             .disabled(store.isProcessing)
             .accessibilityIdentifier("studio_modelPicker")

@@ -89,7 +89,9 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="fail if committed README SVGs are stale")
     args = parser.parse_args()
 
-    rendered = art.render(MEASURED)
+    rendered = art.render(MEASURED, ROOT)
+    icon_src = ROOT / "Sources" / "Resources" / "Assets.xcassets" / "AppIcon.appiconset" / "AppIcon-macOS-256x256@1x.png"
+    icon_dst = OUTPUT_DIR / "icon.png"
     on_disk = (
         {path.relative_to(OUTPUT_DIR).as_posix() for path in OUTPUT_DIR.rglob("*.svg")}
         if OUTPUT_DIR.exists()
@@ -104,11 +106,13 @@ def main() -> int:
             or (OUTPUT_DIR / name).read_text(encoding="utf-8") != content
         ]
         stale += [f"{name} (extra file)" for name in sorted(on_disk - set(rendered))]
+        if not icon_dst.is_file() or icon_dst.read_bytes() != icon_src.read_bytes():
+            stale.append("icon.png")
         if stale:
             print(f"error: README SVGs are stale: {', '.join(sorted(stale))}", file=sys.stderr)
             print("run: python3 scripts/generate_readme_art.py", file=sys.stderr)
             return 1
-        print(f"README SVGs: fresh ({len(rendered)} files)")
+        print(f"README art: fresh ({len(rendered)} SVGs + icon.png)")
         return 0
 
     for name in sorted(on_disk - set(rendered)):
@@ -117,7 +121,9 @@ def main() -> int:
         target = OUTPUT_DIR / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-    print(f"Rendered {len(rendered)} deterministic SVG files -> {OUTPUT_DIR.relative_to(ROOT)}")
+    icon_dst.parent.mkdir(parents=True, exist_ok=True)
+    icon_dst.write_bytes(icon_src.read_bytes())
+    print(f"Rendered {len(rendered)} deterministic SVG files + icon.png -> {OUTPUT_DIR.relative_to(ROOT)}")
     return 0
 
 

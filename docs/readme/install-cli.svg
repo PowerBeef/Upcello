@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="248" height="56" viewBox="0 0 248 56" role="img" aria-labelledby="title desc">
+<title id="title">Install the upcello 1.0.0 CLI and MCP server for macOS 27 or newer</title>
+<desc id="desc">Download the signed and notarized upcello 1.0.0 CLI and stdio MCP server DMG for macOS 27 or newer.</desc>
+<rect x="0.5" y="0.5" width="247" height="55" rx="27.5" fill="#1C1E26" stroke="#7AC4BA" stroke-opacity="0.52"/>
+<g transform="translate(24 16) scale(1)" fill="none" stroke="#7AC4BA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="M7.5 10l2.8 2.2-2.8 2.2M12.2 14.5h4.2"/></g>
+<text x="60" y="25" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#F2F0EB">Install CLI &amp; MCP</text>
+<text x="60" y="42" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#F2F0EB" fill-opacity="0.68">upcello 1.0.0 · macOS 27+</text>
+</svg>
