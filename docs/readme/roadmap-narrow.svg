@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="492" viewBox="0 0 400 492" role="img" aria-labelledby="title desc">
+<title id="title">Upcello development roadmap M0 to M6</title>
+<desc id="desc">M0, M1, and M2 complete; M3 next; M4 through M6 planned.</desc>
+<defs><linearGradient id="canvas" x1="0" y1="0" x2="0.85" y2="1"><stop offset="0" stop-color="#161823"/><stop offset="0.48" stop-color="#1C1E26"/><stop offset="1" stop-color="#0A0B0E"/></linearGradient><radialGradient id="glow0" cx="40" cy="30" r="260" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#7AC4BA" stop-opacity="0.1"/><stop offset="1" stop-color="#7AC4BA" stop-opacity="0"/></radialGradient><radialGradient id="glow1" cx="340" cy="260" r="220" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#EDCC8A" stop-opacity="0.09"/><stop offset="1" stop-color="#EDCC8A" stop-opacity="0"/></radialGradient></defs>
+<rect width="400" height="492" rx="24" fill="url(#canvas)"/><rect width="400" height="492" rx="24" fill="url(#glow0)"/><rect width="400" height="492" rx="24" fill="url(#glow1)"/><rect x="0.5" y="0.5" width="399" height="491" rx="23.5" fill="none" stroke="#F7EBD1" stroke-opacity="0.10"/>
+<text x="20" y="38" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17.5" font-weight="600" fill="#F2F0EB">Development roadmap (M0 → M6)</text>
+<text x="20" y="57" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#948F84">M0–M2 verified on Apple M6 · Apps &amp; UI next</text>
+<rect x="20" y="78" width="360" height="46" rx="12" fill="#232632" fill-opacity="0.72" stroke="#7AC4BA" stroke-opacity="0.3"/>
+<text x="32" y="98" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.8" font-weight="700" fill="#7AC4BA">M0 · Foundation</text>
+<text x="32" y="114" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#948F84">Repo, XcodeGen, Metal 4.1 smoke</text>
+<rect x="333.96" y="91" width="36.04" height="20" rx="10" fill="#7AC4BA" fill-opacity="0.16" stroke="#7AC4BA" stroke-opacity="0.45"/>
+<text x="351.98" y="104.2" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#7AC4BA" text-anchor="middle">DONE</text>
+<rect x="20" y="132" width="360" height="46" rx="12" fill="#232632" fill-opacity="0.72" stroke="#7AC4BA" stroke-opacity="0.3"/>
+<text x="32" y="152" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.8" font-weight="700" fill="#7AC4BA">M1 · Model Packer</text>
+<text x="32" y="168" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#948F84">3 UPCM v1 tiers + golden oracle</text>
+<rect x="333.96" y="145" width="36.04" height="20" rx="10" fill="#7AC4BA" fill-opacity="0.16" stroke="#7AC4BA" stroke-opacity="0.45"/>
+<text x="351.98" y="158.2" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#7AC4BA" text-anchor="middle">DONE</text>
+<rect x="20" y="186" width="360" height="46" rx="12" fill="#232632" fill-opacity="0.72" stroke="#7AC4BA" stroke-opacity="0.3"/>
+<text x="32" y="206" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.8" font-weight="700" fill="#7AC4BA">M2 · Metal 4.1 Engine</text>
+<text x="32" y="222" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#948F84">DiT + VAE + K7 + CLI upscale</text>
+<rect x="333.96" y="199" width="36.04" height="20" rx="10" fill="#7AC4BA" fill-opacity="0.16" stroke="#7AC4BA" stroke-opacity="0.45"/>
+<text x="351.98" y="212.2" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#7AC4BA" text-anchor="middle">DONE</text>
+<rect x="20" y="240" width="360" height="46" rx="12" fill="#232632" fill-opacity="0.72" stroke="#EDCC8A" stroke-opacity="0.3"/>
+<text x="32" y="260" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.8" font-weight="700" fill="#EDCC8A">M3 · Core &amp; CLI/MCP</text>
+<text x="32" y="276" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#948F84">HF downloads, ProRAW, batch, MCP</text>
+<rect x="333.96" y="253" width="36.04" height="20" rx="10" fill="#EDCC8A" fill-opacity="0.16" stroke="#EDCC8A" stroke-opacity="0.45"/>
+<text x="351.98" y="266.2" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#EDCC8A" text-anchor="middle">NEXT</text>
+<rect x="20" y="294" width="360" height="46" rx="12" fill="#232632" fill-opacity="0.72" stroke="#ADB5C2" stroke-opacity="0.14"/>
+<text x="32" y="314" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.8" font-weight="700" fill="#F2F0EB">M4 · macOS Studio</text>
+<text x="32" y="330" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#948F84">120 Hz Darkroom, DMG + Sparkle</text>
+<rect x="317.43" y="307" width="52.57" height="20" rx="10" fill="#ADB5C2" fill-opacity="0.16" stroke="#ADB5C2" stroke-opacity="0.45"/>
+<text x="343.72" y="320.2" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#ADB5C2" text-anchor="middle">PLANNED</text>
+<rect x="20" y="348" width="360" height="46" rx="12" fill="#232632" fill-opacity="0.72" stroke="#ADB5C2" stroke-opacity="0.14"/>
+<text x="32" y="368" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.8" font-weight="700" fill="#F2F0EB">M5 · iOS / iPadOS</text>
+<text x="32" y="384" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#948F84">iPhone 17 Pro, BG GPU, Share Ext</text>
+<rect x="317.43" y="361" width="52.57" height="20" rx="10" fill="#ADB5C2" fill-opacity="0.16" stroke="#ADB5C2" stroke-opacity="0.45"/>
+<text x="343.72" y="374.2" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#ADB5C2" text-anchor="middle">PLANNED</text>
+<rect x="20" y="402" width="360" height="46" rx="12" fill="#232632" fill-opacity="0.72" stroke="#ADB5C2" stroke-opacity="0.14"/>
+<text x="32" y="422" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.8" font-weight="700" fill="#F2F0EB">M6 · v1.0 Launch</text>
+<text x="32" y="438" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#948F84">App Store conformance &amp; release</text>
+<rect x="317.43" y="415" width="52.57" height="20" rx="10" fill="#ADB5C2" fill-opacity="0.16" stroke="#ADB5C2" stroke-opacity="0.45"/>
+<text x="343.72" y="428.2" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="700" fill="#ADB5C2" text-anchor="middle">PLANNED</text>
+</svg>
