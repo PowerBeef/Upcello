@@ -55,6 +55,13 @@ public enum UpcelloKernelLibrary {
             if FileManager.default.fileExists(atPath: siblingNamed.path) {
                 return siblingNamed
             }
+            let parentResourcesDefault = exeDir
+                .deletingLastPathComponent()
+                .appendingPathComponent("Resources")
+                .appendingPathComponent("default.metallib")
+            if FileManager.default.fileExists(atPath: parentResourcesDefault.path) {
+                return parentResourcesDefault
+            }
         }
         if let url = Bundle.main.url(forResource: "UpcelloKernels", withExtension: "metallib") {
             return url

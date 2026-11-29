@@ -1695,6 +1695,7 @@ public enum UpcelloImagePipeline {
                                 ringBufferData: snap.ringBufferData
                             ) { result in
                                 if case .success(let saved) = result {
+                                    manifestLock.withLock { $0?.activeRingFilename = saved.activeRingFilename }
                                     onCheckpointSaved?(saved)
                                 }
                             }
@@ -1719,6 +1720,124 @@ public enum UpcelloImagePipeline {
                 return .pauseThermal
             }
             if guidance.interCommandBufferCooldownMs > 0 && snap.completedTiles < snap.totalTiles {
+                // Sleep in 20 ms slices so cancellation stays responsive during thermal pacing
+                var remainingMs = guidance.interCommandBufferCooldownMs
+                while remainingMs > 0 {
+                    if shouldCancel() { return .cancel }
+                    let slice = min(20, remainingMs)
+                    Thread.sleep(forTimeInterval: Double(slice) / 1000.0)
+                    remainingMs -= slice
+                }
+            }
+            return .continueRunning
+        }
+    }
+
+    /// Builds a zero-copy per-tile boundary callback handling active-band atomic disk checkpointing
+    /// directly from unified-memory `bufRing` and finalized `outRGB` rows (avoiding intermediate
+    /// `+64..128 MiB` `Data(bytes:)` heap copies), `.serious` thermal cooldown pacing, and `.critical`
+    /// thermal auto-pause at tile boundaries.
+    ///
+    /// Callers supplying an `asyncWriter` MUST pair this callback with
+    /// `beforeRingAccumulate: { asyncWriter.drainSync() }` on `UpcelloInferenceEngine` so all in-flight
+    /// reads from `bufRing` and `outRGB` drain before tile `N+1` mutates the ring or the buffers exit scope.
+    @unsafe
+    public static func makeTileBoundaryRawHandler(
+        checkpointStore: UpcelloTileCheckpointStore?,
+        initialManifest: TileCheckpointManifest?,
+        shouldCancel: @escaping @Sendable () -> Bool,
+        thermalLevelProvider: @escaping @Sendable () -> ThermalLevel = { ThermalLevel(systemState: ProcessInfo.processInfo.thermalState) },
+        lowPowerProvider: @escaping @Sendable () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled },
+        onThermalBanner: (@Sendable (String?) -> Void)? = nil,
+        onCheckpointSaved: (@Sendable (TileCheckpointManifest) -> Void)? = nil,
+        asyncWriter: AsyncCheckpointWriter? = nil
+    ) -> @Sendable (TileBoundaryRawSnapshot) -> TileBoundaryAction {
+        let manifestLock = OSAllocatedUnfairLock<TileCheckpointManifest?>(initialState: initialManifest)
+        return { snap in
+            let completedTiles = unsafe snap.completedTiles
+            let totalTiles = unsafe snap.totalTiles
+            let emittedRows = unsafe snap.emittedRows
+            let newlyEmittedStartRow = unsafe snap.newlyEmittedStartRow
+            let newlyEmittedRowCount = unsafe snap.newlyEmittedRowCount
+            let activeRingRowStart = unsafe snap.activeRingRowStart
+            let activeRingRowCount = unsafe snap.activeRingRowCount
+            let tileGpuMilliseconds = unsafe snap.tileGpuMilliseconds
+            let ringBytesCount = UInt64((unsafe snap.ringBufferBytes)?.count ?? 0)
+
+            let guidance = ThermalPolicy.guidance(
+                level: thermalLevelProvider(),
+                isLowPowerModeEnabled: lowPowerProvider()
+            )
+            onThermalBanner?(guidance.userBannerText)
+
+            let cancelled = shouldCancel()
+            let shouldPauseThermal = guidance.shouldPauseAtTileBoundary && (completedTiles < totalTiles)
+
+            if let store = checkpointStore, totalTiles > 1 {
+                let updated: TileCheckpointManifest? = manifestLock.withLock { m in
+                    guard var cur = m else { return nil }
+                    cur.completedTiles = completedTiles
+                    cur.emittedRows = emittedRows
+                    cur.ringBufferBytes = ringBytesCount
+                    cur.accumulatedTileGpuMilliseconds += tileGpuMilliseconds
+                    cur.pauseReason = shouldPauseThermal ? "thermal_critical" : (cancelled ? "interrupted" : nil)
+                    cur.updatedAt = Date()
+                    m = cur
+                    return cur
+                }
+                if let updated, completedTiles < totalTiles {
+                    if let writer = asyncWriter {
+                        if cancelled || shouldPauseThermal {
+                            if let saved = try? unsafe writer.writeBoundarySync(
+                                manifest: updated,
+                                newlyEmittedStartRow: newlyEmittedStartRow,
+                                newlyEmittedRowCount: newlyEmittedRowCount,
+                                newlyEmittedRGB: snap.newlyEmittedRGBBytes,
+                                fullRingBuffer: snap.ringBufferBytes,
+                                activeRingRowStart: activeRingRowStart,
+                                activeRingRowCount: activeRingRowCount
+                            ) {
+                                manifestLock.withLock { $0?.activeRingFilename = saved.activeRingFilename }
+                                onCheckpointSaved?(saved)
+                            }
+                        } else {
+                            unsafe writer.enqueueBoundaryWrite(
+                                manifest: updated,
+                                newlyEmittedStartRow: newlyEmittedStartRow,
+                                newlyEmittedRowCount: newlyEmittedRowCount,
+                                newlyEmittedRGB: snap.newlyEmittedRGBBytes,
+                                fullRingBuffer: snap.ringBufferBytes,
+                                activeRingRowStart: activeRingRowStart,
+                                activeRingRowCount: activeRingRowCount
+                            ) { result in
+                                if case .success(let saved) = result {
+                                    manifestLock.withLock { $0?.activeRingFilename = saved.activeRingFilename }
+                                    onCheckpointSaved?(saved)
+                                }
+                            }
+                        }
+                    } else if let saved = try? unsafe store.saveBoundaryRaw(
+                        manifest: updated,
+                        newlyEmittedStartRow: newlyEmittedStartRow,
+                        newlyEmittedRowCount: newlyEmittedRowCount,
+                        newlyEmittedRGB: snap.newlyEmittedRGBBytes,
+                        fullRingBuffer: snap.ringBufferBytes,
+                        activeRingRowStart: activeRingRowStart,
+                        activeRingRowCount: activeRingRowCount
+                    ) {
+                        manifestLock.withLock { $0?.activeRingFilename = saved.activeRingFilename }
+                        onCheckpointSaved?(saved)
+                    }
+                }
+            }
+
+            if cancelled {
+                return .cancel
+            }
+            if shouldPauseThermal {
+                return .pauseThermal
+            }
+            if guidance.interCommandBufferCooldownMs > 0 && completedTiles < totalTiles {
                 // Sleep in 20 ms slices so cancellation stays responsive during thermal pacing
                 var remainingMs = guidance.interCommandBufferCooldownMs
                 while remainingMs > 0 {
@@ -1808,18 +1927,27 @@ public enum UpcelloImagePipeline {
                 ))
                 : nil
 
-            let boundaryHandler = makeTileBoundaryHandler(
+            let effectiveWriter: AsyncCheckpointWriter? = checkpointWriter
+                ?? checkpointStore.flatMap { store in
+                    manifest != nil ? AsyncCheckpointWriter(store: store) : nil
+                }
+            let drainBeforeRing: (@Sendable () -> Void)? = if let writer = effectiveWriter {
+                { _ = writer.drainSync() }
+            } else {
+                nil
+            }
+            let boundaryHandler = unsafe makeTileBoundaryRawHandler(
                 checkpointStore: checkpointStore,
                 initialManifest: manifest,
                 shouldCancel: effectiveCancel,
                 onThermalBanner: onThermalBanner,
-                asyncWriter: checkpointWriter
+                asyncWriter: effectiveWriter
             )
 
             let gm = decoded.gainMap
             let rawTurn: (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?)
             do {
-                rawTurn = try await engine.runCompleteUpscaleTurn(
+                rawTurn = try await unsafe engine.runCompleteUpscaleTurn(
                     modelURL: modelURL,
                     srcRGBHWC: decoded.rgbHWC,
                     srcWidth: decoded.width,
@@ -1837,17 +1965,18 @@ public enum UpcelloImagePipeline {
                     forceStrip512MiB: forceStrip512MiB,
                     resumeState: resumeState,
                     onTileProgress: onTileProgress,
-                    onTileBoundary: boundaryHandler,
+                    onTileBoundaryRaw: boundaryHandler,
+                    beforeRingAccumulate: drainBeforeRing,
                     shouldCancel: effectiveCancel
                 )
             } catch UpcelloEngineError.pausedForThermal(let done, let total) {
-                if let checkpointWriter { _ = await checkpointWriter.drain() }
+                if let effectiveWriter { _ = await effectiveWriter.drain() }
                 throw UpcelloImageIOError.thermalPaused(checkpointID: manifest?.jobID, completedTiles: done, totalTiles: total)
             } catch {
-                if let checkpointWriter { _ = await checkpointWriter.drain() }
+                if let effectiveWriter { _ = await effectiveWriter.drain() }
                 throw error
             }
-            if let checkpointWriter { _ = await checkpointWriter.drain() }
+            if let effectiveWriter { _ = await effectiveWriter.drain() }
             let outGM: UpcelloGainMapData?
             if let gm, let resized = rawTurn.outputGainMap {
                 outGM = UpcelloGainMapData(
@@ -2120,18 +2249,27 @@ public enum UpcelloImagePipeline {
             ))
             : nil
 
-        let boundaryHandler = makeTileBoundaryHandler(
+        let effectiveWriter: AsyncCheckpointWriter? = checkpointWriter
+            ?? checkpointStore.flatMap { store in
+                manifest != nil ? AsyncCheckpointWriter(store: store) : nil
+            }
+        let drainBeforeRing: (@Sendable () -> Void)? = if let writer = effectiveWriter {
+            { _ = writer.drainSync() }
+        } else {
+            nil
+        }
+        let boundaryHandler = unsafe makeTileBoundaryRawHandler(
             checkpointStore: checkpointStore,
             initialManifest: manifest,
             shouldCancel: effectiveCancel,
             onThermalBanner: onThermalBanner,
-            asyncWriter: checkpointWriter
+            asyncWriter: effectiveWriter
         )
 
         let gm = decoded.gainMap
         let rawTurn: (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?)
         do {
-            rawTurn = try await engine.runCompleteUpscaleTurn(
+            rawTurn = try await unsafe engine.runCompleteUpscaleTurn(
                 modelURL: modelURL,
                 srcRGBHWC: decoded.rgbHWC,
                 srcWidth: decoded.width,
@@ -2149,17 +2287,18 @@ public enum UpcelloImagePipeline {
                 forceStrip512MiB: forceStrip512MiB,
                 resumeState: resumeState,
                 onTileProgress: onTileProgress,
-                onTileBoundary: boundaryHandler,
+                onTileBoundaryRaw: boundaryHandler,
+                beforeRingAccumulate: drainBeforeRing,
                 shouldCancel: effectiveCancel
             )
         } catch UpcelloEngineError.pausedForThermal(let done, let total) {
-            if let checkpointWriter { _ = await checkpointWriter.drain() }
+            if let effectiveWriter { _ = await effectiveWriter.drain() }
             throw UpcelloImageIOError.thermalPaused(checkpointID: manifest?.jobID, completedTiles: done, totalTiles: total)
         } catch {
-            if let checkpointWriter { _ = await checkpointWriter.drain() }
+            if let effectiveWriter { _ = await effectiveWriter.drain() }
             throw error
         }
-        if let checkpointWriter { _ = await checkpointWriter.drain() }
+        if let effectiveWriter { _ = await effectiveWriter.drain() }
         checkpointStore?.removeCheckpoint(jobID: jobID)
 
         let outputGainMap: UpcelloGainMapData?

@@ -688,8 +688,8 @@ public final class AsyncCheckpointWriter: @unchecked Sendable {
 
     private func manifestWithTrackedRingSlot(_ manifest: TileCheckpointManifest) -> TileCheckpointManifest {
         var out = manifest
-        if out.activeRingFilename == nil {
-            out.activeRingFilename = state.withLock { $0.lastActiveRingFilenameByJob[manifest.jobID] }
+        if let tracked = state.withLock({ $0.lastActiveRingFilenameByJob[manifest.jobID] }) {
+            out.activeRingFilename = tracked
         }
         return out
     }

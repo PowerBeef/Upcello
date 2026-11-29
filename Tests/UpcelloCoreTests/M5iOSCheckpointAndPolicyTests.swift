@@ -803,4 +803,285 @@ struct M5iOSCheckpointAndPolicyTests {
             #expect(maxAbsErr < 1e-4, "\(label) maxAbsErr = \(maxAbsErr) exceeded 1e-4 tolerance")
         }
     }
+
+    // MARK: - 7. Phase 0 Integration: Zero-Copy Pipeline Raw Boundary -> AsyncCheckpointWriter Round-Trip & Drain Safety
+
+    @Test("UpcelloImagePipeline.makeTileBoundaryRawHandler streams active-band zero-copy snapshots via AsyncCheckpointWriter with drainSync safety and strict alternation across resume")
+    func pipelineZeroCopyRawBoundaryActiveBandRoundTripAndDrainSafety() async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upcello-p0-raw-pipeline-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+
+        let inputURL = tmpRoot.appendingPathComponent("raw_pipeline.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: inputURL)
+
+        let store = UpcelloTileCheckpointStore(rootDirectory: tmpRoot.appendingPathComponent("Checkpoints", isDirectory: true))
+        _ = try store.ensureProtectedDirectory()
+
+        // workingHeight=500, scale=4 -> outputHeight=2000, ys=[0, 192, 244], hrY0=[0, 768, 976]
+        let outW = 32
+        let outH = 2000
+        let ringRows = UpcelloTileCheckpointStore.ringCapacityRows
+        let rowStrideFloats = outW * 4
+        let rowStrideBytes = UpcelloTileCheckpointStore.ringRowByteStride(outputWidth: outW)
+        let fullRingBytes = UpcelloTileCheckpointStore.fullRingByteCount(outputWidth: outW)
+        let jobID = UUID()
+
+        let initialManifest = TileCheckpointManifest(
+            jobID: jobID,
+            inputPath: inputURL.path,
+            inputFilename: "raw_pipeline.png",
+            modelTierID: "kandinsky-sr2-studio",
+            scale: 4,
+            creativity: 4,
+            inputWidth: 8,
+            inputHeight: 500,
+            workingWidth: 8,
+            workingHeight: 500,
+            outputWidth: outW,
+            outputHeight: outH,
+            tileRows: 3,
+            tileColumns: 2,
+            totalTiles: 6
+        )
+
+        let thermalState = OSAllocatedUnfairLock<ThermalLevel>(initialState: .nominal)
+        let savedEvents = OSAllocatedUnfairLock<[(Int, String, Int?, Int?)]>(initialState: [])
+        let writer = AsyncCheckpointWriter(store: store)
+
+        let rawHandler = unsafe UpcelloImagePipeline.makeTileBoundaryRawHandler(
+            checkpointStore: store,
+            initialManifest: initialManifest,
+            shouldCancel: { false },
+            thermalLevelProvider: { thermalState.withLock { $0 } },
+            lowPowerProvider: { false },
+            onCheckpointSaved: { saved in
+                savedEvents.withLock {
+                    $0.append((saved.completedTiles, saved.activeRingFilename ?? "", saved.activeRingRowStart, saved.activeRingRowCount))
+                }
+            },
+            asyncWriter: writer
+        )
+
+        var outRGB = [Float](repeating: 0, count: outH * outW * 3)
+        var bufRing = [Float](repeating: 0, count: ringRows * rowStrideFloats)
+
+        // Boundary 1: End of tile row 0 (completedTiles=2, emittedRows=768, active band [768..<1024) = 256 rows)
+        for y in 0..<768 {
+            for x in 0..<outW {
+                let p = (y * outW + x) * 3
+                outRGB[p + 0] = Float(y) / 2000.0
+                outRGB[p + 1] = Float(x) / Float(outW)
+                outRGB[p + 2] = 0.35
+            }
+        }
+        // Populate inactive rows [0..<768) with sentinel garbage to prove active-band slicing excludes them
+        for r in 0..<768 {
+            bufRing[r * rowStrideFloats] = 888.0
+        }
+        var expectedRing1Active = [Float](repeating: 0, count: 256 * rowStrideFloats)
+        for r in 768..<1024 {
+            for x in 0..<outW {
+                let idx = r * rowStrideFloats + x * 4
+                let a = Float(r - 768) * 0.002 + Float(x) * 0.0005
+                let b = Float(x) * 0.01
+                let c: Float = 0.6
+                let w: Float = 0.85
+                bufRing[idx + 0] = a
+                bufRing[idx + 1] = b
+                bufRing[idx + 2] = c
+                bufRing[idx + 3] = w
+                let dst = (r - 768) * rowStrideFloats + x * 4
+                expectedRing1Active[dst + 0] = a
+                expectedRing1Active[dst + 1] = b
+                expectedRing1Active[dst + 2] = c
+                expectedRing1Active[dst + 3] = w
+            }
+        }
+
+        let act1: TileBoundaryAction = outRGB.withUnsafeBytes { rgbRaw in
+            bufRing.withUnsafeBytes { ringRaw in
+                let newRGBSlice = unsafe UnsafeRawBufferPointer(
+                    start: rgbRaw.baseAddress,
+                    count: 768 * outW * 3 * MemoryLayout<Float>.stride
+                )
+                let snap = unsafe TileBoundaryRawSnapshot(
+                    completedTiles: 2,
+                    totalTiles: 6,
+                    emittedRows: 768,
+                    newlyEmittedStartRow: 0,
+                    newlyEmittedRowCount: 768,
+                    newlyEmittedRGBBytes: newRGBSlice,
+                    ringBufferBytes: ringRaw,
+                    activeRingRowStart: 768,
+                    activeRingRowCount: 256,
+                    ringRowStrideBytes: rowStrideBytes,
+                    tileGpuMilliseconds: 4200.0
+                )
+                let action = unsafe rawHandler(snap)
+                // Simulate `beforeRingAccumulate: { writer.drainSync() }` before mutating bufRing for tile 3!
+                #expect(writer.drainSync(timeoutSeconds: 2.0))
+                return action
+            }
+        }
+        #expect(act1 == .continueRunning)
+
+        // Immediately clobber bufRing in-place after drainSync() to prove zero dangling async reads remain
+        for i in 0..<bufRing.count { bufRing[i] = -123.0 }
+
+        let manifest1 = try #require(store.loadManifest(jobID: jobID))
+        #expect(manifest1.completedTiles == 2)
+        #expect(manifest1.emittedRows == 768)
+        #expect(manifest1.activeRingFilename == UpcelloTileCheckpointStore.ringSlotAFilename)
+        #expect(manifest1.activeRingRowStart == 768)
+        #expect(manifest1.activeRingRowCount == 256)
+        #expect(manifest1.ringBufferBytes == UInt64(fullRingBytes))
+
+        let ringAURL = store.ringSlotURL(for: jobID, filename: UpcelloTileCheckpointStore.ringSlotAFilename)
+        let ringASize = (try FileManager.default.attributesOfItem(atPath: ringAURL.path)[.size] as? UInt64) ?? 0
+        #expect(ringASize == UInt64(256 * rowStrideBytes))
+
+        let resume1 = try store.loadResumeState(for: manifest1)
+        #expect(resume1.ringBufferData.count == fullRingBytes)
+        let restoredRing1: [Float] = unsafe resume1.ringBufferData.withUnsafeBytes { raw in
+            unsafe Array(raw.bindMemory(to: Float.self))
+        }
+        for r in 0..<768 {
+            #expect(restoredRing1[r * rowStrideFloats] == 0.0)
+        }
+        for i in 0..<expectedRing1Active.count {
+            #expect(restoredRing1[768 * rowStrideFloats + i] == expectedRing1Active[i])
+        }
+
+        // Boundary 2: End of tile row 1 (completedTiles=4, emittedRows=976, wrap-around [976..1024) + [0..768) = 816 rows)
+        // under .critical thermal pause -> must flush synchronously via writeBoundarySync to ring.b before returning .pauseThermal!
+        for y in 768..<976 {
+            for x in 0..<outW {
+                let p = (y * outW + x) * 3
+                outRGB[p + 0] = 0.75
+                outRGB[p + 1] = Float(y - 768) / 256.0
+                outRGB[p + 2] = Float(x) / Float(outW)
+            }
+        }
+        for r in 0..<ringRows {
+            for x in 0..<outW {
+                let idx = r * rowStrideFloats + x * 4
+                if r >= 768 && r < 976 {
+                    bufRing[idx + 0] = -999.0 // cleared gap; must not be persisted
+                    bufRing[idx + 1] = 0
+                    bufRing[idx + 2] = 0
+                    bufRing[idx + 3] = 0
+                } else {
+                    bufRing[idx + 0] = 0.1 + Float(r) * 0.0005
+                    bufRing[idx + 1] = Float(x) * 0.015
+                    bufRing[idx + 2] = 0.45
+                    bufRing[idx + 3] = 1.0
+                }
+            }
+        }
+        thermalState.withLock { $0 = .critical }
+
+        let act2: TileBoundaryAction = outRGB.withUnsafeBytes { rgbRaw in
+            bufRing.withUnsafeBytes { ringRaw in
+                let startBytes = 768 * outW * 3 * MemoryLayout<Float>.stride
+                let countBytes = (976 - 768) * outW * 3 * MemoryLayout<Float>.stride
+                let newRGBSlice = unsafe UnsafeRawBufferPointer(
+                    start: rgbRaw.baseAddress?.advanced(by: startBytes),
+                    count: countBytes
+                )
+                let snap = unsafe TileBoundaryRawSnapshot(
+                    completedTiles: 4,
+                    totalTiles: 6,
+                    emittedRows: 976,
+                    newlyEmittedStartRow: 768,
+                    newlyEmittedRowCount: 976 - 768,
+                    newlyEmittedRGBBytes: newRGBSlice,
+                    ringBufferBytes: ringRaw,
+                    activeRingRowStart: 976,
+                    activeRingRowCount: 816,
+                    ringRowStrideBytes: rowStrideBytes,
+                    tileGpuMilliseconds: 4300.0
+                )
+                return unsafe rawHandler(snap)
+            }
+        }
+        #expect(act2 == .pauseThermal)
+        // Must already be committed on disk synchronously before returning .pauseThermal (without extra drain)
+        let manifest2 = try #require(store.loadManifest(jobID: jobID))
+        #expect(manifest2.completedTiles == 4)
+        #expect(manifest2.emittedRows == 976)
+        #expect(manifest2.pauseReason == "thermal_critical")
+        #expect(manifest2.activeRingFilename == UpcelloTileCheckpointStore.ringSlotBFilename)
+        #expect(manifest2.activeRingRowStart == 976)
+        #expect(manifest2.activeRingRowCount == 816)
+
+        let ringBURL = store.ringSlotURL(for: jobID, filename: UpcelloTileCheckpointStore.ringSlotBFilename)
+        let ringBSize = (try FileManager.default.attributesOfItem(atPath: ringBURL.path)[.size] as? UInt64) ?? 0
+        #expect(ringBSize == UInt64(816 * rowStrideBytes))
+
+        let resume2 = try store.loadResumeState(for: manifest2)
+        let restoredRGB2: [Float] = unsafe resume2.emittedRGBData.withUnsafeBytes { raw in
+            unsafe Array(raw.bindMemory(to: Float.self))
+        }
+        #expect(restoredRGB2.count == 976 * outW * 3)
+        for i in 0..<restoredRGB2.count {
+            #expect(restoredRGB2[i] == outRGB[i])
+        }
+        let restoredRing2: [Float] = unsafe resume2.ringBufferData.withUnsafeBytes { raw in
+            unsafe Array(raw.bindMemory(to: Float.self))
+        }
+        for r in 0..<ringRows {
+            for j in 0..<rowStrideFloats {
+                let idx = r * rowStrideFloats + j
+                if r >= 768 && r < 976 {
+                    #expect(restoredRing2[idx] == 0.0)
+                } else {
+                    #expect(restoredRing2[idx] == bufRing[idx])
+                }
+            }
+        }
+
+        // Boundary 3: Resume from manifest2 (activeRingFilename == "ring.b") with a fresh writer & handler
+        // and enqueue two consecutive async writes -> must alternate cleanly: ring.a -> ring.b!
+        let resumedWriter = AsyncCheckpointWriter(store: store)
+        let resumedSlots = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let resumedHandler = unsafe UpcelloImagePipeline.makeTileBoundaryRawHandler(
+            checkpointStore: store,
+            initialManifest: manifest2,
+            shouldCancel: { false },
+            thermalLevelProvider: { .nominal },
+            lowPowerProvider: { false },
+            onCheckpointSaved: { saved in
+                resumedSlots.withLock { $0.append(saved.activeRingFilename ?? "") }
+            },
+            asyncWriter: resumedWriter
+        )
+
+        bufRing.withUnsafeBytes { ringRaw in
+            for step in 0..<2 {
+                let snap = unsafe TileBoundaryRawSnapshot(
+                    completedTiles: 5,
+                    totalTiles: 6,
+                    emittedRows: 976,
+                    newlyEmittedStartRow: 976,
+                    newlyEmittedRowCount: 0,
+                    newlyEmittedRGBBytes: nil,
+                    ringBufferBytes: ringRaw,
+                    activeRingRowStart: 976,
+                    activeRingRowCount: 816,
+                    ringRowStrideBytes: rowStrideBytes,
+                    tileGpuMilliseconds: 4100.0 + Double(step)
+                )
+                let action = unsafe resumedHandler(snap)
+                #expect(action == .continueRunning)
+                #expect(resumedWriter.drainSync(timeoutSeconds: 2.0))
+            }
+        }
+        #expect(await resumedWriter.drain(timeoutSeconds: 1.5))
+        #expect(resumedWriter.lastErrorDescription == nil)
+        #expect(resumedSlots.withLock { $0 } == ["ring.a", "ring.b"])
+        #expect(writer.lastErrorDescription == nil)
+        #expect(savedEvents.withLock { $0.map(\.1) } == ["ring.a", "ring.b"])
+    }
 }
