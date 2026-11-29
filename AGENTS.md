@@ -31,7 +31,7 @@ Upcello/
 │   ├── UpcelloiOS/                     # iOS/iPadOS 27 app (App Store + TestFlight)
 │   └── Resources/PrivacyInfo.xcprivacy # Required Reason API manifest
 ├── Tests/UpcelloCoreTests/             # Swift Testing / XCTest suite
-├── tools/model-packer/                 # Python 3.12 (`uv` `.venv`): PyTorch oracle, SmoothQuant/FWHT calibrator, UPCM v1 packer
+├── tools/model-packer/                 # Python 3.12 (`uv` `.venv`): PyTorch oracle, SmoothQuant calibrator, UPCM v1 packer
 ├── Models/                             # Gitignored local weights (`upstream/` and `packed/*.upcello`)
 └── golden-dumps/                       # Gitignored PyTorch BF16 golden dumps & Metal parity readbacks
 ```
@@ -70,7 +70,7 @@ Always prefer the specialized MCP servers and skills configured in Antigravity o
    - Gate any internal diagnostics strictly behind `#if UPCELLO_INTERNAL_DIAGNOSTICS` (unset in Release builds).
    - Zero private `_ANEClient` APIs (`Guideline 2.5.1`); zero `_dlopen` (`Guideline 2.5.2`).
 4. **Host Memory Discipline During Testing:**
-   - On a `16 GiB` dev Mac, **never run two multi-GB `.upcello` inference processes concurrently** (e.g., `Reference` `8.13 GB` + `Compact` `3.05 GB` simultaneously exceeds working set limits). Always run model benchmarks/parity sweeps sequentially.
+   - On a `16 GiB` dev Mac, **never run two multi-GB `.upcello` inference processes concurrently** (e.g., `Reference` `8.13 GB` + `Studio` `4.20 GB` simultaneously exceeds working set limits). Always run model benchmarks/parity sweeps sequentially.
    - Use `tools/model-packer/.venv/bin/python` (not system `python3`) for PyTorch/NumPy oracle, packing, and parity scripts; prefer `torch.device("mps")` over CPU for PyTorch BF16 VAE validation (~40× faster).
 
 ---
@@ -82,7 +82,7 @@ Every item below was **empirically verified on live Apple M6 silicon (`macOS 27.
 1. **NEVER Attach `UE8M0` Block Scales to `int32_t` Matmuls or `int8_t` Weights:**
    - `tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>` on `int8_t × int4b_format → int32_t` **silently drops the scale plane**.
    - `tensor_blockwise` on `int8_t` weights **hangs the GPU**.
-   - Always use **unscaled `int8_t × int8_t → int32_t`** (SmoothQuant) and **unscaled `int8_t × int4b_format → int32_t`** (Clip-Optimized `FWHT-128` `W4A8`) with FP32 per-token (`actScale[m]`) × per-channel (`chScale[n]`) dequantization in the register epilogue.
+   - Always use **unscaled `int8_t × int8_t → int32_t`** (SmoothQuant `W8A8`) with FP32 per-token (`actScale[m]`) × per-channel (`chScale[n]`) dequantization in the register epilogue, or native **`bfloat × bfloat → float`** (`Reference`).
 2. **Exact Zero-Copy `INT4` Buffer Slicing & Residency Sizing (`macOS 27.2`):**
    - `MTLTensorBufferAttachments` **doubles non-zero `offset`** on `MTLTensorPlaneTypeData` for `Int4` tensors.
    - Therefore, `UPCM` v1 aligns every `Int4` tensor's `data_offset` to **16 KiB (`vm.pagesize`)**, and the runtime binds a zero-copy `[device newBufferWithBytesNoCopy:(mapped + data_offset) length:subLen ...]` at **`offset = 0`**.
@@ -115,7 +115,6 @@ Every item below was **empirically verified on live Apple M6 silicon (`macOS 27.
 4. **Exact Pre-Baked Conditioning & Rounding:**
    - `block_cond_table` (`[50, 26, 7, 2560]` FP32): `[sa_shift, sa_scale+1, sa_gate, xattn_bias, ff_shift, ff_scale+1, ff_gate]`.
    - Match PyTorch BF16 rounding boundaries: RMSNorm returns BF16 before FP32 RoPE (`eps = finfo(f32).eps = 1.1920929e-7`); Attention residual rounds to BF16 before adding `xattn_bias`; exact `erf` GELU (Abramowitz-Stegun 7.1.26, NOT tanh).
-   - Zero-TG-memory `simd_fwht_128` (5 `simd_shuffle_xor` butterflies + 4 register butterflies × `1/sqrt(128)`) must stay bit-exact with Python `fwht_block(..., 128)`.
 5. **FLUX.1 VAE Precision, Padding, Attention & `512 MiB` Strip-Tiling:**
    - Run entire VAE in **BF16** (never uncalibrated FP16). `encoder.conv_out` logvar channels `[16..31]` are pruned offline in `UPCM` v1.
    - Asymmetric `Downsample2D`: explicit zero-pad `(left=0, right=1, top=0, bottom=1)` + `Conv3x3(stride=2, pad=0)`.
@@ -125,15 +124,14 @@ Every item below was **empirically verified on live Apple M6 silicon (`macOS 27.
 
 ---
 
-## 6. Three-Tier `UPCM` v1 Contract & Measured Baselines
+## 6. Two-Tier `UPCM` v1 Contract & Measured Baselines
 
-Never fabricate or extrapolate benchmarks in `README.md`, docs, or `benchmarks/HISTORY.md` — publish only measured real-silicon numbers.
+Never fabricate or extrapolate benchmarks in `README.md`, docs, or `benchmarks/HISTORY.md` - publish only measured real-silicon numbers.
 
-| Tier (`UPCM` v1) | Disk Size | Quantization Scheme | Activation Heap | Verified Apple M6 End-to-End `1024²` Tile (`VAE Enc + 50-Blk DiT + VAE Dec`, vs. Golden BF16) |
+| Tier (`UPCM` v1) | Disk Size | Quantization Scheme | Activation Heap | Verified End-to-End `1024²` Tile (`VAE Enc + 50-Blk DiT + VAE Dec`, vs. Golden BF16) |
 |---|---:|---|---:|---|
-| **`kandinsky-sr2-compact`** | `3.05 GB` | Attn (all 50) + Boundary FFNs (`0..2, 47..49`) SmoothQuant `W8A8`; Bulk FFNs (`3..46`) `FWHT-128` Clip-`W4A8` (`i8 × i4 → i32`); BF16 VAE | `512 MiB` | `5,665 ms` (`938` Enc + `3,031` DiT + `1,695` Dec) · `36.13 dB` PSNR · `0.97371` SSIM (`0.000000` strip seam err) |
-| **`kandinsky-sr2-studio`** | `4.20 GB` | All 50 blocks SmoothQuant `W8A8` (`i8 × i8 → i32`); BF16 VAE | `768 MiB` | `5,603 ms` (`886` Enc + `3,046` DiT + `1,671` Dec) · `44.08 dB` PSNR · `0.99449` SSIM |
-| **`kandinsky-sr2-reference`** | `8.13 GB` | Lossless pre-baked `BF16` (`26` baked timesteps); BF16 VAE | `768 MiB` | `8,304 ms` (`893` Enc + `5,755` DiT + `1,655` Dec) · `48.42 dB` PSNR · `0.99704` SSIM |
+| **`kandinsky-sr2-studio`** *(Universal Default)* | `4.20 GB` | All 50 blocks SmoothQuant `W8A8` (`i8 × i8 → i32`); BF16 VAE | `512 MiB` (12 GB iOS) / `768 MiB` (16 GB+) | **Mac M6:** `4,714 ms` mean (`4,528 ms` best) · `43.90 dB` PSNR · `0.99732` MS-SSIM · `0.566` ΔE₀₀ · **iPhone 17 Pro (`512 MiB` strip):** `11,516 ms` mean (`10,887 ms` best) · `43.98 dB` PSNR · `0.99728` MS-SSIM · `0.569` ΔE₀₀ · `613.7 MiB` dirty RAM (`0.0` strip diff) |
+| **`kandinsky-sr2-reference`** *(Optional)* | `8.13 GB` | Lossless pre-baked `BF16` (`26` baked timesteps); BF16 VAE | `768 MiB` | **Mac M6:** `7,201 ms` mean (`6,814 ms` best) · `48.15 dB` PSNR · `0.99857` MS-SSIM · `0.424` ΔE₀₀ |
 
 ---
 
@@ -146,7 +144,7 @@ Never fabricate or extrapolate benchmarks in `README.md`, docs, or `benchmarks/H
    - Enforce `URLResourceValues.isExcludedFromBackup = true` on `Models/`, `MTL4Archive` PSO caches, and intermediate checkpoints **at creation AND on every app launch**.
 3. **Pre-Release Conformance Gate (`ios-app-store-conformance`):**
    - Before any TestFlight/App Store build, run `audit_ios_release_bundle.py --app <Release.app> --deny-prefix UPCELLO_DEBUG_ --deny-prefix UPCELLO_TEST_ --check-toolchain` and confirm **0 blocking findings** (no `/Users/` paths, no `_dlopen`, no leaked debug flags, valid `PrivacyInfo.xcprivacy`, valid entitlements, non-beta GA Xcode toolchain).
-   - On-device ML downloads: display exact upfront download size (`3.05 GB` / `4.20 GB` / `8.13 GB`, `Guideline 4.2.3(ii)`), pause/resume/cancel, and SHA-256 verification.
+   - On-device ML downloads: display exact upfront download size (`4.20 GB` / `8.13 GB`, `Guideline 4.2.3(ii)`), pause/resume/cancel, and SHA-256 verification.
 
 ---
 
@@ -181,7 +179,7 @@ Before committing or marking any milestone complete, verify all applicable gates
 tools/model-packer/.venv/bin/pytest tools/model-packer/tests
 
 # 6. Verify real UPCM containers with Metal Debug Layer enabled
-MTL_DEBUG_LAYER=1 ./build/DerivedData/Build/Products/Release/upcello verify-upcm Models/packed/kandinsky-sr2-compact.upcello
+MTL_DEBUG_LAYER=1 ./build/DerivedData/Build/Products/Release/upcello verify-upcm Models/packed/kandinsky-sr2-studio.upcello --w8 blk.0.ff.in.weight
 ```
 
 ---

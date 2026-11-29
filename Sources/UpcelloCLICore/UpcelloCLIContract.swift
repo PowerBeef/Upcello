@@ -164,7 +164,7 @@ public enum UpcelloCommandTree {
             summary: "Super-resolve a single image locally on Apple Silicon (Metal 4.1)",
             options: [
                 CLIOptionSpec(flags: ["-o", "--out", "--output"], valueHint: "<path>", summary: "Output image file path"),
-                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|compact|studio|reference>", summary: "UPCM v1 file or installed tier ID"),
+                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|studio|reference>", summary: "UPCM v1 file or installed tier ID"),
                 CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
                 CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (0 Faithful .. 4 Balanced .. 8 Reimagined)"),
                 CLIOptionSpec(flags: ["--format"], valueHint: "png|jpeg|heic|tiff|tiff16", summary: "Explicit output format"),
@@ -207,7 +207,7 @@ public enum UpcelloCommandTree {
         ),
         CLICommandSpec(
             name: "models",
-            usage: "upcello models <list|install|verify|remove> [compact|studio|reference] [--verify-sha] [--json]",
+            usage: "upcello models <list|install|verify|remove> [studio|reference] [--verify-sha] [--json]",
             summary: "List, download (resumable with SHA-256 verification), verify, or remove UPCM v1 model tiers",
             options: [
                 CLIOptionSpec(flags: ["--verify-sha"], valueHint: nil, summary: "Compute full streaming SHA-256 while listing"),

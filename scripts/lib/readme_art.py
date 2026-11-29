@@ -720,7 +720,7 @@ def _stat(
 
 
 def performance(measured: Measured, *, narrow: bool = False) -> str:
-    studio = measured.tiers[1]
+    studio = next(t for t in measured.tiers if t.key == "studio")
     stats = (
         (f"{studio.best_ms / 1000:.1f} s", "to upscale a 1024² tile", f"{studio.total_ms / 1000:.2f} s mean · Studio W8A8", PRISM),
         (measured.speedup_vs_comfy, "faster than Python MPS", "same 4.9B model on 16 GB Mac", GOLD),
@@ -815,14 +815,17 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
             width,
             height,
             "Kandinsky-ImageSR-2.0 runtime comparison on Apple M6 16 GB",
-            "Seconds per 1024x1024 tile on Apple M6 16 GB: Upcello Studio 4.71 s, Upcello Compact 5.17 s, Upcello Reference 7.20 s, "
+            "Seconds per 1024x1024 tile on Apple M6 16 GB: Upcello Studio 4.71 s, Upcello Reference 7.20 s, "
             "Block-Streaming PyTorch MPS 34.19 s, ComfyUI/Diffusers stage-offload 60.67 s, and resident Diffusers swap-stalling past 100 s.",
             body,
             defs,
         )
 
-    width, height = WIDE, 504
-    defs, background = card(width, height, glows=((88, 0, 500, PRISM, 0.11), (820, 480, 360, GOLD, 0.08)))
+    width = WIDE
+    top = 148.0
+    row_step = 50.0
+    height = top + len(rows) * row_step + 56.0
+    defs, background = card(width, height, glows=((88, 0, 500, PRISM, 0.11), (820, height - 24, 360, GOLD, 0.08)))
     body = [
         background,
         text(36, 48, "SAME 4.9B MODEL ACROSS RUNTIMES · APPLE M6, 16 GB", size=12, fill=MUTED, weight=600, spacing=1.3),
@@ -832,8 +835,6 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
 
     x0 = 284.0
     x1 = 550.0
-    top = 148.0
-    row_step = 50.0
     chart_bottom = top + (len(rows) - 1) * row_step + 26.0
 
     for tick in (0, 15, 30, 45, 60):
@@ -887,7 +888,7 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
         height,
         "Same 4.9B Kandinsky-ImageSR-2.0 model across runtimes on Apple M6 16 GB",
         "Bar chart comparing seconds per 1024x1024 tile and memory footprint on Apple M6 16 GB: Upcello Studio 4.71 s (4.9 GB), "
-        "Upcello Compact 5.17 s (3.6 GB), Upcello Reference 7.20 s (8.9 GB), Block-Streaming PyTorch MPS 34.19 s, "
+        "Upcello Reference 7.20 s (8.9 GB), Block-Streaming PyTorch MPS 34.19 s, "
         "ComfyUI/Diffusers stage-offload 60.67 s, and resident Diffusers stalling in swap past 100 s.",
         body,
         defs,
@@ -1036,7 +1037,7 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
         text(
             margin,
             80,
-            "4.7 s on Mac, 11.2 s on iPhone" if narrow else "4.5 to 7.2 s on Mac M6, 10.5 to 11.2 s on iPhone 17 Pro",
+            "4.7 s on Mac, 11.5 s on iPhone" if narrow else "4.5 to 7.2 s on Mac M6, 10.9 to 11.5 s on iPhone 17 Pro",
             size=20.5 if narrow else 23.5,
             weight=600,
             family=DISPLAY,
@@ -1090,7 +1091,7 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
         display_name = "A19 Pro" if (narrow and is_mobile) else t.name
         body.append(text(margin + 20, y + bar_h / 2 + 4.5, display_name, size=13.5 if narrow else 15.0, weight=600, family=DISPLAY))
         if is_mobile:
-            sub = "iPhone · 512M" if narrow else "Compact · 512 MiB strip"
+            sub = "Studio · 512M" if narrow else "Studio · 512 MiB strip"
         else:
             sub = f"{t.disk_gb} · {t.heap_mib}M" if narrow else f"{t.disk_gb} · {t.heap_mib} MiB heap"
         body.append(text(margin + 20, y + bar_h + 15, sub, size=10.8 if narrow else 11.0, fill=MUTED))
@@ -1131,8 +1132,8 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
         height,
         "Stage breakdown by Upcello model tier on Apple M6 and iPhone 17 Pro",
         "Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency: "
-        "Apple M6 Compact 5.17 s (36.14 dB), Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB), "
-        "and iPhone 17 Pro A19 Pro Compact 11.17 s mean / 10.52 s best (36.11 dB).",
+        "Apple M6 Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB), "
+        "and iPhone 17 Pro A19 Pro Studio 11.52 s mean / 10.89 s best (43.98 dB, 512 MiB strip).",
         body,
         defs,
     )
@@ -1195,7 +1196,7 @@ def architecture() -> str:
         text(
             56,
             428,
-            "Zero-copy UPCM v1 mmap weights, 2.2 ms warm MTL4Archive shaders, SmoothQuant W8A8 or FWHT W4A8",
+            "Zero-copy UPCM v1 mmap weights, 2.2 ms warm MTL4Archive shaders, SmoothQuant W8A8 or lossless BF16",
             size=12.8,
             fill=SECONDARY,
         )
@@ -1326,7 +1327,7 @@ NUMBERS = (
     ("4.9B", "parameters", "50-block DiT + FLUX.1 VAE", PRISM),
     ("56.3T", "FLOPs per 1024² tile", "in a single deterministic step", GOLD),
     ("512 MiB", "mobile placement heap", "0.000000 strip seam difference", LAVENDER),
-    ("2.2 ms", "warm shader startup", "34 Metal 4.1 kernels cached", PRISM),
+    ("2.2 ms", "warm shader startup", "Metal 4.1 kernels cached", PRISM),
     ("Swift 6", "strict memory safety", "actors own the GPU engine", GOLD),
     ("0", "lines of Python", "at runtime", LAVENDER),
 )

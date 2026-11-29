@@ -804,7 +804,7 @@ public enum UpcelloCLIRunner {
 
             case "install", "download":
                 guard args.count >= 3 else {
-                    writeStderr("Usage: upcello models install <compact|studio|reference> [--allow-cellular] [--json]\n")
+                    writeStderr("Usage: upcello models install <studio|reference> [--allow-cellular] [--json]\n")
                     return UpcelloExitCode.usageError.rawValue
                 }
                 let tierSpec = args[2]
@@ -862,7 +862,7 @@ public enum UpcelloCLIRunner {
 
             case "verify":
                 guard args.count >= 3 else {
-                    writeStderr("Usage: upcello models verify <compact|studio|reference> [--json]\n")
+                    writeStderr("Usage: upcello models verify <studio|reference> [--json]\n")
                     return UpcelloExitCode.usageError.rawValue
                 }
                 struct VerifyPayload: Codable, Sendable {
@@ -892,7 +892,7 @@ public enum UpcelloCLIRunner {
 
             case "remove":
                 guard args.count >= 3 else {
-                    writeStderr("Usage: upcello models remove <compact|studio|reference> [--json]\n")
+                    writeStderr("Usage: upcello models remove <studio|reference> [--json]\n")
                     return UpcelloExitCode.usageError.rawValue
                 }
                 do {

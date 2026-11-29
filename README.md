@@ -78,7 +78,7 @@ Running a 4.9-billion-parameter diffusion transformer alongside the FLUX.1 autoe
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/same-model-comparison-narrow.svg">
-  <img src="docs/readme/same-model-comparison.svg" width="100%" alt="Same 4.9B Kandinsky-ImageSR-2.0 model across runtimes on Apple M6 16 GB: Upcello Studio 4.71 s (4.9 GB), Upcello Compact 5.17 s (3.6 GB), Upcello Reference 7.20 s (8.9 GB), Block-Streaming PyTorch MPS 34.19 s, ComfyUI/Diffusers stage-offload 60.67 s, and resident Diffusers stalling in swap past 100 s.">
+  <img src="docs/readme/same-model-comparison.svg" width="100%" alt="Same 4.9B Kandinsky-ImageSR-2.0 model across runtimes on Apple M6 16 GB: Upcello Studio 4.71 s (4.9 GB), Upcello Reference 7.20 s (8.9 GB), Block-Streaming PyTorch MPS 34.19 s, ComfyUI/Diffusers stage-offload 60.67 s, and resident Diffusers stalling in swap past 100 s.">
 </picture>
 
 Above is the exact same `Kandinsky-ImageSR-2.0` + `FLUX.1` VAE workload measured sequentially on the same 16 GB Apple M6. Unmodified upstream `kandinsky-image-sr` (`v1.1.1`) refuses to run on macOS (`requires BF16 CUDA autocast`); with the MPS `bfloat16` patch used by Mac ComfyUI and Diffusers wrappers, stage-offload mode averages **60.67 seconds** per tile (**12.9× slower** than Upcello Studio), while keeping the pipeline resident (`pipe.to("mps")`) exceeds 16 GB and stalls in swap past 100 seconds. For context, published ComfyUI benchmarks on a desktop 24 GB RTX 4090 report roughly 9.2 seconds for a `1024²` pass.
@@ -92,10 +92,10 @@ Compared against other local upscalers on the same 16 GB Mac, Upcello hits a swe
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/tiers-by-model-narrow.svg">
-  <img src="docs/readme/tiers-by-model.svg" width="100%" alt="Stage breakdown by Upcello model tier on Apple M6 and iPhone 17 Pro: Mac M6 Compact 5.17 s (36.14 dB), Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB), and physical iPhone 17 Pro A19 Pro Compact 11.17 s mean / 10.52 s best (36.11 dB).">
+  <img src="docs/readme/tiers-by-model.svg" width="100%" alt="Stage breakdown by Upcello model tier on Apple M6 and iPhone 17 Pro: Mac M6 Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB), and physical iPhone 17 Pro A19 Pro Studio 11.52 s mean / 10.89 s best (43.98 dB, 512 MiB strip).">
 </picture>
 
-On a physical **iPhone 17 Pro (`Apple A19 Pro`, 12 GB, iOS 27.2.1)** running the same `512 MiB` strip-tiled **Compact (`3.05 GB`)** container, a `1024 × 1024` tile finishes in **10.52 s best (`11.17 s` 3-run mean)** with **620 MiB** peak dirty memory (`5.40 GiB` free headroom) and **1.31 ms** warm `MTL4Archive` shader startup. Output matches the desktop Mac M6 Compact run to **46.09 dB PSNR / 0.9984 MS-SSIM (`0.414` ΔE₀₀)**, a 25-tile **4K (`4096 × 4096`)** sustained soak completes at **971 MiB** peak footprint (`nominal` to `fair` thermal, zero timeouts), and thermal `.critical` checkpoint resume is bit-exact (`0.0` max error).
+On a physical **iPhone 17 Pro (`Apple A19 Pro`, 12 GB, iOS 27.2.1)** running the full **Studio (`4.20 GB`, SmoothQuant `W8A8`)** container over Upcello's bit-exact `512 MiB` strip-tiled placement heap, a `1024 × 1024` tile finishes in **10.89 s best (`11.52 s` 3-run mean)** with just **614 MiB** peak dirty memory (`5.40 GiB` free headroom) and **3.76 ms** warm `MTL4Archive` shader startup. Quality matches upstream PyTorch `BF16` to **43.98 dB PSNR / 0.9973 MS-SSIM (`0.569` ΔE₀₀, `86.2%` below human 1.0 JND)** and desktop Mac M6 Studio to **44.83 dB PSNR (`0.467` ΔE₀₀)** with **0.0 max float error** between `512 MiB` strip and `768 MiB` full-res heaps, while a sustained 25-tile **4K (`4096 × 4096`)** soak completes in **338.6 s** (`1.23 GiB` peak footprint, `nominal` to `fair` thermal, zero timeouts).
 
 Every SVG chart above is generated deterministically from tracked silicon measurements (`python3 scripts/generate_readme_art.py --check`), and Upcello ships an open-source parity harness (`./scripts/quality_eval.sh`) so anyone can check its output pixel-for-pixel against the upstream PyTorch `BF16` oracle. → [Benchmark history](benchmarks/HISTORY.md) · [Quality report](benchmarks/QUALITY_REPORT.md)
 
@@ -104,9 +104,9 @@ Every SVG chart above is generated deterministically from tracked silicon measur
 
 <br>
 
-<img src="docs/images/quality-proof-m6-1.0.png" width="100%" alt="Upcello 1.0 Upstream Parity Proof Sheet comparing 4x Bicubic input, upstream PyTorch BF16 golden oracle, and Upcello Compact (36.14 dB), Studio (43.90 dB, 0.9973 MS-SSIM, 0.566 Delta E 2000), and Reference (48.15 dB) with 2x zoom crops and 10x error maps.">
+<img src="docs/images/quality-proof-m6-1.0.png" width="100%" alt="Upcello Upstream Parity Proof Sheet comparing 4x Bicubic input, Upcello Studio (43.90 dB, 0.9973 MS-SSIM, 0.566 Delta E 2000), Upcello Reference (48.15 dB), and upstream PyTorch BF16 golden oracle with pixel-accurate ROI zooms.">
 
-In CIE colorimetry, a CIEDE2000 color difference below `1.0` is imperceptible to the human eye. Upcello's default **Studio (`W8A8`)** tier reaches **`0.566` mean ΔE₀₀** (`97.5%` of pixels below `2.0`), **`0.9973` MS-SSIM**, and **`43.90 dB` PSNR** against the unquantized PyTorch `BF16` oracle, while **Reference (`BF16`)** reaches **`48.15 dB` PSNR** and **`0.424` mean ΔE₀₀**. Reproduce the full audit locally with `./scripts/quality_eval.sh oracle`.
+In CIE colorimetry, a CIEDE2000 color difference below `1.0` is imperceptible to the human eye. Upcello's default **Studio (`W8A8`)** tier reaches **`0.566` mean ΔE₀₀** on Mac (`0.569` on iPhone 17 Pro, `97.5%` of pixels below `2.0`), **`0.9973` MS-SSIM**, and **`43.90 - 43.98 dB` PSNR** against the unquantized PyTorch `BF16` oracle, while **Reference (`BF16`)** reaches **`48.15 dB` PSNR** and **`0.424` mean ΔE₀₀**. Reproduce the full audit locally with `./scripts/quality_eval.sh oracle`.
 
 </details>
 
@@ -132,13 +132,13 @@ claude mcp add --scope user upcello -- ~/.local/bin/upcello mcp --allow-dir ~/Pi
 
 | Platform | Requirements | Models |
 | --- | --- | --- |
-| Mac | macOS 27.0 or newer, Apple Silicon M5 or newer (`Apple10+`), 16 GB of memory | **Studio (`4.20 GB`)** default; **Compact (`3.05 GB`)** and **Reference (`8.13 GB`)** optional |
+| Mac | macOS 27.0 or newer, Apple Silicon M5 or newer (`Apple10+`), 16 GB of memory | **Studio (`4.20 GB`)** default; **Reference (`8.13 GB`)** optional |
 | Command line & MCP | macOS 27.0 or newer, Apple Silicon M5 or newer (`Apple10+`), 16 GB of memory | Shared with the Mac app |
-| iPhone & iPad *(TestFlight next)* | iOS / iPadOS 27.0 or newer, A19 Pro or M5 (`Apple10+`), 12 GB+ of memory | **Compact (`3.05 GB`)** on 12 GB; **Studio (`4.20 GB`)** on 16 GB+ |
+| iPhone & iPad *(TestFlight next)* | iOS / iPadOS 27.0 or newer, A19 Pro or M5 (`Apple10+`), 12 GB+ of memory | **Studio (`4.20 GB`)** default (`512 MiB` strip heap on 12 GB); **Reference (`8.13 GB`)** optional on 16 GB+ |
 
 Models are never bundled inside the app download. Each `.upcello` container downloads once from [`PowerBeef02/Upcello-Models`](https://huggingface.co/PowerBeef02/Upcello-Models) over 4 parallel HTTP Range streams with pause/resume, SHA-256 verification, and automatic exclusion from iCloud and Time Machine backups.
 
-<img src="docs/screenshots/upcello-settings-models.png" width="100%" alt="Upcello Settings, Models & Storage: Compact (3.05 GB), Studio Recommended (4.20 GB) and Reference (8.13 GB) models installed, SHA-256 verified and excluded from backup.">
+<img src="docs/screenshots/upcello-settings-models.png" width="100%" alt="Upcello Settings, Models & Storage showing installed Studio and Reference model containers, SHA-256 verification and iCloud/Time Machine backup exclusion.">
 
 > [!NOTE]
 > Generative super-resolution reconstructs fine texture from the visual cues left in a low-resolution source. On tiny faces, dense small typography or scanned documents where strict literal fidelity matters most, slide **Creativity** down toward `0` (Faithful) and inspect a 1-Tile Preview (`P`) before exporting.
@@ -162,7 +162,7 @@ One engine serves every host. `EngineHostLease` coordinates exclusive GPU access
 <table>
 <tr>
 <td width="56" valign="top"><img src="docs/readme/icons/metal4.svg" width="40" height="40" alt=""></td>
-<td><b>Written directly for Apple10+ GPU Neural Accelerators.</b> Custom Metal 4.1 kernels drive unscaled <code>int8 × int8</code> matmuls at <code>27.40 TOPS</code>, Hadamard-rotated <code>int8 × int4</code> matmuls at <code>26.0 TOPS</code>, native <code>MPPTensorOpsConvolution2d</code> 3×3 convolutions at <code>19.34 TFLOPS BF16</code>, and direct-tensor FlashAttention that cut DiT attention time in half for 1.0.</td>
+<td><b>Written directly for Apple10+ GPU Neural Accelerators.</b> Custom Metal 4.1 kernels drive unscaled SmoothQuant <code>int8 × int8</code> matmuls at <code>27.40 TOPS</code>, lossless <code>BF16</code> matmuls, native <code>MPPTensorOpsConvolution2d</code> 3×3 convolutions at <code>19.34 TFLOPS BF16</code>, and direct-tensor FlashAttention that cut DiT attention time in half for 1.0.</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/prebake.svg" width="40" height="40" alt=""></td>
@@ -178,7 +178,7 @@ One engine serves every host. `EngineHostLease` coordinates exclusive GPU access
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/color.svg" width="40" height="40" alt=""></td>
-<td><b>Zero-copy <code>UPCM</code> v1 containers and <code>2.2 ms</code> warm startup.</b> Every tensor in a <code>.upcello</code> file is <code>16 KiB</code> page-aligned for zero-copy <code>mmap</code> binding into Metal residency sets, and all 34 Metal 4.1 pipeline states cache into a backup-excluded <code>MTL4Archive</code> that loads in <code>2.2 ms</code> (`81×` faster than cold compile).</td>
+<td><b>Zero-copy <code>UPCM</code> v1 containers and <code>2.2 ms</code> warm startup.</b> Every tensor in a <code>.upcello</code> file is <code>16 KiB</code> page-aligned for zero-copy <code>mmap</code> binding into Metal residency sets, and all Metal 4.1 pipeline states cache into a backup-excluded <code>MTL4Archive</code> that loads in <code>2.2 ms</code> (`81×` faster than cold compile).</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/proof.svg" width="40" height="40" alt=""></td>

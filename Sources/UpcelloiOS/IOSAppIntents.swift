@@ -57,7 +57,7 @@ enum UpcelloIntentError: Error, CustomLocalizedStringResourceConvertible {
         case .unsupportedHardware(let reason):
             "Upcello requires Apple Silicon with Metal 4.1: \(reason)"
         case .modelNotInstalled:
-            "No Upcello AI model is installed yet. Open Upcello to download Compact (3.05 GB) or Studio (4.20 GB)."
+            "No Upcello AI model is installed yet. Open Upcello to download Studio (4.20 GB)."
         case .invalidImageInput:
             "The selected file is not a readable image."
         }
@@ -137,8 +137,7 @@ struct UpscaleImageIntent: AppIntent {
         let outURL = tmpDir.appendingPathComponent(outName)
 
         let creativityLevel = CreativityLevel(rawValue: min(max(creativity, 0), 8)) ?? .balanced
-        let forceStrip512 = hw.physicalMemoryBytes < 16 * 1_073_741_824
-            || modelURL.lastPathComponent.contains("compact")
+        let forceStrip512 = hw.prefersStrip512MiB(isMacOS: false)
         let policy = MetadataExportPolicy(
             stripGPS: stripGPS,
             includeIPTCDigitalSourceType: true,
@@ -191,7 +190,7 @@ struct CheckUpcelloStatusIntent: AppIntent {
         }
         let message: String
         if installedNames.isEmpty {
-            message = "\(hw.deviceName): No Upcello model installed yet. Open Upcello to download Compact (3.05 GB) or Studio (4.20 GB)."
+            message = "\(hw.deviceName): No Upcello model installed yet. Open Upcello to download Studio (4.20 GB)."
         } else {
             message = "\(hw.deviceName): Ready with \(installedNames.joined(separator: ", ")) installed locally."
         }

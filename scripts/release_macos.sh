@@ -288,7 +288,7 @@ Quick Install:
 
 Essential Commands:
   upcello doctor                              # Verify Apple10+ Metal 4.1 hardware & lease health
-  upcello models list                         # Inspect Compact / Studio / Reference tiers
+  upcello models list                         # Inspect Studio / Reference tiers
   upcello models install studio               # Download & SHA-256 verify Studio tier (4.20 GB)
   upcello upscale photo.png -o photo_4x.png   # 4x super-resolution (supports --scale 1|2|4)
   upcello bench --model studio --profile      # Hardware MTL4CounterHeap kernel benchmark

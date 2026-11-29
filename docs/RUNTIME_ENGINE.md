@@ -25,10 +25,10 @@ Compiled with `MTLCompileOptions.languageVersion = .version4_1`, lowered via `MT
 
 | Left (`A`) | Right (`B`, `transpose_right=true`) | Acc (`cT`) | `UE8M0` blk-32 Applied? | Live M6 Runtime Behavior | Measured M6 Latency & Throughput | Upcello Verdict |
 |---|---|---|---|---|---:|---|
-| **`int8_t`** | **`int8_t` (unscaled)** | **`int32_t`** | No *(per-tok/ch FP32 epilogue)* | **BIT-EXACT** | **`2.16 ms` · `24.82 TOPS`** (**2.10× BF16!**) | **PRIMARY Desktop `Studio` (50 blks, `46.19 dB` / `0.9965` SSIM) & Mobile Attn (`50` blks) + boundary FFNs (`0..2, 47..49`)** |
-| **`int8_t`** | **`int4b_format` (unscaled)** | **`int32_t`** | No *(FWHT-128 Clip per-ch)* | **BIT-EXACT** | **`2.06 ms` · `26.00 TOPS`** (**2.20× BF16!**) | **PRIMARY Mobile `Compact` bulk FFNs (`3..46`): `37.20 dB` / `0.9793` SSIM (`3.05 GB`, `2.5×` faster than `UE8M0`, zero scale plane!)** |
-| **`bfloat`** | **`int4b_format` + `UE8M0`** | **`float`** | **YES — HARDWARE EXACT** | **BIT-EXACT** | **`5.26 ms` · `10.21 TFLOPS`** | **Secondary / legacy Dual-Scale option (`33.37 dB` unrotated / `35.51 dB` FWHT; superseded by faster, higher-PSNR Hybrid FWHT `W4A8`)** |
-| **`bfloat`** | **`bfloat`** | **`float`** | N/A | **BIT-EXACT** | **`4.55 ms` · `11.80 TFLOPS`** | **`Reference` lossless tier + FlashAttn + VAE** |
+| **`int8_t`** | **`int8_t` (unscaled)** | **`int32_t`** | No *(per-tok/ch FP32 epilogue)* | **BIT-EXACT** | **`2.16 ms` · `24.82 TOPS`** (**2.10× BF16!**) | **PRIMARY Universal `Studio` (all 50 blocks across Mac, iPhone & iPad: `43.90 - 43.98 dB` PSNR / `0.9973` MS-SSIM / `0.57` ΔE₀₀)** |
+| **`bfloat`** | **`bfloat`** | **`float`** | N/A | **BIT-EXACT** | **`4.55 ms` · `11.80 TFLOPS`** | **`Reference` lossless tier (`48.15 dB` PSNR) + FlashAttn + VAE** |
+| `int8_t` | `int4b_format` (unscaled) | `int32_t` | No | BIT-EXACT | `2.06 ms` · `26.00 TOPS` | **Archived / Removed** (`36.1 dB` / `1.13 ΔE₀₀` quality fell short of Studio; 12 GB iPhone runs `Studio W8A8` smoothly at `614 MiB` dirty RAM) |
+| `bfloat` | `int4b_format` + `UE8M0` | `float` | YES | BIT-EXACT | `5.26 ms` · `10.21 TFLOPS` | **Hardware Smoke Only** (verified in `UpcelloSmokeKernels.metal`; slower & lower PSNR than `Studio W8A8`) |
 | `half` | `metal_fp8_e4m3_format` + `UE8M0` | `float` | YES | Exact | `5.04 ms` · `10.65 TFLOPS` | **Rejected** (`2.33×` slower than `i8×i8`, FP16 overflow risk) |
 | `fp8_e4m3`+`UE8M0` | `fp8_e4m3` + `UE8M0` | `float` | YES | Exact | `6.21 ms` · `8.65 TFLOPS` | **Rejected** (`2.87×` slower than `i8×i8` even on M6 Apple11!) |
 | `half` / `fp4` | `metal_fp4_e2m1_format` + `UE8M0` | `float` | YES | Exact | `5.40–7.83 ms` · `6.86–9.94 TFLOPS` | **Rejected** (slower & lower precision than `bf16×i4`) |
@@ -58,45 +58,7 @@ Compiled with `MTLCompileOptions.languageVersion = .version4_1`, lowered via `MT
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// Mobile Compact Bulk (Blocks 3..46): Dual-Scale W4A16-BF16 (Hardware-Exact UE8M0, Zero FP16 Overflow)
-using W4ScaledTensor = tensor<
-    device int4b_format,
-    dextents<int32_t, 2>,
-    tensor_handle,
-    tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>
->;
-
-kernel void dit_ffn_in_w4a16_bf16_gelu(
-    tensor<device bfloat, dextents<int32_t, 2>> A_bf16  [[buffer(0)]], // [K=2560, M=4096]
-    W4ScaledTensor                              B_w4    [[buffer(1)]], // [K=2560, N=10240], transpose_right=true
-    tensor<device bfloat, dextents<int32_t, 2>> C_bf16  [[buffer(2)]], // [N=10240, M=4096]
-    device const float*                         chScale [[buffer(3)]], // [10240] FP32 fine scale in [1.0, 2.0)
-    uint2 tgid [[threadgroup_position_in_grid]])
-{
-    constexpr auto desc = matmul2d_descriptor(
-        64, 64, static_cast<int>(dynamic_extent),
-        false, true, false, matmul2d_descriptor::mode::multiply
-    );
-    matmul2d<desc, execution_simdgroups<4>> op; // requiredThreadsPerThreadgroup = (128, 1, 1)
-
-    auto tA = A_bf16.slice<dynamic_extent, 64>(0, tgid.y * 64);
-    auto tB = B_w4.slice<dynamic_extent, 64>(0, tgid.x * 64);
-    auto tC = C_bf16.slice<64, 64>(tgid.x * 64, tgid.y * 64);
-
-    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    op.run(tA, tB, cT);
-
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            float v = cT[i] * chScale[tgid.x * 64 + idx[0]];
-            tC[idx] = bfloat(0.5f * v * (1.0f + upcello_exact_erf(v * 0.7071067811865475f)));
-        }
-    }
-}
-
-// Desktop Studio (All 50 Blocks) & Mobile Boundary (0..2, 47..49): W8A8 (2.10x BF16, 2.87x MXFP8)
+// Universal Studio (All 50 Blocks across Mac, iPhone & iPad): SmoothQuant W8A8 (2.10x BF16, 2.87x MXFP8)
 kernel void dit_ffn_in_w8a8_gelu(
     tensor<device int8_t, dextents<int32_t, 2>> A_i8     [[buffer(0)]], // [K=2560, M=4096]
     tensor<device int8_t, dextents<int32_t, 2>> B_i8     [[buffer(1)]], // [K=2560, N=10240], UNSCALED!
@@ -165,15 +127,15 @@ Every stage of the FLUX.1-schnell VAE Encoder (`down_blocks.0` peaks at `512 MiB
 - **Region 2 (`16 KiB` aligned, `167.5 MB`):** Pre-transposed `HWIO` FLUX.1 VAE weights (dead `logvar` `16..31` pruned, fused mid-block QKV).
 - **Region 3 (`50` independent `16 KiB`-aligned DiT block slabs):** Each block's fused `[7680, 2560]` QKV, `attn_out`, `ff_in`, `ff_out` (`K` innermost, `transpose_right = true`) + FP32 fine/SmoothQuant scales (with `INT4` data planes aligned to `16 KiB` for zero-copy `bytesNoCopy` at `offset = 0`). Enables either 1 whole-file `mmap` → `makeBuffer(bytesNoCopy:)` OR a 4-block sliding `MTLResidencySet` + `madvise` emergency mode (`< 1.6 GiB` wired/dirty) if `os_proc_available_memory() < 3.5 GiB` on iPhone.
 
-### 5.2 Canonical Memory Budgets & Measured Apple M6 Baselines
+### 5.2 Canonical Memory Budgets & Measured Real-Silicon Baselines
 
-See [`benchmarks/HISTORY.md`](../benchmarks/HISTORY.md) for full real-silicon receipts (`Apple M6 16 GB`, `macOS 27.2.1`, `Xcode 27.2`):
+See [`benchmarks/HISTORY.md`](../benchmarks/HISTORY.md) for full real-silicon receipts (`Apple M6 16 GB` & `iPhone 17 Pro 12 GB`):
 
-| Tier (`UPCM` v1) | Weights (`mmap`) | Activation Heap | 8K Ring + Overhead | **Peak App RAM (8K)** | **Measured Apple M6 `1024²` Tile (Mean)** | E2E PSNR / SSIM vs. BF16 |
-|---|---:|---:|---:|---:|---:|---:|
-| **`kandinsky-sr2-compact`** (Hybrid Attn W8A8 + Bulk FFN FWHT-128 W4A8) | `2.84 GiB` (`3.05 GB`) | `512 MiB` (Strip) | `480 MiB` | **`3.82 GiB`** | **`5.66 s`** (`5,664.66 ms` · `9.94 TFLOPS`) | `36.13 dB` · `0.97371` |
-| **`kandinsky-sr2-studio`** (All 50 Blocks SmoothQuant W8A8) | `3.91 GiB` (`4.20 GB`) | `768 MiB` (Full) | `480 MiB` | **`5.12 GiB`** | **`5.60 s`** (`5,603.38 ms` · `10.04 TFLOPS`) | `44.08 dB` · `0.99449` |
-| **`kandinsky-sr2-reference`** (Lossless Pre-Baked BF16) | `7.57 GiB` (`8.13 GB`) | `768 MiB` (Full) | `480 MiB` | **`8.81 GiB`** | **`8.30 s`** (`8,303.55 ms` · `6.78 TFLOPS`) | `48.42 dB` · `0.99704` |
+| Tier (`UPCM` v1) | Weights (`mmap`) | Activation Heap | Peak Footprint | **Measured `1024²` Tile (Mean / Best)** | E2E PSNR / MS-SSIM vs. BF16 |
+|---|---:|---:|---:|---:|---:|
+| **`kandinsky-sr2-studio`** *(iPhone 17 Pro 12 GB, Default)* | `3.91 GiB` (`4.20 GB`, clean mmap) | `512 MiB` (Strip) | **`613.7 MiB`** dirty (`5.40 GiB` free) | **`11.52 s`** / **`10.89 s`** (`4.89 TFLOPS`) | **`43.98 dB`** · `0.99728` (`0.569` ΔE₀₀) |
+| **`kandinsky-sr2-studio`** *(Mac M6 16 GB, Default)* | `3.91 GiB` (`4.20 GB`) | `768 MiB` (Full) | **`5.12 GiB`** working set (`0.85 GiB` RSS) | **`4.71 s`** / **`4.53 s`** (`11.94 TFLOPS`) | **`43.90 dB`** · `0.99732` (`0.566` ΔE₀₀) |
+| **`kandinsky-sr2-reference`** *(Mac M6 16 GB, Optional)* | `7.57 GiB` (`8.13 GB`) | `768 MiB` (Full) | **`8.81 GiB`** working set | **`7.20 s`** / **`6.81 s`** (`7.81 TFLOPS`) | **`48.15 dB`** · `0.99857` (`0.424` ΔE₀₀) |
 
 ---
 

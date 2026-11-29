@@ -35,7 +35,7 @@ constexpr float kVAEScalingFactor = 0.3611f;
 // Mirror MSL structs in UpcelloDiTKernels.metal
 struct K1Params {
     uint32_t dim;
-    uint32_t mode; // 0=BF16, 1=SmoothQuant i8, 2=FWHT-128 i8
+    uint32_t mode; // 0=BF16, 1=SmoothQuant i8
 };
 
 struct K2Params {
@@ -149,14 +149,12 @@ struct TilingFinalizeParams {
 // Fixed 256-byte slots inside `engine->bufParams` (DiT)
 constexpr uint64_t kSlotK1_BF16       = 0 * 256;
 constexpr uint64_t kSlotK1_SQ_2560    = 1 * 256;
-constexpr uint64_t kSlotK1_FWHT_2560  = 2 * 256;
-constexpr uint64_t kSlotK1_SQ_10240   = 3 * 256;
-constexpr uint64_t kSlotK1_FWHT_10240 = 4 * 256;
-constexpr uint64_t kSlotK2_QKV        = 5 * 256;
-constexpr uint64_t kSlotK2_AttnOut    = 6 * 256;
-constexpr uint64_t kSlotK2_FFIn       = 7 * 256;
-constexpr uint64_t kSlotK2_FFOut      = 8 * 256;
-constexpr uint64_t kSlotK5b_Flow      = 9 * 256;
+constexpr uint64_t kSlotK1_SQ_10240   = 2 * 256;
+constexpr uint64_t kSlotK2_QKV        = 3 * 256;
+constexpr uint64_t kSlotK2_AttnOut    = 4 * 256;
+constexpr uint64_t kSlotK2_FFIn       = 5 * 256;
+constexpr uint64_t kSlotK2_FFOut      = 6 * 256;
+constexpr uint64_t kSlotK5b_Flow      = 7 * 256;
 
 inline NSUInteger alignUp(NSUInteger v, NSUInteger a) {
     NSUInteger r = v % a;
@@ -369,7 +367,7 @@ struct UpcelloMetal4EngineOpaque {
     NSMutableArray<id<MTLAllocation>> *weightAllocations = nil;
     id<MTLResidencySet> weightResidencySet = nil;
 
-    // Unified Private Placement Activation Heap (512 MiB Compact / 768 MiB Studio & Reference)
+    // Unified Private Placement Activation Heap (512 MiB strip on 12 GB iOS / 768 MiB full-res on 16 GB+)
     uint64_t heapSizeBytes = 0;
     id<MTLHeap> activationHeap = nil;
     id<MTLResidencySet> arenaResidencySet = nil;
@@ -456,7 +454,6 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLComputePipelineState> psoAdaLNQuant = nil;
     id<MTLComputePipelineState> psoQuantTokens = nil;
     id<MTLComputePipelineState> psoMatmulW8A8 = nil;
-    id<MTLComputePipelineState> psoMatmulW4A8 = nil;
     id<MTLComputePipelineState> psoMatmulBF16 = nil;
     id<MTLComputePipelineState> psoQKRopeSplit = nil;
     id<MTLComputePipelineState> psoFlashAttnD128 = nil;

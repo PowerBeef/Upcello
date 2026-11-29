@@ -280,7 +280,6 @@ final class StudioStore {
     var estimatedSecondsPerTile: Double {
         switch selectedTierID {
         case ComputeTier.reference.rawValue: 7.2
-        case ComputeTier.compact.rawValue: 5.0
         default: 4.7
         }
     }
@@ -419,7 +418,6 @@ final class StudioStore {
 
     private static func catalogTierID(for numericTierID: UInt32, fallback: String) -> String {
         switch numericTierID {
-        case 1: return ComputeTier.compact.rawValue
         case 2: return ComputeTier.studio.rawValue
         case 3: return ComputeTier.reference.rawValue
         default: return fallback
@@ -585,7 +583,7 @@ final class StudioStore {
         let inputPath = sourceURL?.path ?? sourceFilename
         let chosenScale = scale
         let chosenCreativity = creativity
-        let force512 = (resolved.entry.id == ComputeTier.compact.rawValue)
+        let force512 = false
 
         // Release any previous 8K in-memory RGB buffer before allocating the next upscale output!
         lastInMemoryResult = nil
@@ -681,7 +679,7 @@ final class StudioStore {
         let inputPath = sourceURL?.path ?? sourceFilename
         let chosenScale = scale
         let chosenCreativity = creativity
-        let force512 = (resolved.entry.id == ComputeTier.compact.rawValue)
+        let force512 = false
 
         let jobID = UUID()
         activeJobID = jobID
@@ -1162,7 +1160,7 @@ final class StudioStore {
             format: batchFormatOverride,
             bitDepth: nil,
             metadataPolicy: activeMetadataPolicy,
-            forceStrip512MiB: resolved.entry.id == ComputeTier.compact.rawValue
+            forceStrip512MiB: false
         )
         let inputs = batchInputs
         let fallbackTier = resolved.entry.id
@@ -1294,7 +1292,7 @@ final class StudioStore {
                         creativity: self.creativity,
                         format: self.batchFormatOverride,
                         metadataPolicy: self.activeMetadataPolicy,
-                        forceStrip512MiB: resolved.entry.id == ComputeTier.compact.rawValue
+                        forceStrip512MiB: false
                     )
                     let fallbackTier = resolved.entry.id
                     let gps = self.stripGPS

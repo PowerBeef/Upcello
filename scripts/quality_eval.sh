@@ -29,7 +29,7 @@ case "$MODE" in
         "$PYTHON_BIN" tools/quality-harness/upcello_quality_eval.py audit-tiers \
             --cli "$CLI_BIN" \
             --models-dir Models/packed \
-            --tiers compact,studio,reference \
+            --tiers studio,reference \
             --bicubic-f32 golden-dumps/golden_bicubic.f32 \
             --bicubic-in golden-dumps/e2e_bicubic_in.png \
             --golden-ref golden-dumps/e2e_pytorch_golden.png \
@@ -45,7 +45,7 @@ case "$MODE" in
         "$PYTHON_BIN" tools/quality-harness/upcello_quality_eval.py audit-tiers \
             --cli "$CLI_BIN" \
             --models-dir Models/packed \
-            --tiers compact,studio,reference \
+            --tiers studio,reference \
             --input-image "$INPUT_IMG" \
             --scale "$SCALE" \
             --creativity "$CREATIVITY" \

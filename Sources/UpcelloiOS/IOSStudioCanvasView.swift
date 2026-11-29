@@ -143,7 +143,7 @@ struct IOSStudioCanvasView: View {
                     Button {
                         store.showOnboardingSheet = true
                     } label: {
-                        Label("Download AI Model (3.05 GB+)", systemImage: "arrow.down.circle")
+                        Label("Download Studio Model (4.20 GB)", systemImage: "arrow.down.circle")
                             .font(.subheadline.weight(.semibold))
                             .frame(minHeight: 46)
                             .padding(.horizontal, 18)

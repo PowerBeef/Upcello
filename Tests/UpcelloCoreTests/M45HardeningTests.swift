@@ -550,7 +550,7 @@ struct M45HardeningTests {
         let mockConfig = URLSessionConfiguration.ephemeral
         mockConfig.protocolClasses = [MockModelURLProtocol.self]
 
-        let entry = ModelCatalog.entry(for: .compact)
+        let entry = ModelCatalog.entry(for: .studio)
         let partialURL = tmpModels.appendingPathComponent("\(entry.filename).partial")
         try FileManager.default.createDirectory(at: tmpModels, withIntermediateDirectories: true)
         try Data(repeating: 0x11, count: 1024).write(to: partialURL)
@@ -568,7 +568,7 @@ struct M45HardeningTests {
         async let r1: Result<URL, Error> = {
             do {
                 return .success(try await store.installModel(
-                    id: "compact",
+                    id: "studio",
                     allowExpensiveNetwork: true,
                     isExpensiveNetwork: false,
                     isConstrainedNetwork: false
@@ -580,7 +580,7 @@ struct M45HardeningTests {
         async let r2: Result<URL, Error> = {
             do {
                 return .success(try await store.installModel(
-                    id: "compact",
+                    id: "studio",
                     allowExpensiveNetwork: true,
                     isExpensiveNetwork: false,
                     isConstrainedNetwork: false
@@ -591,7 +591,7 @@ struct M45HardeningTests {
         }()
 
         let (res1, res2) = await (r1, r2)
-        // Both fail with sizeMismatch (4096 vs 3.05 GB catalog size) AFTER recovering from HTTP 416 via 1 retry!
+        // Both fail with sizeMismatch (4096 vs 4.20 GB catalog size) AFTER recovering from HTTP 416 via 1 retry!
         var sawSizeMismatch1 = false
         var sawSizeMismatch2 = false
         if case .failure(ModelStoreError.sizeMismatch(_, let actual)) = res1 {

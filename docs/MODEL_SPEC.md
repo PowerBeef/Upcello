@@ -13,9 +13,8 @@
 
 1. **Offline AdaLN Pre-Baking Saves `2.29 GB` & `596M` Params with `0.000000` Error:**
    The raw HF transformer checkpoint is **4,529,059,392 params (`10.250 GB`)**, of which **596,044,288 params (`2.384 GB`)** are FP32 AdaLN modulation layers (including `196.99M` params / `788 MB` of *dead* cross-attention modulation weights). Because the model strictly accepts **26 fixed `baked_timesteps`** (`×1`, `×2`, `×4`), pre-evaluating all 50 `visual_modulation` layers + `out_layer.modulation` + `xattn_bias_table` offline collapses `2.384 GB` into a **`93.72 MB` (`89.38 MiB`) FP32 lookup table** (`50 × [26, 7, 2560]` + `[26, 2, 2560]`), cutting active visual DiT weights to **3.933B BF16 params**:
-   - **Reference BF16 (Pre-baked, Lossless):** **`8.13 GB`** (`7.57 GiB`, down from `10.42 GB`)
-   - **Studio W8A8 (`int8` per-channel, SmoothQuant):** **`4.20 GB`** (`3.91 GiB`)
-   - **Compact Hybrid (All 50 Attn + Boundary FFNs `0..2, 47..49` W8A8; Bulk FFNs `3..46` FWHT-128 Clip-W4A8):** **`3.05 GB`** (`2.84 GiB`)
+   - **Studio W8A8 (`int8` per-channel, SmoothQuant, Universal Default):** **`4.20 GB`** (`3.91 GiB`)
+   - **Reference BF16 (Pre-baked, Lossless, Optional):** **`8.13 GB`** (`7.57 GiB`, down from `10.42 GB`)
 2. **True One-Step Rectified Flow Update (No CFG, No Noise):**
    Each tile executes **1** VAE Encode → **1** 50-block DiT forward pass → `z_hr = z_lq - t · v_θ(z_lq, t)` → **1** VAE Decode. `upscale_factor` (`2` vs `4`) never enters the DiT; it selects input crop (`512` vs `256` px before bicubic resize to `1024²`) and timestep `t`.
 3. **Zero-Text Cross-Attention Is a Single FP32 Vector Addition per Block:**
@@ -151,5 +150,4 @@
 
 - **Tier 0 (MUST STAY FP32 — `68.49 MB`):** Pre-baked `block_cond_table[50]`, `out_cond_table`, LayerNorm & QK-RMSNorm reductions, RoPE cos/sin & rotation, SDPA softmax accumulation, residual additions, flow update, Hann ring accumulator.
 - **Tier 1 (MUST STAY BF16 — `169.21 MB`):** `visual_embeddings.in_layer`, `out_layer.out_layer`, all attention biases, `query_norm`/`key_norm` scales, entire FLUX.1 VAE Encoder & Decoder.
-- **Tier 2 (Boundary High Sensitivity — `W8A8`):** Early blocks `0..2` and final blocks `47..49` (keeps 1-step sharpness & velocity field fidelity on mobile for only `+221 MB` over uniform 4-bit).
-- **Tier 3 (Bulk DiT Linear Projections — `3.46B` params in blocks `3..46`):** `W8A8` (`int8 × int8 → int32`, SmoothQuant) on Desktop (`Studio`, `4.18 GB`); Dual-Scale `W4A16-BF16` (`bfloat × int4b_format(UE8M0 blk-32) → float` + FP32 ch-scale) on Mobile (`Compact`, `2.56 GB`).
+- **Tier 2 (All 50 DiT Linear Projections — `3.93B` params):** SmoothQuant unscaled `W8A8` (`int8 × int8 → int32` with FP32 per-token × per-channel dequantization) for the universal default **`Studio` (`4.20 GB`)** tier (`43.90 - 43.98 dB` PSNR, `0.57` ΔE₀₀ across macOS and iOS); lossless `BF16` for the optional **`Reference` (`8.13 GB`)** tier (`48.15 dB` PSNR).

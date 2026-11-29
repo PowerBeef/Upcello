@@ -718,7 +718,8 @@ public actor UpcelloInferenceEngine {
         onTileBoundary: (@Sendable (TileBoundarySnapshot) -> TileBoundaryAction)? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) throws -> (loadStats: EngineLoadStats, upscaled: ImageUpscaleOutput, outputAlpha: [Float]?, outputGainMap: (plane: [Float], width: Int, height: Int)?) {
-        let loadStats = try loadModel(at: modelURL, activationHeapMiB: activationHeapMiB)
+        let effectiveHeapMiB: UInt64 = (activationHeapMiB > 0) ? activationHeapMiB : (forceStrip512MiB ? 512 : 0)
+        let loadStats = try loadModel(at: modelURL, activationHeapMiB: effectiveHeapMiB)
 
         let workingRGB: [Float]
         let workingAlpha: [Float]?
@@ -1014,10 +1015,8 @@ public actor UpcelloInferenceEngine {
         ("dit.attn_out_quant",     "DiT",     nil),
         ("dit.attn_out_linear",    "DiT",     53.687),
         ("dit.ff_in_w8_bf16",      "DiT",     214.748),
-        ("dit.ff_in_w4",           "DiT",     214.748),
         ("dit.ff_out_quant",       "DiT",     nil),
         ("dit.ff_out_w8_bf16",     "DiT",     214.748),
-        ("dit.ff_out_w4",          "DiT",     214.748),
         ("dit.final_out",          "DiT",     0.0042),
         ("vae_enc.io_rgb",         "VAE Enc", nil),
         ("vae_enc.conv3x3",        "VAE Enc", nil),

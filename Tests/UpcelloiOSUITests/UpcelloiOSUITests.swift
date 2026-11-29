@@ -89,8 +89,8 @@ final class UpcelloiOSUITests: XCTestCase {
         XCTAssertTrue(modelsMenuItem.waitForExistence(timeout: 6), "Models & Storage menu item must exist")
         modelsMenuItem.tap()
 
-        let compactCard = app.descendants(matching: .any)["ios_onboarding_card_kandinsky-sr2-compact"].firstMatch
-        XCTAssertTrue(compactCard.waitForExistence(timeout: 8), "Compact model card must appear in onboarding sheet")
+        let studioCard = app.descendants(matching: .any)["ios_onboarding_card_kandinsky-sr2-studio"].firstMatch
+        XCTAssertTrue(studioCard.waitForExistence(timeout: 8), "Studio model card must appear in onboarding sheet")
         XCTAssertTrue(
             app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "SHA-256")).firstMatch.exists,
             "Onboarding must disclose static SHA-256 weight verification"

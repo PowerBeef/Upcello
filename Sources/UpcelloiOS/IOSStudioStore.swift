@@ -134,7 +134,7 @@ final class IOSStudioStore {
     // MARK: - Controls (UserDefaults-backed)
     var scale: UpscaleFactor = .x4
     var creativity: CreativityLevel = .balanced
-    var selectedTierID: String = "kandinsky-sr2-compact" {
+    var selectedTierID: String = ComputeTier.studio.rawValue {
         didSet {
             if !isRestoringPrefs {
                 UserDefaults.standard.set(selectedTierID, forKey: PrefKeys.selectedTierID)
@@ -279,17 +279,16 @@ final class IOSStudioStore {
     }
 
     var shouldUseStrip512MiB: Bool {
-        // Strict 512 MiB unified heap discipline on 12 GB iPhones/iPads and whenever Compact tier is selected
-        engineStore.hardwareProfile.physicalMemoryBytes < 16 * 1_073_741_824
-            || selectedTierID == ComputeTier.compact.rawValue
+        // Bit-exact 512 MiB strip-tiled activation heap on 12 GB iPhones/iPads (613.7 MiB dirty RAM on A19 Pro)
+        engineStore.hardwareProfile.prefersStrip512MiB(isMacOS: false)
     }
 
     var estimatedSecondsPerTile: Double {
         let is16GBOrMore = engineStore.hardwareProfile.physicalMemoryBytes >= 16 * 1_073_741_824
         if is16GBOrMore {
-            return selectedTierID == ComputeTier.reference.rawValue ? 8.0 : 5.2
+            return selectedTierID == ComputeTier.reference.rawValue ? 7.2 : 4.7
         }
-        return 9.5
+        return 11.5
     }
 
     var hasAnyInstalledModel: Bool {
@@ -311,7 +310,7 @@ final class IOSStudioStore {
         if case .supported(let defaultTier) = engineStore.eligibility {
             return defaultTier
         }
-        return ComputeTier.compact.rawValue
+        return ComputeTier.studio.rawValue
     }
 
     var formattedDeviceGPUName: String {
@@ -707,7 +706,7 @@ final class IOSStudioStore {
         totalTiles = plan.totalTiles
         activeTileMs = nil
 
-        let strip512 = shouldUseStrip512MiB || tierID == ComputeTier.compact.rawValue
+        let strip512 = shouldUseStrip512MiB
         let jobID = manifest?.jobID ?? UUID()
         let displayName = sourceFilename.isEmpty ? srcURL.lastPathComponent : sourceFilename
         let outDims = "\(plan.outputSize.width)×\(plan.outputSize.height)"

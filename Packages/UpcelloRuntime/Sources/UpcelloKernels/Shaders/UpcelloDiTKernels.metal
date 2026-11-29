@@ -24,32 +24,6 @@ static inline float dit_exact_gelu(float x) {
     return 0.5f * x * (1.0f + dit_exact_erf(x * 0.7071067811865475244f));
 }
 
-// Zero-threadgroup-memory, 100% bit-exact normalized 128-point Walsh-Hadamard Transform.
-// Each 32-lane SIMD group owns 128 elements: lane `l` holds indices `l, l+32, l+64, l+96`.
-// Matches Python `fwht_block(x, block_size=128)` exactly!
-static inline void simd_fwht_128(thread float v[4], uint lane) {
-    #pragma clang loop unroll(full)
-    for (uint s = 1; s <= 16; s <<= 1) {
-        bool upper = ((lane & s) != 0u);
-        #pragma clang loop unroll(full)
-        for (uint j = 0; j < 4; ++j) {
-            float peer = simd_shuffle_xor(v[j], ushort(s));
-            v[j] = upper ? (peer - v[j]) : (v[j] + peer);
-        }
-    }
-    // Stride 32: pairs (0,1) and (2,3)
-    float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-    v[0] = a0 + a1; v[1] = a0 - a1;
-    v[2] = a2 + a3; v[3] = a2 - a3;
-    // Stride 64: pairs (0,2) and (1,3)
-    float b0 = v[0], b1 = v[1], b2 = v[2], b3 = v[3];
-    constexpr float kInvSqrt128 = 0.08838834764831845f;
-    v[0] = (b0 + b2) * kInvSqrt128;
-    v[2] = (b0 - b2) * kInvSqrt128;
-    v[1] = (b1 + b3) * kInvSqrt128;
-    v[3] = (b1 - b3) * kInvSqrt128;
-}
-
 // ============================================================================
 // K5a: Asymmetric Patchify (pT=1, pH=2, pW=2, C=16) + visual_embeddings.in_layer
 // ============================================================================
@@ -90,15 +64,14 @@ kernel void dit_patchify_in_layer(
 
 // ============================================================================
 // K1: Fused FP32 LayerNorm(eps=1e-5, no affine) + Pre-Baked AdaLN
-//     + Optional SmoothQuant W8A8 OR FWHT-128 W4A8 Dynamic Per-Token Quantizer
+//     + Optional SmoothQuant W8A8 Dynamic Per-Token Quantizer
 // ============================================================================
 // mode == 0: BF16 output only (Reference tier -> out_bf16)
-// mode == 1: SmoothQuant dynamic per-token int8 (out_i8 + act_scale[s])
-// mode == 2: FWHT-128 rotated dynamic per-token int8 (out_i8 + act_scale[s])
+// mode == 1: SmoothQuant dynamic per-token int8 (Studio tier -> out_i8 + act_scale[s])
 // Grid: threadgroups = (4096, 1, 1), threadsPerThreadgroup = (256, 1, 1) (8 SIMD groups)
 struct K1Params {
     uint32_t dim;   // 2560
-    uint32_t mode;  // 0=BF16, 1=SmoothQuant i8, 2=FWHT-128 i8
+    uint32_t mode;  // 0=BF16, 1=SmoothQuant i8
 };
 
 kernel void dit_adaln_quant(
@@ -107,8 +80,8 @@ kernel void dit_adaln_quant(
     device const float*  scale1_vec   [[buffer(2)]], // [2560] FP32 (scale + 1.0 pre-baked!)
     device const float*  smooth_scale [[buffer(3)]], // [2560] FP32 (used when mode == 1)
     device bfloat*       out_bf16     [[buffer(4)]], // [4096, 2560] BF16 (mode == 0)
-    device int8_t*       out_i8       [[buffer(5)]], // [4096, 2560] int8 (mode == 1 or 2)
-    device float*        act_scale    [[buffer(6)]], // [4096] FP32 (mode == 1 or 2)
+    device int8_t*       out_i8       [[buffer(5)]], // [4096, 2560] int8 (mode == 1)
+    device float*        act_scale    [[buffer(6)]], // [4096] FP32 (mode == 1)
     constant K1Params&   params       [[buffer(7)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]],
@@ -167,62 +140,14 @@ kernel void dit_adaln_quant(
         return;
     }
 
-    if (params.mode == 1u) {
-        // SmoothQuant W8A8 dynamic per-token quantization
-        float local_max = 0.0f;
-        for (uint d = tid; d < 2560u; d += 256u) {
-            float normed = (tg_scratch[d] - mean) * inv_std;
-            float h_bf = float(bfloat(normed * scale1_vec[d] + shift_vec[d]));
-            float v_s = h_bf / smooth_scale[d];
-            tg_scratch[d] = v_s;
-            local_max = max(local_max, fabs(v_s));
-        }
-        local_max = simd_max(local_max);
-        if (lane == 0u) sg_max[sg] = local_max;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (sg == 0u) {
-            float m = (lane < 8u) ? sg_max[lane] : 0.0f;
-            float row_max = simd_max(m);
-            if (lane == 0u) {
-                float sc = max(row_max, 1e-8f) / 127.0f;
-                sg_max[0] = sc;
-                act_scale[s] = sc;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv_sc = 1.0f / sg_max[0];
-        device int8_t* qRow = out_i8 + s * 2560u;
-        for (uint d = tid; d < 2560u; d += 256u) {
-            float qf = clamp(rint(tg_scratch[d] * inv_sc), -127.0f, 127.0f);
-            qRow[d] = int8_t(qf);
-        }
-        return;
-    }
-
-    // mode == 2: FWHT-128 rotated dynamic per-token int8 quantization
-    // First apply AdaLN in TG scratch (2560 = 20 blocks of 128)
+    // mode == 1: SmoothQuant W8A8 dynamic per-token quantization
+    float local_max = 0.0f;
     for (uint d = tid; d < 2560u; d += 256u) {
         float normed = (tg_scratch[d] - mean) * inv_std;
-        tg_scratch[d] = float(bfloat(normed * scale1_vec[d] + shift_vec[d]));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // 8 SIMD groups iterate across 20 blocks of 128 elements
-    float local_max = 0.0f;
-    for (uint blk = sg; blk < 20u; blk += 8u) {
-        uint base = blk * 128u;
-        float v[4];
-        v[0] = tg_scratch[base + lane];
-        v[1] = tg_scratch[base + lane + 32u];
-        v[2] = tg_scratch[base + lane + 64u];
-        v[3] = tg_scratch[base + lane + 96u];
-        simd_fwht_128(v, lane);
-        tg_scratch[base + lane]       = v[0];
-        tg_scratch[base + lane + 32u] = v[1];
-        tg_scratch[base + lane + 64u] = v[2];
-        tg_scratch[base + lane + 96u] = v[3];
-        local_max = max(local_max, max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3]))));
+        float h_bf = float(bfloat(normed * scale1_vec[d] + shift_vec[d]));
+        float v_s = h_bf / smooth_scale[d];
+        tg_scratch[d] = v_s;
+        local_max = max(local_max, fabs(v_s));
     }
     local_max = simd_max(local_max);
     if (lane == 0u) sg_max[sg] = local_max;
@@ -247,16 +172,16 @@ kernel void dit_adaln_quant(
 }
 
 // ============================================================================
-// K1b: Standalone Per-Token Dynamic Quantizer (SmoothQuant W8A8 OR FWHT-128 W4A8)
+// K1b: Standalone Per-Token Dynamic Quantizer (SmoothQuant W8A8)
 //      Used before `attn.out` (K=2560) and `ff.out` (K=10240)
 // ============================================================================
 // Grid: threadgroups = (4096, 1, 1), threadsPerThreadgroup = (256, 1, 1)
 kernel void dit_quantize_tokens(
     device const bfloat* in_bf16      [[buffer(0)]], // [4096, K] BF16
-    device const float*  smooth_scale [[buffer(1)]], // [K] FP32 (mode == 1)
+    device const float*  smooth_scale [[buffer(1)]], // [K] FP32
     device int8_t*       out_i8       [[buffer(2)]], // [4096, K] int8
     device float*        act_scale    [[buffer(3)]], // [4096] FP32
-    constant K1Params&   params       [[buffer(4)]], // dim = 2560 or 10240; mode = 1 (SmoothQuant) or 2 (FWHT-128)
+    constant K1Params&   params       [[buffer(4)]], // dim = 2560 or 10240; mode = 1 (SmoothQuant)
     uint tgid [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
@@ -268,47 +193,11 @@ kernel void dit_quantize_tokens(
     device const bfloat* inRow = in_bf16 + s * K;
     device int8_t* outRow = out_i8 + s * K;
 
-    if (params.mode == 1u) {
-        // Pass 1: find absmax of x / smooth_scale
-        float local_max = 0.0f;
-        for (uint d = tid; d < K; d += 256u) {
-            float v = float(inRow[d]) / smooth_scale[d];
-            local_max = max(local_max, fabs(v));
-        }
-        local_max = simd_max(local_max);
-        if (lane == 0u) sg_max[sg] = local_max;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (sg == 0u) {
-            float m = (lane < 8u) ? sg_max[lane] : 0.0f;
-            float row_max = simd_max(m);
-            if (lane == 0u) {
-                float sc = max(row_max, 1e-8f) / 127.0f;
-                sg_max[0] = sc;
-                act_scale[s] = sc;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv_sc = 1.0f / sg_max[0];
-        for (uint d = tid; d < K; d += 256u) {
-            float v = float(inRow[d]) / smooth_scale[d];
-            outRow[d] = int8_t(clamp(rint(v * inv_sc), -127.0f, 127.0f));
-        }
-        return;
-    }
-
-    // mode == 2: Two-pass register-only FWHT-128 (zero large TG buffer even for K=10240!)
-    const uint numBlocks = K / 128u;
+    // Pass 1: find absmax of x / smooth_scale
     float local_max = 0.0f;
-    for (uint blk = sg; blk < numBlocks; blk += 8u) {
-        uint base = blk * 128u;
-        float v[4];
-        v[0] = float(inRow[base + lane]);
-        v[1] = float(inRow[base + lane + 32u]);
-        v[2] = float(inRow[base + lane + 64u]);
-        v[3] = float(inRow[base + lane + 96u]);
-        simd_fwht_128(v, lane);
-        local_max = max(local_max, max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3]))));
+    for (uint d = tid; d < K; d += 256u) {
+        float v = float(inRow[d]) / smooth_scale[d];
+        local_max = max(local_max, fabs(v));
     }
     local_max = simd_max(local_max);
     if (lane == 0u) sg_max[sg] = local_max;
@@ -325,28 +214,17 @@ kernel void dit_quantize_tokens(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv_sc = 1.0f / sg_max[0];
-
-    for (uint blk = sg; blk < numBlocks; blk += 8u) {
-        uint base = blk * 128u;
-        float v[4];
-        v[0] = float(inRow[base + lane]);
-        v[1] = float(inRow[base + lane + 32u]);
-        v[2] = float(inRow[base + lane + 64u]);
-        v[3] = float(inRow[base + lane + 96u]);
-        simd_fwht_128(v, lane);
-        outRow[base + lane]       = int8_t(clamp(rint(v[0] * inv_sc), -127.0f, 127.0f));
-        outRow[base + lane + 32u] = int8_t(clamp(rint(v[1] * inv_sc), -127.0f, 127.0f));
-        outRow[base + lane + 64u] = int8_t(clamp(rint(v[2] * inv_sc), -127.0f, 127.0f));
-        outRow[base + lane + 96u] = int8_t(clamp(rint(v[3] * inv_sc), -127.0f, 127.0f));
+    for (uint d = tid; d < K; d += 256u) {
+        float v = float(inRow[d]) / smooth_scale[d];
+        outRow[d] = int8_t(clamp(rint(v * inv_sc), -127.0f, 127.0f));
     }
 }
 
 // ============================================================================
 // K2: Fused Apple10 Neural Accelerator `matmul2d` Projections (4 Epilogues)
 //     Supports:
-//       - W8A8 (`int8_t x int8_t -> int32_t`, 20.6-24.8 TOPS)
-//       - W4A8 (`int8_t x int4b_format -> int32_t`, 25.7-26.0 TOPS)
-//       - BF16 (`bfloat x bfloat -> float`, 11.8 TFLOPS Reference lossless)
+//       - W8A8 (`int8_t x int8_t -> int32_t`, Studio SmoothQuant)
+//       - BF16 (`bfloat x bfloat -> float`, Reference lossless)
 // ============================================================================
 // Epilogue modes (`epilogueMode`):
 //   0 = Bias + Store BF16 (`QKV` -> [4096, 7680], or `out_layer`)
@@ -410,42 +288,6 @@ kernel void dit_matmul_w8a8(
 
     auto tA = A_i8.slice<dynamic_extent, 64>(0, static_cast<int32_t>(tgid.y * 64u));
     auto tB = B_i8.slice<dynamic_extent, 64>(0, static_cast<int32_t>(tgid.x * 64u));
-
-    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
-    op.run(tA, tB, cT);
-
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            uint32_t n = tgid.x * 64u + uint32_t(idx[0]);
-            uint32_t m = tgid.y * 64u + uint32_t(idx[1]);
-            float v = float(cT[i]) * actScale[m] * chScale[n];
-            apply_k2_epilogue(v, m, n, params.epilogueMode, params.hasBias, bias, gate, xattnBias, C_raw, params.N);
-        }
-    }
-}
-
-kernel void dit_matmul_w4a8(
-    tensor<device int8_t,       dextents<int32_t, 2>> A_i8      [[buffer(0)]], // [K, M=4096] (FWHT-128 rotated)
-    tensor<device int4b_format, dextents<int32_t, 2>> B_i4      [[buffer(1)]], // [K, N], transpose_right=true
-    device bfloat*                                    C_raw     [[buffer(2)]], // [M, N] BF16
-    device const float*                               actScale  [[buffer(3)]], // [M] FP32
-    device const float*                               chScale   [[buffer(4)]], // [N] FP32
-    device const bfloat*                              bias      [[buffer(5)]], // [N] BF16 (optional)
-    device const float*                               gate      [[buffer(6)]], // [N] FP32 (mode 2/3)
-    device const float*                               xattnBias [[buffer(7)]], // [N] FP32 (mode 2)
-    constant K2Params&                                params    [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]])
-{
-    constexpr auto desc = matmul2d_descriptor(
-        64, 64, static_cast<int>(dynamic_extent),
-        false, true, false, matmul2d_descriptor::mode::multiply
-    );
-    matmul2d<desc, execution_simdgroups<4>> op; // requiredThreadsPerThreadgroup = (128, 1, 1)
-
-    auto tA = A_i8.slice<dynamic_extent, 64>(0, static_cast<int32_t>(tgid.y * 64u));
-    auto tB = B_i4.slice<dynamic_extent, 64>(0, static_cast<int32_t>(tgid.x * 64u));
 
     auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
     op.run(tA, tB, cT);

@@ -18,7 +18,8 @@ struct UpcelloRuntimeTests {
         )
         #expect(a19Pro.meetsFloor(isMacOS: false))
         #expect(!a19Pro.meetsFloor(isMacOS: true))
-        #expect(a19Pro.defaultTier(isMacOS: false) == .compact)
+        #expect(a19Pro.defaultTier(isMacOS: false) == .studio)
+        #expect(a19Pro.prefersStrip512MiB(isMacOS: false))
 
         let m4Apple9 = HardwareProfile(
             hasDefaultDevice: true,

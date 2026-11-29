@@ -82,7 +82,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             XCTFail("Expected .supported eligibility on physical Apple10 iPhone, got \(eligibility)")
             return
         }
-        XCTAssertEqual(defaultTier, ComputeTier.compact.rawValue)
+        XCTAssertEqual(defaultTier, ComputeTier.studio.rawValue)
 
         // Verify increased-memory-limit entitlement grants generous process headroom (>= 3.5 GiB)
         let availGiB = Double(hw.availableProcMemoryBytes) / 1_073_741_824.0
@@ -133,11 +133,11 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             let appGroupProvisioned: Bool
             let appGroupPath: String?
             let modelsDirectoryPath: String
-            let compactModelInstalled: Bool
+            let studioModelInstalled: Bool
             let smoke: Metal4SmokeResult
         }
 
-        let compactInstalled = (try? await ModelStore.shared.resolveModelURL(specifier: ComputeTier.compact.rawValue)) != nil
+        let studioInstalled = (try? await ModelStore.shared.resolveModelURL(specifier: ComputeTier.studio.rawValue)) != nil
         let report = HardwareSmokeReport(
             timestampISO8601: ISO8601DateFormatter().string(from: Date()),
             deviceName: hw.deviceName,
@@ -152,28 +152,28 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             appGroupProvisioned: groupContainer != nil,
             appGroupPath: groupContainer?.path,
             modelsDirectoryPath: ModelStore.defaultModelsDirectory().path,
-            compactModelInstalled: compactInstalled,
+            studioModelInstalled: studioInstalled,
             smoke: smoke
         )
         try writeJSONArtifact(report, filename: "ios_hardware_smoke_report.json")
         #endif
     }
 
-    // MARK: - 2. Oracle 1024^2 Tile Benchmark + MTL4CounterHeap 27-Bucket Telemetry
+    // MARK: - 2. Studio Oracle 1024^2 Tile Benchmark (512 MiB Strip & 768 MiB Parity) + MTL4CounterHeap Telemetry
 
     func test02_OracleTileBenchmarkAndMTL4CounterHeapTelemetry() async throws {
         #if targetEnvironment(simulator)
         throw XCTSkip("Requires physical Apple10+ device.")
         #else
-        let modelURL = try await resolveCompactModelURL()
+        let modelURL = try await resolveStudioModelURL()
         let engine = UpcelloInferenceEngine()
         await engine.unloadModel()
 
-        // Measure first load + second warm MTL4Archive PSO hit
+        // Measure first load + second warm MTL4Archive PSO hit using the 512 MiB strip heap on 12 GB iOS
         let firstLoad = try await engine.loadModel(at: modelURL, activationHeapMiB: 512)
         await engine.unloadModel()
         let warmLoad = try await engine.loadModel(at: modelURL, activationHeapMiB: 512)
-        XCTAssertEqual(warmLoad.heapSizeBytes, 512 * 1_048_576, "iOS Compact must use 512 MiB activation heap")
+        XCTAssertEqual(warmLoad.heapSizeBytes, 512 * 1_048_576, "12 GB iOS Studio must use 512 MiB strip-tiled activation heap")
         XCTAssertTrue(warmLoad.psoArchiveHit, "Second load must hit MTL4Archive disk cache")
 
         await engine.setProfilingEnabled(true)
@@ -252,11 +252,11 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
 
         // Write exact float32 tensor and lossless 8-bit PNG for Mac quality harness comparison
         if let finalOut = lastOutput {
-            let f32OutURL = Self.outputsDirURL.appendingPathComponent("ios_compact_oracle_tile.f32")
+            let f32OutURL = Self.outputsDirURL.appendingPathComponent("ios_studio_oracle_tile.f32")
             try UpcelloTensorIO.writeFloat32File(finalOut.rgbNCHW, to: f32OutURL)
 
             let hwc = Self.nchwToHWC(finalOut.rgbNCHW, width: 1024, height: 1024)
-            let pngOutURL = Self.outputsDirURL.appendingPathComponent("ios_compact_oracle_tile.png")
+            let pngOutURL = Self.outputsDirURL.appendingPathComponent("ios_studio_oracle_tile.png")
             let meta = UpcelloSourceMetadata(
                 width: 1024,
                 height: 1024,
@@ -279,6 +279,25 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             )
         }
 
+        // Verify bit-exact equivalence between 512 MiB strip-tiled heap and 768 MiB full-res heap
+        var stripVsFullMaxAbsDiff: Float = 0
+        if let stripRGB = lastOutput?.rgbNCHW {
+            await engine.setProfilingEnabled(false)
+            await engine.unloadModel()
+            _ = try await engine.loadModel(at: modelURL, activationHeapMiB: 768)
+            let fullOut = try await engine.runFullTile(
+                rgbInNCHW: rgbInNCHW,
+                timestep: timestep,
+                bakedTimestepIndex: bakedIndex,
+                forceStrip512MiB: false
+            )
+            for i in 0..<min(stripRGB.count, fullOut.rgbNCHW.count) {
+                let d = abs(stripRGB[i] - fullOut.rgbNCHW[i])
+                if d > stripVsFullMaxAbsDiff { stripVsFullMaxAbsDiff = d }
+            }
+            XCTAssertEqual(stripVsFullMaxAbsDiff, 0.0, "Studio 512 MiB strip vs 768 MiB full-res must be bit-exact")
+        }
+
         let meanGpuMs = samples.map(\.totalGpuMs).reduce(0, +) / Double(samples.count)
         let bestGpuMs = samples.map(\.totalGpuMs).min() ?? 0
         let meanWallMs = samples.map(\.wallMs).reduce(0, +) / Double(samples.count)
@@ -296,6 +315,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             let bestTotalGpuMs: Double
             let meanWallMs: Double
             let maxPeakFootprintMiB: Double
+            let stripVsFullMaxAbsDiff: Float
             let runs: [TileRunSample]
             let lastKernelProfile: EngineKernelProfile?
         }
@@ -304,7 +324,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
         let report = OracleBenchmarkReport(
             timestampISO8601: ISO8601DateFormatter().string(from: Date()),
             deviceName: hw.deviceName,
-            modelTierID: ComputeTier.compact.rawValue,
+            modelTierID: ComputeTier.studio.rawValue,
             usedGoldenOracleInput: usedGoldenOracleInput,
             forceStrip512MiB: true,
             firstLoadStats: firstLoad,
@@ -313,6 +333,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             bestTotalGpuMs: bestGpuMs,
             meanWallMs: meanWallMs,
             maxPeakFootprintMiB: maxFootprintMiB,
+            stripVsFullMaxAbsDiff: stripVsFullMaxAbsDiff,
             runs: samples,
             lastKernelProfile: lastProfile
         )
@@ -328,11 +349,11 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
         #if targetEnvironment(simulator)
         throw XCTSkip("Requires physical Apple10+ device.")
         #else
-        let modelURL = try await resolveCompactModelURL()
+        let modelURL = try await resolveStudioModelURL()
         let inputURL = try resolveOrCreateMultiTileSamplePhoto()
 
-        let pngOutURL = Self.outputsDirURL.appendingPathComponent("ios_wildlife_x4_compact.png")
-        let heicOutURL = Self.outputsDirURL.appendingPathComponent("ios_wildlife_x4_compact.heic")
+        let pngOutURL = Self.outputsDirURL.appendingPathComponent("ios_wildlife_x4_studio.png")
+        let heicOutURL = Self.outputsDirURL.appendingPathComponent("ios_wildlife_x4_studio.heic")
 
         let strictPrivacyPolicy = MetadataExportPolicy(
             stripGPS: true,
@@ -351,7 +372,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             requestedFormat: .png,
             metadataPolicy: strictPrivacyPolicy,
             forceStrip512MiB: true,
-            modelTierID: ComputeTier.compact.rawValue
+            modelTierID: ComputeTier.studio.rawValue
         )
         XCTAssertEqual(pngSummary.totalTiles, 2, "384x256 at x4 must produce 2 tiles (1536x1024)")
         XCTAssertEqual(pngSummary.outputWidth, 1536)
@@ -369,7 +390,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             requestedFormat: .heic,
             metadataPolicy: strictPrivacyPolicy,
             forceStrip512MiB: true,
-            modelTierID: ComputeTier.compact.rawValue
+            modelTierID: ComputeTier.studio.rawValue
         )
         XCTAssertEqual(heicSummary.outputWidth, 1536)
         XCTAssertEqual(heicSummary.outputHeight, 1024)
@@ -404,7 +425,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
         let initialManifest = TileCheckpointManifest(
             inputPath: inputURL.path,
             inputFilename: inputURL.lastPathComponent,
-            modelTierID: ComputeTier.compact.rawValue,
+            modelTierID: ComputeTier.studio.rawValue,
             scale: 4,
             creativity: 4,
             inputWidth: decoded.width,
@@ -471,7 +492,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
         XCTAssertEqual(maxAbsDiff, 0.0, "iPhone 17 Pro multi-tile checkpoint resume must be 100% bit-exact (maxDiff=\(maxAbsDiff))")
 
         // Export resumed PNG for Mac-side diff confirmation
-        let resumedPngURL = Self.outputsDirURL.appendingPathComponent("ios_wildlife_x4_compact_resumed.png")
+        let resumedPngURL = Self.outputsDirURL.appendingPathComponent("ios_wildlife_x4_studio_resumed.png")
         try UpcelloImageIO.encode(
             rgbHWC: resumed.rgbHWC,
             width: resumed.outputWidth,
@@ -524,9 +545,9 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
         #if targetEnvironment(simulator)
         throw XCTSkip("Requires physical Apple10+ device.")
         #else
-        let modelURL = try await resolveCompactModelURL()
+        let modelURL = try await resolveStudioModelURL()
         let inputURL = try resolveOrCreate4KSoakInput()
-        let outURL = Self.outputsDirURL.appendingPathComponent("ios_4k_25tile_compact.png")
+        let outURL = Self.outputsDirURL.appendingPathComponent("ios_4k_25tile_studio.png")
 
         struct TileTelemetryPoint: Codable {
             let tileIndex: Int
@@ -553,7 +574,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             metadataPolicy: MetadataExportPolicy(stripGPS: true, includeIPTCDigitalSourceType: true, colorManagement: .wideGamutPreserve),
             forceStrip512MiB: true,
             checkpointStore: .shared,
-            modelTierID: ComputeTier.compact.rawValue,
+            modelTierID: ComputeTier.studio.rawValue,
             onTileProgress: { done, total, tileMs in
                 let hwNow = HardwareProfile.current()
                 let pt = TileTelemetryPoint(
@@ -663,14 +684,13 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func resolveCompactModelURL() async throws -> URL {
+    private func resolveStudioModelURL() async throws -> URL {
         _ = try await ModelStore.shared.ensureProtectedDirectory()
-        if let installed = try? await ModelStore.shared.resolveModelURL(specifier: ComputeTier.compact.rawValue) {
+        if let installed = try? await ModelStore.shared.resolveModelURL(specifier: ComputeTier.studio.rawValue) {
             return installed
         }
-        // If staged in app Documents by scripts/ios_device_verify.sh, move into ModelStore atomically
-        if let staged = Self.findStagedInput(named: "kandinsky-sr2-compact.upcello") {
-            let dest = ModelStore.defaultModelsDirectory().appendingPathComponent("kandinsky-sr2-compact.upcello")
+        if let staged = Self.findStagedInput(named: "kandinsky-sr2-studio.upcello") {
+            let dest = ModelStore.defaultModelsDirectory().appendingPathComponent("kandinsky-sr2-studio.upcello")
             if FileManager.default.fileExists(atPath: dest.path) {
                 try FileManager.default.removeItem(at: dest)
             }
@@ -678,7 +698,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             _ = try? StorageProtectionPolicy.excludeFromBackup(at: dest)
             return dest
         }
-        throw XCTSkip("kandinsky-sr2-compact.upcello is not installed in ModelStore or staged in Documents.")
+        throw XCTSkip("kandinsky-sr2-studio.upcello is not installed in ModelStore or staged in Documents.")
     }
 
     private func resolveOrCreateMultiTileSamplePhoto() throws -> URL {

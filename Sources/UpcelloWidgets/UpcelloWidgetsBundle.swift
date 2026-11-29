@@ -23,7 +23,7 @@ private struct UpcelloStatusProvider: TimelineProvider {
         UpcelloWidgetEntry(
             date: Date(),
             snapshot: UpcelloWidgetStatusSnapshot(
-                installedTierName: "Compact",
+                installedTierName: "Studio",
                 installedModelCount: 1,
                 lastFilename: "Portrait_4K.heic",
                 lastInputDimensions: "1024×1024",

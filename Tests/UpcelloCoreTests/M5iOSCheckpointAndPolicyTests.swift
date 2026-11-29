@@ -35,7 +35,7 @@ struct M5iOSCheckpointAndPolicyTests {
             jobID: jobID,
             inputPath: inputURL.path,
             inputFilename: "source_photo.png",
-            modelTierID: "kandinsky-sr2-compact",
+            modelTierID: "kandinsky-sr2-studio",
             scale: 4,
             creativity: 4,
             inputWidth: 4,
@@ -115,7 +115,7 @@ struct M5iOSCheckpointAndPolicyTests {
         let initial = TileCheckpointManifest(
             inputPath: srcURL.path,
             inputFilename: "photo.heic",
-            modelTierID: "kandinsky-sr2-compact",
+            modelTierID: "kandinsky-sr2-studio",
             scale: 4,
             creativity: 4,
             inputWidth: 256,
@@ -204,7 +204,7 @@ struct M5iOSCheckpointAndPolicyTests {
         // Widget snapshot round-trip
         let widgetDir = tmpRoot.appendingPathComponent("Widget", isDirectory: true)
         let snap = UpcelloWidgetStatusSnapshot(
-            installedTierName: "Compact",
+            installedTierName: "Studio",
             installedModelCount: 1,
             lastFilename: "sunset.heic",
             lastInputDimensions: "1024×768",
@@ -218,7 +218,7 @@ struct M5iOSCheckpointAndPolicyTests {
         )
         UpcelloWidgetStatusSnapshot.save(snap, root: widgetDir)
         let loaded = UpcelloWidgetStatusSnapshot.load(root: widgetDir)
-        #expect(loaded.installedTierName == "Compact")
+        #expect(loaded.installedTierName == "Studio")
         #expect(loaded.lastFilename == "sunset.heic")
         #expect(loaded.lastOutputDimensions == "4096×3072")
         #expect(loaded.resumableCheckpointCount == 1)
@@ -232,8 +232,8 @@ struct M5iOSCheckpointAndPolicyTests {
         guard ProcessInfo.processInfo.environment["UPCELLO_RUN_LIVE_CHECKPOINT_TEST"] == "1" else {
             return
         }
-        let compactURL = URL(fileURLWithPath: "/Users/patricedery/Coding projects/Upcello/Models/packed/kandinsky-sr2-compact.upcello")
-        guard FileManager.default.fileExists(atPath: compactURL.path) else {
+        let studioURL = URL(fileURLWithPath: "/Users/patricedery/Coding projects/Upcello/Models/packed/kandinsky-sr2-studio.upcello")
+        guard FileManager.default.fileExists(atPath: studioURL.path) else {
             return
         }
 
@@ -258,7 +258,7 @@ struct M5iOSCheckpointAndPolicyTests {
         try Data([0x89, 0x50, 0x4E, 0x47]).write(to: syntheticInputURL)
 
         let engine = UpcelloInferenceEngine()
-        _ = try await engine.loadModel(at: compactURL, activationHeapMiB: 512)
+        _ = try await engine.loadModel(at: studioURL, activationHeapMiB: 512)
 
         // 1. Uninterrupted baseline (2 tiles, 512 MiB strip-tiled iOS heap mode)
         let baseline = try await engine.upscaleRGBImage(
@@ -277,7 +277,7 @@ struct M5iOSCheckpointAndPolicyTests {
         let initialManifest = TileCheckpointManifest(
             inputPath: syntheticInputURL.path,
             inputFilename: "live_test.png",
-            modelTierID: "kandinsky-sr2-compact",
+            modelTierID: "kandinsky-sr2-studio",
             scale: 4,
             creativity: 4,
             inputWidth: w,

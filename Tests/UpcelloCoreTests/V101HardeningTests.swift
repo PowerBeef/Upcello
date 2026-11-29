@@ -171,7 +171,7 @@ struct V101HardeningTests {
     private static func makeEntry(id: String, bytes: Int, sha256: String) -> ModelCatalogEntry {
         ModelCatalogEntry(
             id: id,
-            tier: .compact,
+            tier: .studio,
             displayName: "Test-\(id)",
             summary: "Deterministic test entry",
             hostingRepo: "PowerBeef02/Upcello-Models",
@@ -192,7 +192,7 @@ struct V101HardeningTests {
         defer { try? FileManager.default.removeItem(at: tmpModels) }
 
         let (payload, sha) = Self.deterministicPayload(size: 8 * 1024)
-        let entry = Self.makeEntry(id: "h1a-compact", bytes: payload.count, sha256: sha)
+        let entry = Self.makeEntry(id: "h1a-studio", bytes: payload.count, sha256: sha)
 
         let mockConfig = URLSessionConfiguration.ephemeral
         mockConfig.protocolClasses = [V101MockRangeURLProtocol.self]
@@ -289,7 +289,7 @@ struct V101HardeningTests {
         defer { try? FileManager.default.removeItem(at: tmpModels) }
 
         let (payload, sha) = Self.deterministicPayload(size: 8 * 1024)
-        let entry = Self.makeEntry(id: "h1b-compact", bytes: payload.count, sha256: sha)
+        let entry = Self.makeEntry(id: "h1b-studio", bytes: payload.count, sha256: sha)
 
         let mockConfig = URLSessionConfiguration.ephemeral
         mockConfig.protocolClasses = [V101MockRangeURLProtocol.self]

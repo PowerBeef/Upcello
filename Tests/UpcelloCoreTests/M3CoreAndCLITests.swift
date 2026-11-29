@@ -13,11 +13,11 @@ import UpcelloPolicies
 struct M3CoreAndCLITests {
     @Test("DownloadAdmissionPolicy enforces storage headroom, Low Data Mode, and cellular consent")
     func downloadAdmissionPolicy() {
-        let modelBytes: UInt64 = 3_049_209_856 // Compact 3.05 GB
+        let modelBytes: UInt64 = 4_204_118_016 // Studio 4.20 GB
 
         // Sufficient storage on Wi-Fi -> admitted
         let okReq = DownloadAdmissionRequest(
-            modelID: "kandinsky-sr2-compact",
+            modelID: "kandinsky-sr2-studio",
             downloadBytes: modelBytes,
             availableVolumeBytes: 10_000_000_000
         )
@@ -26,7 +26,7 @@ struct M3CoreAndCLITests {
         // Insufficient storage -> exact shortfall reported (model + 64 MiB cache + 500 MB safety)
         let smallAvail: UInt64 = 2_000_000_000
         let lowDiskReq = DownloadAdmissionRequest(
-            modelID: "kandinsky-sr2-compact",
+            modelID: "kandinsky-sr2-studio",
             downloadBytes: modelBytes,
             availableVolumeBytes: smallAvail
         )
@@ -42,7 +42,7 @@ struct M3CoreAndCLITests {
 
         // Constrained (Low Data Mode) -> blocked unless explicitly confirmed
         let lowDataReq = DownloadAdmissionRequest(
-            modelID: "kandinsky-sr2-compact",
+            modelID: "kandinsky-sr2-studio",
             downloadBytes: modelBytes,
             availableVolumeBytes: 10_000_000_000,
             isConstrainedNetwork: true
@@ -51,7 +51,7 @@ struct M3CoreAndCLITests {
 
         // Expensive (Cellular) > 200 MB -> requires explicit consent
         let cellReq = DownloadAdmissionRequest(
-            modelID: "kandinsky-sr2-compact",
+            modelID: "kandinsky-sr2-studio",
             downloadBytes: modelBytes,
             availableVolumeBytes: 10_000_000_000,
             isExpensiveNetwork: true
@@ -60,7 +60,7 @@ struct M3CoreAndCLITests {
 
         // Explicit user confirmation -> admitted
         let confirmedReq = DownloadAdmissionRequest(
-            modelID: "kandinsky-sr2-compact",
+            modelID: "kandinsky-sr2-studio",
             downloadBytes: modelBytes,
             availableVolumeBytes: 10_000_000_000,
             isExpensiveNetwork: true,
@@ -260,22 +260,22 @@ struct M3CoreAndCLITests {
         #expect(digest == "587e6eae7f614d3550d85bc687d026dcfb961625cfeba0b4033d95256d14f80e")
         try FileManager.default.removeItem(at: probeFile)
 
-        // Initially all 3 tiers notInstalled
+        // Initially both tiers notInstalled
         let initial = await store.listStatuses()
-        #expect(initial.count == 3)
+        #expect(initial.count == 2)
         #expect(initial.allSatisfy { $0.state == .notInstalled })
 
-        // Create a .partial for compact and a fake installed file for studio
-        let compactEntry = ModelCatalog.entry(for: .compact)
+        // Create a .partial for reference and a fake installed file for studio
+        let refEntry = ModelCatalog.entry(for: .reference)
         let studioEntry = ModelCatalog.entry(for: .studio)
-        try Data(repeating: 0xAA, count: 128).write(to: await store.partialURL(for: compactEntry))
+        try Data(repeating: 0xAA, count: 128).write(to: await store.partialURL(for: refEntry))
         let studioURL = await store.fileURL(for: studioEntry)
         try Data(repeating: 0xBB, count: 256).write(to: studioURL)
 
         let mid = await store.listStatuses()
-        let compactState = mid.first { $0.id == compactEntry.id }?.state
+        let refState = mid.first { $0.id == refEntry.id }?.state
         let studioState = mid.first { $0.id == studioEntry.id }?.state
-        #expect(compactState == .partial(downloadedBytes: 128, totalBytes: compactEntry.approximateBytes))
+        #expect(refState == .partial(downloadedBytes: 128, totalBytes: refEntry.approximateBytes))
         #expect(studioState == .installed(bytes: 256, verifiedSHA256: false))
 
         // resolveModelURL locates installed studio by short name "studio"
@@ -285,14 +285,14 @@ struct M3CoreAndCLITests {
         // storageSummary reports exact installed/partial byte accounting and backup exclusion
         let summary = await store.storageSummary()
         #expect(summary.installedCount == 1)
-        #expect(summary.totalCatalogCount == 3)
+        #expect(summary.totalCatalogCount == 2)
         #expect(summary.installedBytes == 256)
         #expect(summary.partialBytes == 128)
         #expect(summary.backupExcluded)
         #expect(summary.availableVolumeBytes > 0)
 
         // discardPartialDownload removes partial artifacts cleanly without disturbing installed models
-        try await store.discardPartialDownload(id: "compact")
+        try await store.discardPartialDownload(id: "reference")
         let afterDiscard = await store.storageSummary()
         #expect(afterDiscard.installedCount == 1)
         #expect(afterDiscard.partialBytes == 0)
@@ -375,7 +375,7 @@ struct M3CoreAndCLITests {
 
         let id1 = try await store.record(from: s1, modelTierID: "kandinsky-sr2-studio", strippedGPS: true)
         try await Task.sleep(for: .milliseconds(10))
-        let id2 = try await store.record(from: s2, modelTierID: "kandinsky-sr2-compact", strippedGPS: false)
+        let id2 = try await store.record(from: s2, modelTierID: "kandinsky-sr2-reference", strippedGPS: false)
 
         let fetched = try await store.fetchRecent()
         #expect(fetched.count == 2)

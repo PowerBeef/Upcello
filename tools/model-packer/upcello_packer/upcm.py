@@ -4,7 +4,7 @@ Binary Layout (little-endian, 16 KiB page-aligned slabs for zero-copy mmap):
   [0 .. 64)                      64-byte UPCMHeader:
                                    0..8   : magic = b"UPCM\\0\\0\\0\\x01"
                                    8..12  : uint32 format_version (= 1)
-                                   12..16 : uint32 tier_id (1=Compact, 2=Studio, 3=Reference)
+                                   12..16 : uint32 tier_id (2=Studio, 3=Reference)
                                    16..24 : uint64 total_file_bytes
                                    24..32 : uint64 manifest_offset
                                    32..40 : uint64 manifest_length
@@ -46,8 +46,6 @@ from .prebake import (
     prune_vae_encoder_conv_out,
 )
 from .quantize import (
-    quantize_w4_dual_scale_ue8m0,
-    quantize_w4_hadamard_per_channel,
     quantize_w8a8_per_channel,
     tensor_to_bf16_bytes,
 )
@@ -56,7 +54,6 @@ from .spec import (
     BLOCK_GROUP_SHARED,
     BLOCK_GROUP_VAE,
     CHUNK_HASH_SIZE,
-    COMPACT_BOUNDARY_BLOCKS,
     HOSTED_MODELS_REPO,
     MTLTensorDataType,
     NUM_VISUAL_BLOCKS,
@@ -493,47 +490,25 @@ def _pending_linear_weight(
     Verified tier recipes:
       - `REFERENCE`: Lossless BF16.
       - `STUDIO`: All 50 blocks SmoothQuant `W8A8` (`int8 x int8 -> int32`).
-      - `COMPACT`: All 50 Attention projections (`qkv`, `out`) + boundary FFNs (`0..2, 47..49`)
-        in SmoothQuant `W8A8`; bulk FFNs (`3..46`) in Clip-Optimized `FWHT-128` `W4A8`
-        (`int8 x int4 -> int32`, 25.7 TOPS, 37.20 dB PSNR / 0.9793 SSIM, 2.88 GB).
     """
+    _ = (device, is_attention)
     n, k = int(weight.shape[0]), int(weight.shape[1])
 
     if tier == TierID.REFERENCE:
         return [_pending_bf16(name, weight, group_id=block_idx)]
 
-    use_w8a8 = (tier == TierID.STUDIO) or is_attention or (block_idx in COMPACT_BOUNDARY_BLOCKS)
-    if use_w8a8:
-        q8 = quantize_w8a8_per_channel(weight, act_absmax=act_absmax)
-        items = [
-            _PendingTensor(
-                name=name,
-                dtype=MTLTensorDataType.INT8,
-                shape=[k, n],
-                strides=[1, k],
-                group_id=block_idx,
-                data=q8.data_i8.tobytes(),
-                fine_scale_data=q8.ch_scale.tobytes(),
-            ),
-            _pending_fp32(f"{name}.smooth_scale", q8.smooth_scale, group_id=block_idx),
-        ]
-        return items
-
-    # Compact bulk FFN block (3..46): Clip-Optimized FWHT-128 W4A8 (`int8 x int4 -> int32`, zero UE8M0)
-    fwht_blk = 128 if (k % 128 == 0) else 64
-    packed_i4, ch_scale = quantize_w4_hadamard_per_channel(weight, block_size=fwht_blk, device=device)
+    q8 = quantize_w8a8_per_channel(weight, act_absmax=act_absmax)
     return [
         _PendingTensor(
             name=name,
-            dtype=MTLTensorDataType.INT4,
+            dtype=MTLTensorDataType.INT8,
             shape=[k, n],
             strides=[1, k],
             group_id=block_idx,
-            data=packed_i4.tobytes(),
-            scale_data=b"",
-            scale_block_k=0,
-            fine_scale_data=ch_scale.tobytes(),
-        )
+            data=q8.data_i8.tobytes(),
+            fine_scale_data=q8.ch_scale.tobytes(),
+        ),
+        _pending_fp32(f"{name}.smooth_scale", q8.smooth_scale, group_id=block_idx),
     ]
 
 
@@ -611,8 +586,6 @@ def pack_kandinsky_checkpoint(
                 "baked_latent_size": int(tr_config.get("baked_latent_size", 128)),
                 "baked_visual_modulation": bool(tr_config.get("baked_visual_modulation", False)),
                 "calibrated_smoothquant": bool(len(cal) > 0),
-                "compact_quant_scheme": "hybrid_attn8_ffn4_fwht128_w4a8",
-                "fwht_block_size": 128 if int(tr_config["model_dim"]) % 128 == 0 else 64,
                 "vae_scaling_factor": 0.3611,
                 "vae_ignore_shift_factor": True,
             },

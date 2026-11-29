@@ -391,9 +391,7 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
         }
 
         // ---------------------------------------------------------------------
-        // Test B: Zero-copy INT4 out of UPCM mmap buffer:
-        //   - scale_bytes == 0 -> Compact Hybrid FWHT-128 W4A8 (`int8 x int4 -> int32`, 25.7 TOPS)
-        //   - scale_bytes  > 0 -> Dual-Scale W4A16-BF16(UE8M0 blk-32)
+        // Test B: Zero-copy INT4 out of UPCM mmap buffer (when present in custom smoke containers)
         // ---------------------------------------------------------------------
         if (w4a16TensorNameUTF8 && w4a16TensorNameUTF8[0] != '\0') {
             NSDictionary *meta = tensorMap[@(w4a16TensorNameUTF8)];

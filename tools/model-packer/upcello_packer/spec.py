@@ -42,19 +42,16 @@ class MTLTensorDataType(IntEnum):
 
 
 class TierID(IntEnum):
-    COMPACT = 1    # kandinsky-sr2-compact: blks 3..46 Dual-Scale W4A16-BF16(UE8M0), 0..2 & 47..49 W8A8
-    STUDIO = 2     # kandinsky-sr2-studio: all 50 blks unscaled W8A8 (int8 x int8 -> int32)
+    STUDIO = 2     # kandinsky-sr2-studio: all 50 blks SmoothQuant W8A8 (int8 x int8 -> int32)
     REFERENCE = 3  # kandinsky-sr2-reference: all 50 blks pre-baked lossless BF16
 
 
 TIER_CATALOG_IDS: dict[TierID, str] = {
-    TierID.COMPACT: "kandinsky-sr2-compact",
     TierID.STUDIO: "kandinsky-sr2-studio",
     TierID.REFERENCE: "kandinsky-sr2-reference",
 }
 
 TIER_FROM_NAME: dict[str, TierID] = {
-    "compact": TierID.COMPACT,
     "studio": TierID.STUDIO,
     "reference": TierID.REFERENCE,
 }
@@ -94,9 +91,6 @@ CREATIVITY_TO_TIMESTEP_X2: tuple[float, ...] = (
 CREATIVITY_TO_TIMESTEP_X4: tuple[float, ...] = (
     0.1700, 0.1885, 0.2070, 0.2255, 0.2440, 0.2780, 0.3120, 0.3460, 0.3800,
 )
-
-# Boundary DiT blocks kept in W8A8 under the Compact tier (0..2 and 47..49)
-COMPACT_BOUNDARY_BLOCKS: frozenset[int] = frozenset({0, 1, 2, 47, 48, 49})
 
 # Block group identifiers in UPCM tensor directory
 BLOCK_GROUP_SHARED = 255

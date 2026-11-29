@@ -61,8 +61,8 @@ final class UpcelloMacSmokeUITests: UpcelloMacUITestCase {
 
             // Models & Storage Detail
             openSettingsCategory("modelsStorage")
-            assertWithinWindow(element("settings_modelRow_kandinsky-sr2-compact"), label: "compact row [\(tag)]")
             assertWithinWindow(element("settings_modelRow_kandinsky-sr2-studio"), label: "studio row [\(tag)]")
+            assertWithinWindow(element("settings_modelRow_kandinsky-sr2-reference"), label: "reference row [\(tag)]")
             if spec.name == "default" {
                 attachScreenshot(named: "05-settings-models-\(tag)")
             }
@@ -75,7 +75,6 @@ final class UpcelloMacSmokeUITests: UpcelloMacUITestCase {
         // 1. Models & Storage
         openSettingsCategory("modelsStorage")
         XCTAssertTrue(element("settings_storageSummaryBar").waitForExistence(timeout: 8))
-        XCTAssertTrue(element("settings_modelRow_kandinsky-sr2-compact").exists)
         XCTAssertTrue(element("settings_modelRow_kandinsky-sr2-studio").exists)
         XCTAssertTrue(element("settings_modelRow_kandinsky-sr2-reference").exists)
         XCTAssertTrue(button("settings_revealModelsButton").exists)

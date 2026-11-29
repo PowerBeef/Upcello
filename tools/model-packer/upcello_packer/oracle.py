@@ -4,12 +4,10 @@ Zero dependency on `diffusers` version drift: implements the exact verified math
 `kandinskylab/Kandinsky-ImageSR-2.0` (`KandinskyImageSRBakedTransformer3DModel` +
 `black-forest-labs/FLUX.1-schnell` `AutoencoderKL`) with:
 1. Low-RAM block-by-block streaming (`< 600 MiB` peak GPU memory on 16 GB Apple Silicon).
-2. Exact hardware-faithful simulation of all 4 Upcello quantization paths:
+2. Exact hardware-faithful simulation of Upcello's shipping quantization paths:
    - `reference`: lossless BF16 upstream weights
    - `studio_w8a8`: all 50 blocks SmoothQuant + per-token int8 act + per-channel int8 weight
    - `studio_w8a8_uncal`: uncalibrated W8A8 (`s = 1`) for SmoothQuant ablation
-   - `compact_w4_dual`: boundary blocks `0..2, 47..49` W8A8 + bulk `3..46` Dual-Scale W4A16-BF16(UE8M0 blk-32)
-   - `compact_w4_hadamard`: boundary blocks W8A8 + bulk `3..46` FWHT-128 rotated W4A8
 3. SmoothQuant channel activation absmax calibrator across real photographic tiles.
 4. Golden intermediate tensor dumper (`golden-dumps/`) for M2 Metal 4.1 kernel parity tests.
 """
@@ -35,16 +33,9 @@ from .prebake import (
     prebake_block_conditioning_from_table,
     prebake_out_conditioning,
 )
-from .quantize import (
-    _quantize_w4_given_alpha,
-    compute_smoothquant_scale,
-    fwht_block,
-    quantize_w4_hadamard_per_channel,
-    unpack_int4_signed,
-)
+from .quantize import compute_smoothquant_scale
 from .spec import (
     BAKED_TIMESTEPS,
-    COMPACT_BOUNDARY_BLOCKS,
     CREATIVITY_TO_TIMESTEP_X1,
     CREATIVITY_TO_TIMESTEP_X2,
     CREATIVITY_TO_TIMESTEP_X4,
@@ -375,17 +366,12 @@ def _sim_linear(
     smooth_absmax: torch.Tensor | None = None,
     is_attention: bool = False,
 ) -> torch.Tensor:
-    """Execute one linear layer in exact reference or hardware-faithful quantized simulation."""
+    """Execute one linear layer in exact reference or hardware-faithful Studio W8A8 simulation."""
+    _ = (block_idx, is_attention)
     if mode == "reference":
         return F.linear(x, w, b)
 
-    is_boundary = block_idx in COMPACT_BOUNDARY_BLOCKS
-    use_w8a8 = (
-        mode in ("studio_w8a8", "studio_w8a8_uncal")
-        or (mode in ("compact_w4_dual", "compact_w4_hadamard") and (is_boundary or is_attention))
-    )
-
-    if use_w8a8:
+    if mode in ("studio_w8a8", "studio_w8a8_uncal"):
         dev = x.device
         act_max = None if mode == "studio_w8a8_uncal" else smooth_absmax
         if act_max is not None:
@@ -400,48 +386,6 @@ def _sim_linear(
         x_s = x.float() / s[None, :]
         a_scale = x_s.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
         x_q = torch.round(x_s / a_scale).clamp(-127.0, 127.0)
-
-        y = F.linear(x_q, w_q) * (a_scale * w_scale[None, None, :])
-        if b is not None:
-            y = y + b.float()
-        return y.to(torch.bfloat16)
-
-    if mode == "compact_w4_dual":
-        # Exact Dual-Scale W4A16-BF16(UE8M0 blk-32): hardware applies pow2 UE8M0, epilogue applies fine_ch_scale
-        dev = x.device
-        w_f = w.float().contiguous()
-        n, k = w_f.shape
-        g = k // 32
-        w_groups = w_f.view(n, g, 32)
-        best_mse = torch.full((n,), float("inf"), dtype=torch.float32, device=dev)
-        best_alpha = torch.ones((n,), dtype=torch.float32, device=dev)
-        for step in range(16):
-            cand = 2.0 ** (step / 16.0)
-            alpha_vec = torch.full((n,), cand, dtype=torch.float32, device=dev)
-            _, _, recon = _quantize_w4_given_alpha(w_groups, alpha_vec)
-            mse = (w_groups - recon).pow(2).mean(dim=(1, 2))
-            better = mse < best_mse
-            best_mse = torch.where(better, mse, best_mse)
-            best_alpha = torch.where(better, alpha_vec, best_alpha)
-        q, ue8m0, _ = _quantize_w4_given_alpha(w_groups, best_alpha)
-        pow2 = torch.ldexp(torch.ones_like(ue8m0, dtype=torch.float32), ue8m0.to(torch.int32) - 127)
-        w_pow2 = (q.float() * pow2[:, :, None]).view(n, k)
-        y = F.linear(x.to(torch.bfloat16).float(), w_pow2) * best_alpha[None, None, :]
-        if b is not None:
-            y = y + b.float()
-        return y.to(torch.bfloat16)
-
-    if mode == "compact_w4_hadamard":
-        # Hardware-faithful Clip-Optimized FWHT-128 W4A8 (`int8 x int4 -> int32`, matching UPCM packer)
-        dev = x.device
-        fwht_blk = 128 if (w.shape[1] % 128 == 0) else 64
-        packed_i4, ch_scale_np = quantize_w4_hadamard_per_channel(w, block_size=fwht_blk, device=dev)
-        w_q = torch.from_numpy(unpack_int4_signed(packed_i4).astype(np.float32)).to(dev)
-        w_scale = torch.from_numpy(ch_scale_np).to(dev)
-
-        x_rot = fwht_block(x.float(), block_size=fwht_blk)
-        a_scale = x_rot.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
-        x_q = torch.round(x_rot / a_scale).clamp(-127.0, 127.0)
 
         y = F.linear(x_q, w_q) * (a_scale * w_scale[None, None, :])
         if b is not None:
@@ -799,7 +743,7 @@ def calibrate_and_evaluate(
     image_path: Path,
     out_dir: Path,
     device: str = "mps",
-    modes: tuple[str, ...] = ("studio_w8a8", "studio_w8a8_uncal", "compact_w4_dual", "compact_w4_hadamard"),
+    modes: tuple[str, ...] = ("studio_w8a8", "studio_w8a8_uncal"),
 ) -> dict[str, Any]:
     """Run SmoothQuant activation calibration, dump BF16 golden parity fixtures, and measure real PSNR/SSIM."""
     out_dir = Path(out_dir)

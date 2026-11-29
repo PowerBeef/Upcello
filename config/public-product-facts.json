@@ -55,22 +55,15 @@
     "bakedTimestepCount": 26,
     "tiers": [
       {
-        "id": "kandinsky-sr2-compact",
-        "displayName": "Compact",
-        "defaultFor": ["iOS-12GB", "iPadOS-12GB"],
-        "quantization": "All 50 Attention + Boundary FFNs (0..2, 47..49) SmoothQuant W8A8; Bulk FFNs (3..46) FWHT-128 Clip-W4A8 (int8 x int4 -> int32, 25.7 TOPS); FP32 tables; BF16 VAE",
-        "downloadSizeGB": 3.05,
-        "activationHeapMiB": 512,
-        "peakAppRAMGiB": 3.82
-      },
-      {
         "id": "kandinsky-sr2-studio",
         "displayName": "Studio",
-        "defaultFor": ["macOS-16GB+", "iPadOS-16GB+"],
+        "defaultFor": ["macOS-16GB+", "iOS-12GB+", "iPadOS-12GB+"],
         "quantization": "All 50 blocks unscaled W8A8 (int8 x int8 -> int32, SmoothQuant + FP32 epilogue); FP32 tables; BF16 VAE",
         "downloadSizeGB": 4.20,
         "activationHeapMiB": 768,
-        "peakAppRAMGiB": 5.12
+        "mobileStripActivationHeapMiB": 512,
+        "peakAppRAMGiB": 5.12,
+        "mobileDirtyRAMGiB": 0.60
       },
       {
         "id": "kandinsky-sr2-reference",

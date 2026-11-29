@@ -57,10 +57,6 @@ public enum DeviceProfilePolicy {
             )
         }
 
-        let sixteenGiBThreshold = (macOSMinimumMemoryBytes * 95) / 100
-        let tierID = (snapshot.platform == .macOS || snapshot.physicalMemoryBytes >= sixteenGiBThreshold)
-            ? "kandinsky-sr2-studio"
-            : "kandinsky-sr2-compact"
-        return .supported(defaultTierID: tierID)
+        return .supported(defaultTierID: "kandinsky-sr2-studio")
     }
 }

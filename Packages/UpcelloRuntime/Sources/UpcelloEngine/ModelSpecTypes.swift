@@ -23,13 +23,11 @@ public enum UpscaleFactor: Int, Codable, Sendable, CaseIterable {
 }
 
 public enum ComputeTier: String, Codable, Sendable, CaseIterable {
-    case compact = "kandinsky-sr2-compact"
     case studio = "kandinsky-sr2-studio"
     case reference = "kandinsky-sr2-reference"
 
     public var displayName: String {
         switch self {
-        case .compact: "Compact"
         case .studio: "Studio"
         case .reference: "Reference"
         }
@@ -37,7 +35,6 @@ public enum ComputeTier: String, Codable, Sendable, CaseIterable {
 
     public var downloadSizeGB: Double {
         switch self {
-        case .compact: 3.05
         case .studio: 4.20
         case .reference: 8.13
         }
@@ -45,7 +42,6 @@ public enum ComputeTier: String, Codable, Sendable, CaseIterable {
 
     public var activationHeapMiB: Int {
         switch self {
-        case .compact: 512
         case .studio, .reference: 768
         }
     }

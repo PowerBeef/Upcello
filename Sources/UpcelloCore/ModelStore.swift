@@ -344,7 +344,7 @@ public enum ModelStoreError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unknownModelID(let id):
-            "Unknown Upcello model tier '\(id)'. Valid tiers: compact, studio, reference."
+            "Unknown Upcello model tier '\(id)'. Valid tiers: studio, reference."
         case .admissionDenied(let decision):
             switch decision {
             case .admitted:

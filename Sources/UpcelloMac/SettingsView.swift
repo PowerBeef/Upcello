@@ -986,8 +986,6 @@ struct SettingsView: View {
 
     private static func tierMeasuredCaption(_ id: String) -> String {
         switch id {
-        case ComputeTier.compact.rawValue:
-            "~5.0 s/tile · 36.1 dB PSNR · W4A8 + W8A8 (Mobile & Fast)"
         case ComputeTier.studio.rawValue:
             "~4.7 s/tile · 43.9 dB PSNR · SmoothQuant W8A8"
         case ComputeTier.reference.rawValue:

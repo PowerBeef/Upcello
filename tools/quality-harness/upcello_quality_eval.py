@@ -2,7 +2,7 @@
 """Upcello Image Quality, Upstream Parity & Visual Proof Harness.
 
 Computes deterministic full-reference & perceptual image-quality metrics comparing
-Upcello's Metal 4.1 tiers (Compact W4A8, Studio W8A8, Reference BF16) against
+Upcello's Metal 4.1 tiers (Studio W8A8, Reference BF16) against
 upstream PyTorch BF16 (`kandinskylab/Kandinsky-ImageSR-2.0`) and Keys Bicubic baselines:
 
   - RGB PSNR (dB) & BT.709 Luminance Y-PSNR (dB)
@@ -549,14 +549,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 def cmd_audit_tiers(args: argparse.Namespace) -> int:
-    """Run Upcello CLI sequentially across Compact/Studio/Reference and build full proof report."""
+    """Run Upcello CLI sequentially across Studio/Reference and build full proof report."""
     cli = Path(args.cli).resolve()
     models_dir = Path(args.models_dir).resolve()
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     tiers = [
-        ("compact", "Compact (W4A8 · 3.05 GB)", "kandinsky-sr2-compact.upcello", (138, 176, 200)),
         ("studio", "Studio (W8A8 · 4.20 GB)", "kandinsky-sr2-studio.upcello", (122, 196, 186)),
         ("reference", "Reference (BF16 · 8.13 GB)", "kandinsky-sr2-reference.upcello", (191, 170, 220)),
     ]
@@ -617,8 +616,6 @@ def cmd_audit_tiers(args: argparse.Namespace) -> int:
                 "--creativity", str(args.creativity),
                 "--json",
             ]
-            if slug == "compact":
-                cmd.append("--strip-512")
             proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
             cli_env = json.loads(proc.stdout)
             res = cli_env["result"]
@@ -635,8 +632,6 @@ def cmd_audit_tiers(args: argparse.Namespace) -> int:
                 "--tidx", str(args.tidx),
                 "--json",
             ]
-            if slug == "compact":
-                cmd.append("--strip-512")
             proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
             cli_env = json.loads(proc.stdout)
             res = cli_env["result"]
@@ -706,8 +701,8 @@ def cmd_audit_tiers(args: argparse.Namespace) -> int:
     build_contact_sheet(
         panels,
         sheet_path,
-        title="Upcello 1.0 — Metal 4.1 Real-Silicon Quality & Parity Proof",
-        subtitle="Comparing Compact (3.05 GB / 512 MiB heap), Studio (4.20 GB), and Reference (8.13 GB) against Upstream PyTorch BF16",
+        title="Upcello Metal 4.1 Real-Silicon Quality & Parity Proof",
+        subtitle="Comparing Studio (W8A8 · 4.20 GB) and Reference (BF16 · 8.13 GB) against Upstream PyTorch BF16",
     )
 
     report = {
@@ -775,7 +770,7 @@ def main() -> int:
     p_aud = sub.add_parser("audit-tiers", help="Run Upcello CLI across tiers and generate parity report + proof sheet")
     p_aud.add_argument("--cli", required=True, help="Path to upcello CLI binary")
     p_aud.add_argument("--models-dir", default="Models/packed")
-    p_aud.add_argument("--tiers", default="compact,studio,reference")
+    p_aud.add_argument("--tiers", default="studio,reference")
     p_aud.add_argument("--out-dir", required=True)
     p_aud.add_argument("--input-image", default=None, help="Arbitrary user photo path for multi-tier upscale evaluation")
     p_aud.add_argument("--scale", type=int, default=4)

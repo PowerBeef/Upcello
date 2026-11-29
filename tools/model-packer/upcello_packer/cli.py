@@ -36,7 +36,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
 
     tiers: list[TierID]
     if args.tier == "all":
-        tiers = [TierID.COMPACT, TierID.STUDIO, TierID.REFERENCE]
+        tiers = [TierID.STUDIO, TierID.REFERENCE]
     else:
         tiers = [TIER_FROM_NAME[args.tier]]
 
@@ -118,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pack = sub.add_parser("pack", help="Pre-bake and pack Kandinsky-ImageSR-2.0 into .upcello containers")
     p_pack.add_argument("--source", default=UPSTREAM_MODEL_REPO, help="Local directory or HF repo ID")
     p_pack.add_argument("--revision", default="main", help="Pinned HF commit SHA or branch")
-    p_pack.add_argument("--tier", choices=["compact", "studio", "reference", "all"], default="studio")
+    p_pack.add_argument("--tier", choices=["studio", "reference", "all"], default="studio")
     p_pack.add_argument("--calibration", default=None, help="Path to smoothquant_absmax.pt from `eval`")
     p_pack.add_argument("--device", choices=["mps", "cpu"], default="mps")
     p_pack.add_argument("--out-dir", required=True, help="Output directory for .upcello files")
@@ -147,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     p_eval.add_argument("--device", choices=["mps", "cpu"], default="mps")
     p_eval.add_argument(
         "--modes",
-        default="studio_w8a8,studio_w8a8_uncal,compact_w4_dual,compact_w4_hadamard",
+        default="studio_w8a8,studio_w8a8_uncal",
         help="Comma-separated quantization modes to benchmark",
     )
     p_eval.add_argument("--out-dir", required=True)

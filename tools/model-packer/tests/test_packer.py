@@ -23,14 +23,8 @@ from upcello_packer.prebake import (
     verify_prebake_bit_exact,
 )
 from upcello_packer.quantize import (
-    dequantize_w4_dual_scale,
     dequantize_w8a8,
-    fwht_block,
-    pack_int4_signed,
-    quantize_w4_dual_scale_ue8m0,
-    quantize_w4_hadamard_per_channel,
     quantize_w8a8_per_channel,
-    unpack_int4_signed,
 )
 from upcello_packer.spec import (
     BAKED_TIMESTEPS,
@@ -77,16 +71,7 @@ def test_static_rope_tables_and_pruning() -> None:
     assert torch.equal(hwio[1, 2, 5, 7], wp[7, 5, 1, 2])
 
 
-def test_int4_nibble_pack_roundtrip() -> None:
-    vals = np.array([[-8, -7, -1, 0, 1, 2, 6, 7], [7, -8, 3, -4, 5, -2, 0, -1]], dtype=np.int8)
-    packed = pack_int4_signed(vals)
-    assert packed.shape == (2, 4)
-    assert packed.dtype == np.uint8
-    unpacked = unpack_int4_signed(packed)
-    assert np.array_equal(unpacked, vals)
-
-
-def test_w8a8_and_dual_scale_w4_accuracy() -> None:
+def test_w8a8_accuracy() -> None:
     torch.manual_seed(7)
     w = torch.randn(128, 256, dtype=torch.float32) * 0.05
     x = torch.randn(64, 256, dtype=torch.float32)
@@ -98,22 +83,6 @@ def test_w8a8_and_dual_scale_w4_accuracy() -> None:
     y_w8 = (x @ w8.T).numpy()
     psnr_w8 = compute_psnr(y_ref, y_w8, data_range=float(np.max(np.abs(y_ref)) * 2.0))
     assert psnr_w8 > 52.0, f"W8A8 PSNR too low: {psnr_w8:.2f} dB"
-
-    # Compact Dual-Scale W4A16-BF16(UE8M0 blk-32)
-    q4 = quantize_w4_dual_scale_ue8m0(w)
-    assert q4.packed_i4.shape == (128, 128)
-    assert q4.ue8m0_scales.shape == (128, 8)  # K/32 tightly packed
-    assert np.all((q4.fine_ch_scale >= 1.0) & (q4.fine_ch_scale < 2.0))
-    w4 = dequantize_w4_dual_scale(q4)
-    y_w4 = (x @ w4.T).numpy()
-    psnr_w4 = compute_psnr(y_ref, y_w4, data_range=float(np.max(np.abs(y_ref)) * 2.0))
-    assert psnr_w4 > 34.0, f"Dual-Scale W4 PSNR too low: {psnr_w4:.2f} dB"
-
-    # Verify Hadamard transform is orthogonal (self-inverse!)
-    h_rt = fwht_block(fwht_block(x, block_size=128), block_size=128)
-    assert float((x - h_rt).abs().max().item()) < 1e-4
-    packed_h, scale_h = quantize_w4_hadamard_per_channel(w, block_size=128)
-    assert packed_h.shape == (128, 128) and scale_h.shape == (128,)
 
 
 def test_asymmetric_patchify_unpatchify_and_hann() -> None:
@@ -221,7 +190,7 @@ def _create_mini_kandinsky_dir(root: Path, num_blocks: int = 4, dim: int = 64, f
     return root
 
 
-@pytest.mark.parametrize("tier", [TierID.COMPACT, TierID.STUDIO, TierID.REFERENCE])
+@pytest.mark.parametrize("tier", [TierID.STUDIO, TierID.REFERENCE])
 def test_upcm_streaming_pack_and_verify_all_tiers(tmp_path: Path, tier: TierID) -> None:
     src = _create_mini_kandinsky_dir(tmp_path / "mini_src", num_blocks=5, dim=64, ff_dim=128)
     out_file = tmp_path / f"mini_{tier.name.lower()}.upcello"
@@ -247,24 +216,17 @@ def test_upcm_streaming_pack_and_verify_all_tiers(tmp_path: Path, tier: TierID) 
     # Dead logvar channels 16..31 pruned: HWIO shape [3, 3, 16, 16] -> Metal reversed [16, 16, 3, 3]
     assert tensors_by_name["vae.encoder.conv_out.weight_hwio"]["shape"] == [16, 16, 3, 3]
 
-    # Check exact Compact hybrid (Attn W8A8 + Boundary FFN W8A8 + Bulk FFN FWHT-W4A8) dtypes
     blk0_ff = tensors_by_name["blk.0.ff.in.weight"]
     blk3_attn = tensors_by_name["blk.3.attn.qkv.weight"]
     blk3_ff = tensors_by_name["blk.3.ff.in.weight"]
     for t in (blk0_ff, blk3_attn, blk3_ff):
         assert t["data_offset"] % TENSOR_ALIGN == 0
-    if tier == TierID.COMPACT:
+    if tier == TierID.STUDIO:
         assert blk0_ff["dtype"] == int(MTLTensorDataType.INT8)
-        assert blk3_attn["dtype"] == int(MTLTensorDataType.INT8)  # All 50 Attention projections W8A8!
-        assert blk3_ff["dtype"] == int(MTLTensorDataType.INT4)
-        assert blk3_ff["data_offset"] % PAGE_ALIGN == 0           # 16 KiB aligned for offset==0 binding!
-        assert blk3_ff["scale_block_k"] == 0                      # Unscaled FWHT-128 W4A8 (25.7 TOPS!)
-        assert blk3_ff["scale_bytes"] == 0
-        assert blk3_ff["fine_scale_bytes"] == 128 * 4
-    elif tier == TierID.STUDIO:
-        assert blk0_ff["dtype"] == int(MTLTensorDataType.INT8)
+        assert blk3_attn["dtype"] == int(MTLTensorDataType.INT8)
         assert blk3_ff["dtype"] == int(MTLTensorDataType.INT8)
         assert blk3_ff["scale_bytes"] == 0  # Unscaled int8!
     else:
         assert blk0_ff["dtype"] == int(MTLTensorDataType.BFLOAT16)
+        assert blk3_attn["dtype"] == int(MTLTensorDataType.BFLOAT16)
         assert blk3_ff["dtype"] == int(MTLTensorDataType.BFLOAT16)

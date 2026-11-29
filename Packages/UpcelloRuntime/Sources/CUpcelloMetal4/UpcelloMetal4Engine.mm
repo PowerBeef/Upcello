@@ -192,56 +192,6 @@ bool bindLinearWeight(
         return true;
     }
 
-    if (dtype == 143u) {
-        // Single-plane INT4 (FWHT-128 W4A8): exact K*N/2 page-aligned zero-copy slice at offset == 0
-        if ((dataOff % kPageAlign) != 0) {
-            if (outError) {
-                *outError = [NSError errorWithDomain:@"UpcelloEngine" code:4
-                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"INT4 weight '%@' data_offset not 16 KiB aligned.", weightName]}];
-            }
-            return false;
-        }
-        const NSUInteger rawTensorBytes = (static_cast<NSUInteger>(K) * static_cast<NSUInteger>(N)) / 2u;
-        const NSUInteger subLen = alignUp(rawTensorBytes, kPageAlign);
-        if (!checkSpan(dataOff, subLen, eng->pageAlignedSize) ||
-            !checkSpan(dataOff, rawTensorBytes, eng->fileSize) ||
-            !checkSpan(fineOff, static_cast<uint64_t>(N) * sizeof(float), eng->fileSize)) {
-            if (outError) {
-                *outError = [NSError errorWithDomain:@"UpcelloEngine" code:16
-                                            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"INT4 tensor '%@' or scale exceeds UPCM file bounds.", weightName]}];
-            }
-            return false;
-        }
-        const uint8_t *basePtr = static_cast<const uint8_t *>(eng->mmapBuf.contents);
-        id<MTLBuffer> ownerRef = eng->mmapBuf;
-        id<MTLBuffer> sliceBuf = [eng->device newBufferWithBytesNoCopy:const_cast<uint8_t *>(basePtr + dataOff)
-                                                                length:subLen
-                                                               options:MTLResourceStorageModeShared
-                                                           deallocator:^(void *ptr, NSUInteger len) {
-                                                               (void)ptr; (void)len; (void)ownerRef;
-                                                           }];
-        if (!sliceBuf) {
-            if (outError) {
-                *outError = [NSError errorWithDomain:@"UpcelloEngine" code:5
-                                            userInfo:@{NSLocalizedDescriptionKey: @"Failed creating zero-copy INT4 slice buffer."}];
-            }
-            return false;
-        }
-        MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
-        td.dataType = MTLTensorDataTypeInt4;
-        td.dimensions = makeExtents2D(K, N);
-        td.strides = makeExtents2D(1, K);
-        td.usage = MTLTensorUsageCompute;
-        td.storageMode = MTLStorageModeShared;
-        id<MTLTensor> tensor = [sliceBuf newTensorWithDescriptor:td offset:0 error:outError];
-        if (!tensor) return false;
-        outBinding.sliceOwnerBuf = sliceBuf;
-        outBinding.weightTensor = tensor;
-        [eng->weightAllocations addObject:sliceBuf];
-        [eng->weightAllocations addObject:tensor];
-        return true;
-    }
-
     if (dtype == 121u) {
         const uint64_t weightBytes = static_cast<uint64_t>(K) * static_cast<uint64_t>(N) * sizeof(uint16_t);
         if (!checkSpan(dataOff, weightBytes, eng->fileSize)) {
@@ -298,17 +248,6 @@ inline void encodeMatmulProjection(
         [eng->argTable setAddress:xattnGPU atIndex:7];
         [eng->argTable setAddress:(eng->bufParams.gpuAddress + k2ParamSlot) atIndex:8];
         [enc setComputePipelineState:eng->psoMatmulW8A8];
-    } else if (wb.dtype == 143u) {
-        [eng->argTable setResource:actI8.gpuResourceID atBufferIndex:0];
-        [eng->argTable setResource:wb.weightTensor.gpuResourceID atBufferIndex:1];
-        [eng->argTable setAddress:outBuf.gpuAddress atIndex:2];
-        [eng->argTable setAddress:eng->bufActScale.gpuAddress atIndex:3];
-        [eng->argTable setAddress:(mmapGPU + wb.chScaleOffset) atIndex:4];
-        [eng->argTable setAddress:biasGPU atIndex:5];
-        [eng->argTable setAddress:gateGPU atIndex:6];
-        [eng->argTable setAddress:xattnGPU atIndex:7];
-        [eng->argTable setAddress:(eng->bufParams.gpuAddress + k2ParamSlot) atIndex:8];
-        [enc setComputePipelineState:eng->psoMatmulW4A8];
     } else {
         [eng->argTable setResource:actBF16.gpuResourceID atBufferIndex:0];
         [eng->argTable setResource:wb.weightTensor.gpuResourceID atBufferIndex:1];
@@ -432,6 +371,11 @@ UpcelloEngineRef upcello_engine_create(
             copyErr(errorMessageOut, @"Invalid or out-of-bounds UPCM v1 header.");
             return nullptr;
         }
+        if (header.tierId != 2u && header.tierId != 3u) {
+            munmap(mapped, pageAlignedSize);
+            copyErr(errorMessageOut, [NSString stringWithFormat:@"Unsupported UPCM tier_id %u. Upcello supports Studio (2) and Reference (3) containers.", header.tierId]);
+            return nullptr;
+        }
 
         NSError *error = nil;
         NSData *manifestData = [NSData dataWithBytesNoCopy:const_cast<uint8_t *>(bytes + header.manifestOffset)
@@ -539,14 +483,13 @@ UpcelloEngineRef upcello_engine_create(
         eng->psoAdaLNQuant     = makePSO(@"dit_adaln_quant", 0, &error);
         eng->psoQuantTokens    = makePSO(@"dit_quantize_tokens", 0, &error);
         eng->psoMatmulW8A8     = makePSO(@"dit_matmul_w8a8", 128, &error);
-        eng->psoMatmulW4A8     = makePSO(@"dit_matmul_w4a8", 128, &error);
         eng->psoMatmulBF16     = makePSO(@"dit_matmul_bf16", 128, &error);
         eng->psoQKRopeSplit    = makePSO(@"dit_qk_rmsnorm_rope_split", 0, &error);
         eng->psoFlashAttnD128  = makePSO(@"dit_flash_attention_d128", 128, &error);
         eng->psoOutUnpatchFlow = makePSO(@"dit_out_unpatchify_flow", 0, &error);
 
         if (!eng->psoPatchify || !eng->psoAdaLNQuant || !eng->psoQuantTokens ||
-            !eng->psoMatmulW8A8 || !eng->psoMatmulW4A8 || !eng->psoMatmulBF16 ||
+            !eng->psoMatmulW8A8 || !eng->psoMatmulBF16 ||
             !eng->psoQKRopeSplit || !eng->psoFlashAttnD128 || !eng->psoOutUnpatchFlow) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"DiT PSO creation failed: %@", error.localizedDescription]);
             delete eng;
@@ -643,8 +586,8 @@ UpcelloEngineRef upcello_engine_create(
             }
         }
 
-        // Allocate Unified Placement MTLHeap (minimum 512 MiB for strip-tiled Compact, 768 MiB for Studio/Reference)
-        const uint64_t heapMiB = (activationHeapMiB > 0) ? activationHeapMiB : ((eng->tierId == 1u) ? 512ull : 768ull);
+        // Allocate Unified Placement MTLHeap (512 MiB strip on 12 GB iOS / 768 MiB full-res default)
+        const uint64_t heapMiB = (activationHeapMiB > 0) ? activationHeapMiB : 768ull;
         if (heapMiB < 512ull || heapMiB > 4096ull) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"Invalid activationHeapMiB %llu (must be 512..4096 MiB).", heapMiB]);
             delete eng;
@@ -748,18 +691,14 @@ UpcelloEngineRef upcello_engine_create(
         };
         const K1Params pK1BF16       = {kModelDim, 0u};
         const K1Params pK1SQ2560     = {kModelDim, 1u};
-        const K1Params pK1FWHT2560   = {kModelDim, 2u};
         const K1Params pK1SQ10240    = {kFFDim,    1u};
-        const K1Params pK1FWHT10240  = {kFFDim,    2u};
         const K2Params pK2QKV        = {0u, 1u, kQKVDim,   0u};
         const K2Params pK2AttnOut    = {2u, 1u, kModelDim, 0u};
         const K2Params pK2FFIn       = {1u, 0u, kFFDim,    0u};
         const K2Params pK2FFOut      = {3u, 0u, kModelDim, 0u};
         writeParam(kSlotK1_BF16,       &pK1BF16,      sizeof(K1Params));
         writeParam(kSlotK1_SQ_2560,    &pK1SQ2560,    sizeof(K1Params));
-        writeParam(kSlotK1_FWHT_2560,  &pK1FWHT2560,  sizeof(K1Params));
         writeParam(kSlotK1_SQ_10240,   &pK1SQ10240,   sizeof(K1Params));
-        writeParam(kSlotK1_FWHT_10240, &pK1FWHT10240, sizeof(K1Params));
         writeParam(kSlotK2_QKV,        &pK2QKV,       sizeof(K2Params));
         writeParam(kSlotK2_AttnOut,    &pK2AttnOut,   sizeof(K2Params));
         writeParam(kSlotK2_FFIn,       &pK2FFIn,      sizeof(K2Params));
@@ -984,9 +923,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
 
         auto encodeBlockSafe = [&](id<MTL4ComputeCommandEncoder> enc, uint32_t i) {
             const DiTBlockBinding &blk = engine->blocks[i];
-            const uint64_t k1QKVSlot = (blk.qkv.dtype == 45u) ? kSlotK1_SQ_2560
-                                     : (blk.qkv.dtype == 143u) ? kSlotK1_FWHT_2560
-                                     : kSlotK1_BF16;
+            const uint64_t k1QKVSlot = (blk.qkv.dtype == 45u) ? kSlotK1_SQ_2560 : kSlotK1_BF16;
             const uint64_t qkvSmoothGPU = (blk.qkv.smoothScaleOffset != 0) ? (mmapGPU + blk.qkv.smoothScaleOffset) : dummyGPU;
             {
                 ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ADALN_QUANT);
@@ -1040,20 +977,17 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             }
             encodeBarrier(enc);
 
-            if (blk.attnOut.dtype == 45u || blk.attnOut.dtype == 143u) {
+            if (blk.attnOut.dtype == 45u) {
                 ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ATTN_OUT_QUANT);
-                const uint64_t qSlot = (blk.attnOut.dtype == 45u) ? kSlotK1_SQ_2560 : kSlotK1_FWHT_2560;
                 const uint64_t sqGPU = (blk.attnOut.smoothScaleOffset != 0) ? (mmapGPU + blk.attnOut.smoothScaleOffset) : dummyGPU;
                 [engine->argTable setAddress:engine->bufOBF16.gpuAddress atIndex:0];
                 [engine->argTable setAddress:sqGPU atIndex:1];
                 [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:2];
                 [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:3];
-                [engine->argTable setAddress:(paramsGPU + qSlot) atIndex:4];
+                [engine->argTable setAddress:(paramsGPU + kSlotK1_SQ_2560) atIndex:4];
                 [enc setComputePipelineState:engine->psoQuantTokens];
                 [enc setArgumentTable:engine->argTable];
                 [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-            if (blk.attnOut.dtype == 45u || blk.attnOut.dtype == 143u) {
                 encodeBarrier(enc);
             }
 
@@ -1070,9 +1004,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             }
             encodeBarrier(enc);
 
-            const uint64_t k1FFSlot = (blk.ffIn.dtype == 45u) ? kSlotK1_SQ_2560
-                                    : (blk.ffIn.dtype == 143u) ? kSlotK1_FWHT_2560
-                                    : kSlotK1_BF16;
+            const uint64_t k1FFSlot = (blk.ffIn.dtype == 45u) ? kSlotK1_SQ_2560 : kSlotK1_BF16;
             const uint64_t ffSmoothGPU = (blk.ffIn.smoothScaleOffset != 0) ? (mmapGPU + blk.ffIn.smoothScaleOffset) : dummyGPU;
             {
                 ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_ADALN_QUANT);
@@ -1091,21 +1023,20 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             encodeBarrier(enc);
 
             {
-                ScopedGpuProfile _prof(engine, enc, (blk.ffIn.dtype == 143u) ? UPCELLO_PROF_DIT_FF_IN_W4 : UPCELLO_PROF_DIT_FF_IN_W8_BF16);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_IN_W8_BF16);
                 encodeMatmulProjection(engine, enc, blk.ffIn, engine->tenOBF16_2560, engine->tenHI8_2560, engine->bufHBF16, 0, 0, kSlotK2_FFIn);
             }
             encodeBarrier(enc);
 
-            if (blk.ffOut.dtype == 45u || blk.ffOut.dtype == 143u) {
+            if (blk.ffOut.dtype == 45u) {
                 {
                     ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_OUT_QUANT);
-                    const uint64_t qSlot = (blk.ffOut.dtype == 45u) ? kSlotK1_SQ_10240 : kSlotK1_FWHT_10240;
                     const uint64_t sqGPU = (blk.ffOut.smoothScaleOffset != 0) ? (mmapGPU + blk.ffOut.smoothScaleOffset) : dummyGPU;
                     [engine->argTable setAddress:engine->bufHBF16.gpuAddress atIndex:0];
                     [engine->argTable setAddress:sqGPU atIndex:1];
                     [engine->argTable setAddress:engine->bufHI8.gpuAddress atIndex:2];
                     [engine->argTable setAddress:engine->bufActScale.gpuAddress atIndex:3];
-                    [engine->argTable setAddress:(paramsGPU + qSlot) atIndex:4];
+                    [engine->argTable setAddress:(paramsGPU + kSlotK1_SQ_10240) atIndex:4];
                     [enc setComputePipelineState:engine->psoQuantTokens];
                     [enc setArgumentTable:engine->argTable];
                     [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1114,7 +1045,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             }
 
             {
-                ScopedGpuProfile _prof(engine, enc, (blk.ffOut.dtype == 143u) ? UPCELLO_PROF_DIT_FF_OUT_W4 : UPCELLO_PROF_DIT_FF_OUT_W8_BF16);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_OUT_W8_BF16);
                 encodeMatmulProjection(
                     engine, enc, blk.ffOut,
                     engine->tenHBF16_10240, engine->tenHI8_10240,

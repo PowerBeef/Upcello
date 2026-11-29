@@ -73,10 +73,15 @@ public struct HardwareProfile: Codable, Equatable, Sendable {
     }
 
     public func defaultTier(isMacOS: Bool) -> ComputeTier {
+        _ = isMacOS
+        return .studio
+    }
+
+    /// Uses the bit-exact 512 MiB strip-tiled activation heap on 12 GB iOS/iPadOS devices
+    /// (verified 613.7 MiB dirty footprint on physical iPhone 17 Pro with 0.0 diff vs. 768 MiB).
+    public func prefersStrip512MiB(isMacOS: Bool) -> Bool {
+        if isMacOS { return false }
         let sixteenGiBThreshold = (Self.macOSMinimumMemoryBytes * 95) / 100
-        if isMacOS || physicalMemoryBytes >= sixteenGiBThreshold {
-            return .studio
-        }
-        return .compact
+        return physicalMemoryBytes < sixteenGiBThreshold
     }
 }

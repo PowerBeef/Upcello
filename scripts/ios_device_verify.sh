@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Automated Physical iPhone/iPad (Apple10+, iOS 27+) Verification Runner:
 #   1. Builds & signs UpcelloiOS + UpcelloiOSTests + UpcelloiOSUITests
-#   2. Stages Compact UPCM weights + oracle & real-photo inputs onto the connected device
-#   3. Runs hosted hardware smoke, 3x oracle benchmark + 27-bucket MTL4CounterHeap telemetry,
+#   2. Stages Studio UPCM weights (4.20 GB) + oracle & real-photo inputs onto the connected device
+#   3. Runs hosted hardware smoke, 3x Studio 512 MiB strip oracle benchmark + 25-bucket MTL4CounterHeap telemetry,
 #      multi-tile GPS/IPTC hygiene + bit-exact checkpoint resume, and 4K 25-tile soak
 #   4. Runs full automated XCUITest suite (Onboarding, Drawer, Settings Self-Check,
 #      Share Inbox handoff -> Preview -> 4x Upscale -> Export Sheet -> History -> Telemetry)
@@ -136,14 +136,14 @@ xcodebuild \
     -only-testing:UpcelloiOSTests/UpcelloiOSDeviceVerificationTests/test01_HardwareEligibilityStorageProtectionAndMetal4Smoke \
     test-without-building </dev/null
 
-# 4. Stage Compact model + oracle & real-photo inputs directly into Documents/ (always writable on device)
-COMPACT_MODEL="$PROJECT_DIR/Models/packed/kandinsky-sr2-compact.upcello"
-if [[ ! -f "$COMPACT_MODEL" ]]; then
-    echo "Error: Missing $COMPACT_MODEL on host Mac." >&2
+# 4. Stage Studio model + oracle & real-photo inputs directly into Documents/ (always writable on device)
+STUDIO_MODEL="$PROJECT_DIR/Models/packed/kandinsky-sr2-studio.upcello"
+if [[ ! -f "$STUDIO_MODEL" ]]; then
+    echo "Error: Missing $STUDIO_MODEL on host Mac." >&2
     exit 1
 fi
 
-# Pull test01 smoke report to check if compactModelInstalled is already true in ModelStore
+# Pull test01 smoke report to check if studioModelInstalled is already true in ModelStore
 xcrun devicectl device copy from \
     --device "$DEVICE_UDID" \
     --domain-type appDataContainer \
@@ -152,24 +152,24 @@ xcrun devicectl device copy from \
     --destination "$OUT_DIR/ios_hardware_smoke_report.json" >/dev/null 2>&1 || true
 
 REMOTE_HAS_MODEL=0
-if [[ -f "$OUT_DIR/ios_hardware_smoke_report.json" ]] && grep -q '"compactModelInstalled" : true' "$OUT_DIR/ios_hardware_smoke_report.json"; then
+if [[ -f "$OUT_DIR/ios_hardware_smoke_report.json" ]] && grep -q '"studioModelInstalled" : true' "$OUT_DIR/ios_hardware_smoke_report.json"; then
     REMOTE_HAS_MODEL=1
 fi
-if [[ "$REMOTE_HAS_MODEL" -eq 0 ]] && xcrun devicectl device info files --device "$DEVICE_UDID" --domain-type appDataContainer --domain-identifier "$BUNDLE_ID" --subdirectory "Documents" 2>/dev/null | grep -q "kandinsky-sr2-compact.upcello"; then
+if [[ "$REMOTE_HAS_MODEL" -eq 0 ]] && xcrun devicectl device info files --device "$DEVICE_UDID" --domain-type appDataContainer --domain-identifier "$BUNDLE_ID" --subdirectory "Documents" 2>/dev/null | grep -q "kandinsky-sr2-studio.upcello"; then
     REMOTE_HAS_MODEL=1
 fi
 
-LOCAL_MODEL_SIZE="$(stat -f%z "$COMPACT_MODEL")"
+LOCAL_MODEL_SIZE="$(stat -f%z "$STUDIO_MODEL")"
 if [[ "$REMOTE_HAS_MODEL" -eq 0 ]]; then
-    echo "==> Copying kandinsky-sr2-compact.upcello ($(numfmt --to=iec "$LOCAL_MODEL_SIZE" 2>/dev/null || echo "${LOCAL_MODEL_SIZE} B")) to iPhone Documents/..."
+    echo "==> Copying kandinsky-sr2-studio.upcello ($(numfmt --to=iec "$LOCAL_MODEL_SIZE" 2>/dev/null || echo "${LOCAL_MODEL_SIZE} B")) to iPhone Documents/..."
     xcrun devicectl device copy to \
         --device "$DEVICE_UDID" \
         --domain-type appDataContainer \
         --domain-identifier "$BUNDLE_ID" \
-        --source "$COMPACT_MODEL" \
-        --destination "Documents/kandinsky-sr2-compact.upcello"
+        --source "$STUDIO_MODEL" \
+        --destination "Documents/kandinsky-sr2-studio.upcello"
 else
-    echo "==> kandinsky-sr2-compact.upcello already present on iPhone (reusing)."
+    echo "==> kandinsky-sr2-studio.upcello already present on iPhone (reusing)."
 fi
 
 echo "==> Staging oracle and photographic test inputs into device Documents/..."
@@ -215,7 +215,7 @@ xcodebuild \
     test-without-building </dev/null
 fi
 
-COMPACT_MODEL="$PROJECT_DIR/Models/packed/kandinsky-sr2-compact.upcello"
+STUDIO_MODEL="$PROJECT_DIR/Models/packed/kandinsky-sr2-studio.upcello"
 rm -rf "$OUT_DIR/ios-ui-phase1.xcresult" "$OUT_DIR/ios-ui-phase2.xcresult" "$OUT_DIR/ios-stage-inbox.xcresult"
 
 # 6. Run XCUITest Phase 1 (Onboarding, Drawer, Batch, History, Settings, Live Metal 4.1 Self-Check + Telemetry Toggle)
@@ -270,20 +270,14 @@ mkdir -p "$OUT_DIR/screenshots/phase1" "$OUT_DIR/screenshots/phase2"
 xcrun xcresulttool export attachments --path "$OUT_DIR/ios-ui-phase1.xcresult" --output-path "$OUT_DIR/screenshots/phase1" || true
 xcrun xcresulttool export attachments --path "$OUT_DIR/ios-ui-phase2.xcresult" --output-path "$OUT_DIR/screenshots/phase2" || true
 
-# 9. Generate Mac Reference & Mac Compact outputs on wildlife_384x256.png for cross-silicon parity
+# 9. Generate Mac Studio output on wildlife_384x256.png for cross-silicon parity
 CLI_BIN="$PROJECT_DIR/build/DerivedData/Build/Products/Release/upcello"
-if [[ -x "$CLI_BIN" && -f "$COMPACT_MODEL" ]]; then
-    echo "==> Generating Apple M6 Mac Compact & Studio baselines for cross-silicon image quality analysis..."
+if [[ -x "$CLI_BIN" && -f "$STUDIO_MODEL" ]]; then
+    echo "==> Generating Apple M6 Mac Studio baseline for cross-silicon image quality analysis..."
     "$CLI_BIN" upscale "$OUT_DIR/staged-inputs/wildlife_384x256.png" \
-        --output "$OUT_DIR/mac-reference/mac_wildlife_x4_compact.png" \
-        --model "$COMPACT_MODEL" \
+        --output "$OUT_DIR/mac-reference/mac_wildlife_x4_studio.png" \
+        --model "$STUDIO_MODEL" \
         --scale 4 --creativity 4 --format png --bit-depth 8 --strip-gps --json >/dev/null || true
-    if [[ -f "$PROJECT_DIR/Models/packed/kandinsky-sr2-studio.upcello" ]]; then
-        "$CLI_BIN" upscale "$OUT_DIR/staged-inputs/wildlife_384x256.png" \
-            --output "$OUT_DIR/mac-reference/mac_wildlife_x4_studio.png" \
-            --model "$PROJECT_DIR/Models/packed/kandinsky-sr2-studio.upcello" \
-            --scale 4 --creativity 4 --format png --bit-depth 8 --strip-gps --json >/dev/null || true
-    fi
 fi
 
 # 10. Run deterministic Python image quality & cross-silicon analysis
@@ -322,41 +316,36 @@ def run_compare(name: str, cand: Path, ref: Path, baseline: Path | None = None, 
     return json.loads(out_json.read_text())
 
 comparisons = {}
-comparisons["iphone_compact_vs_pytorch_bf16_golden"] = run_compare(
-    "iphone_compact_vs_pytorch_bf16_golden",
-    dev_out / "ios_compact_oracle_tile.f32",
+comparisons["iphone_studio_vs_pytorch_bf16_golden"] = run_compare(
+    "iphone_studio_vs_pytorch_bf16_golden",
+    dev_out / "ios_studio_oracle_tile.f32",
     proj_dir / "golden-dumps/e2e_pytorch_golden.png",
     proj_dir / "golden-dumps/e2e_bicubic_in.png",
-    out_dir / "proof_iphone_compact_vs_pytorch_golden.png",
+    out_dir / "proof_iphone_studio_vs_pytorch_golden.png",
 )
-comparisons["iphone_compact_vs_mac_m6_compact_oracle"] = run_compare(
-    "iphone_compact_vs_mac_m6_compact_oracle",
-    dev_out / "ios_compact_oracle_tile.f32",
-    proj_dir / "golden-dumps/quality-audit-1.0/upcello_compact_tile.f32",
+comparisons["iphone_studio_vs_mac_m6_studio_oracle"] = run_compare(
+    "iphone_studio_vs_mac_m6_studio_oracle",
+    dev_out / "ios_studio_oracle_tile.f32",
+    proj_dir / "golden-dumps/quality-audit-1.0/upcello_studio_tile.f32",
     proj_dir / "golden-dumps/e2e_bicubic_in.png",
-    out_dir / "proof_iphone_vs_mac_m6_compact.png",
+    out_dir / "proof_iphone_vs_mac_m6_studio.png",
 )
 comparisons["iphone_wildlife_uninterrupted_vs_checkpoint_resumed"] = run_compare(
     "iphone_wildlife_uninterrupted_vs_checkpoint_resumed",
-    dev_out / "ios_wildlife_x4_compact_resumed.png",
-    dev_out / "ios_wildlife_x4_compact.png",
+    dev_out / "ios_wildlife_x4_studio_resumed.png",
+    dev_out / "ios_wildlife_x4_studio.png",
 )
-comparisons["iphone_wildlife_compact_vs_mac_m6_compact"] = run_compare(
-    "iphone_wildlife_compact_vs_mac_m6_compact",
-    dev_out / "ios_wildlife_x4_compact.png",
-    out_dir / "mac-reference/mac_wildlife_x4_compact.png",
-    None,
-    out_dir / "proof_iphone_vs_mac_wildlife_compact.png",
-)
-comparisons["iphone_wildlife_compact_vs_mac_m6_studio"] = run_compare(
-    "iphone_wildlife_compact_vs_mac_m6_studio",
-    dev_out / "ios_wildlife_x4_compact.png",
+comparisons["iphone_wildlife_studio_vs_mac_m6_studio"] = run_compare(
+    "iphone_wildlife_studio_vs_mac_m6_studio",
+    dev_out / "ios_wildlife_x4_studio.png",
     out_dir / "mac-reference/mac_wildlife_x4_studio.png",
+    None,
+    out_dir / "proof_iphone_vs_mac_wildlife_studio.png",
 )
 comparisons["iphone_4k_25tile_self_seam_check"] = run_compare(
     "iphone_4k_25tile_self_seam_check",
-    dev_out / "ios_4k_25tile_compact.png",
-    dev_out / "ios_4k_25tile_compact.png",
+    dev_out / "ios_4k_25tile_studio.png",
+    dev_out / "ios_4k_25tile_studio.png",
 )
 
 summary_path = out_dir / "ios_quality_analysis_summary.json"

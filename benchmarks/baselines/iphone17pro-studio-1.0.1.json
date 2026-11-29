@@ -1,0 +1,124 @@
+{
+  "deviceName": "Apple A19 Pro GPU",
+  "deviceModel": "iPhone18,1 (iPhone 17 Pro)",
+  "osVersion": "iOS 27.2.1 (24B156)",
+  "xcodeVersion": "Xcode 27.2 (27B52)",
+  "appVersion": "1.0.1 (101)",
+  "timestampISO8601": "2026-11-29T11:53:03Z",
+  "physicalMemoryGiB": 11.448,
+  "recommendedMaxWorkingSetGiB": 8.0,
+  "initialAvailableProcMemoryGiB": 5.969,
+  "supportsApple10": true,
+  "supportsMetal4": true,
+  "modelTierID": "kandinsky-sr2-studio",
+  "strip512Mode": true,
+  "heapMiB": 512,
+  "stripVsFullMaxAbsDiff": 0.0,
+  "smoke": {
+    "w8a8BenchTOPS": 12.163,
+    "w8a8GpuMilliseconds": 4.414,
+    "w8a8MaxAbsError": 0.0,
+    "w4a16BenchTFLOPS": 4.046,
+    "w4a16GpuMilliseconds": 13.269,
+    "w4a16MaxAbsError": 0.0,
+    "erfGeluExact": true
+  },
+  "psoLoad": {
+    "warmArchiveLoadMs512": 3.755,
+    "warmTotalInitMs512": 18.254,
+    "warmArchiveLoadMs768": 3.651,
+    "warmTotalInitMs768": 8.906
+  },
+  "oracleTile1024Strip512": {
+    "runs": 3,
+    "heapMiB": 512,
+    "bestTotalGpuMs": 10886.883,
+    "meanTotalGpuMs": 11515.660,
+    "meanVaeEncMs": 1901.867,
+    "meanDitMs": 5507.981,
+    "meanVaeDecMs": 4105.813,
+    "effectiveTFLOPSMean": 4.887,
+    "effectiveTFLOPSBest": 5.169,
+    "peakFootprintMiB": 613.705,
+    "minAvailableProcMemoryMiB": 5533.295,
+    "metalAllocatedMiB": 4538.844,
+    "thermalState": "nominal",
+    "perRunTotalGpuMs": [
+      10886.883,
+      11603.770,
+      12056.328
+    ],
+    "parityVsPyTorchBF16": {
+      "psnrRgbDb": 43.98,
+      "psnrLumaDb": 44.356,
+      "ssim": 0.99286,
+      "msSsim": 0.99728,
+      "deltaE2000Mean": 0.5686,
+      "deltaE2000P95": 1.5626,
+      "deltaE2000Below1Pct": 86.2,
+      "deltaE2000Below2Pct": 97.46,
+      "sharpnessGainVsBicubic": 1.7998,
+      "psnrGainVsBicubicDb": 18.963,
+      "meanSeamRatio": 0.9366
+    },
+    "parityVsMacM6Studio": {
+      "psnrRgbDb": 44.829,
+      "psnrLumaDb": 45.189,
+      "ssim": 0.99466,
+      "msSsim": 0.99794,
+      "deltaE2000Mean": 0.4666,
+      "deltaE2000Below1Pct": 89.69,
+      "deltaE2000Below2Pct": 98.01,
+      "sharpnessRatio": 0.9969
+    }
+  },
+  "oracleTile1024Full768": {
+    "runs": 3,
+    "heapMiB": 768,
+    "bestTotalGpuMs": 11923.417,
+    "meanTotalGpuMs": 12216.647,
+    "meanVaeEncMs": 1866.658,
+    "meanDitMs": 6033.171,
+    "meanVaeDecMs": 4316.818,
+    "peakFootprintMiB": 888.486,
+    "minAvailableProcMemoryMiB": 5260.936,
+    "metalAllocatedMiB": 4794.844,
+    "thermalState": "nominal",
+    "perRunTotalGpuMs": [
+      11923.417,
+      12199.707,
+      12526.817
+    ]
+  },
+  "realPhotoWildlife1536x1024": {
+    "tiles": 2,
+    "pngTotalGpuMs": 24605.005,
+    "gpsStrippedVerified": true,
+    "displayP3AndIPTCPreserved": true,
+    "parityVsMacM6Studio": {
+      "psnrRgbDb": 39.163,
+      "psnrLumaDb": 39.393,
+      "ssim": 0.98812,
+      "msSsim": 0.99561,
+      "deltaE2000Mean": 0.6603,
+      "deltaE2000Below1Pct": 83.55,
+      "sharpnessRatio": 0.9991,
+      "meanSeamRatio": 1.0064
+    }
+  },
+  "soak4K4096x4096": {
+    "tiles": 25,
+    "heapMiB": 768,
+    "totalGpuSeconds": 338.565,
+    "totalWallSeconds": 340.530,
+    "meanTileGpuMs": 13542.521,
+    "peakFootprintMiB": 1258.315,
+    "minAvailableProcMemoryMiB": 4949.545,
+    "startThermalState": "nominal",
+    "endThermalState": "fair",
+    "nominalTileCount": 19,
+    "fairTileCount": 6,
+    "seamBoundariesChecked": 28,
+    "meanSeamRatio": 1.0370
+  }
+}

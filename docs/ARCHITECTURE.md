@@ -102,13 +102,12 @@ graph TD
 
 ### Canonical Pre-Baked Model Catalog (`huggingface.co/PowerBeef02/Upcello-Models`)
 
-Reproducible offline packaging via `tools/model-packer/` turns a pinned upstream commit of `kandinskylab/Kandinsky-ImageSR-2.0` (`10.42 GB` raw) into 3 immutable, chunk-SHA-256-verified `.upcello` (`UPCM` v1) containers:
+Reproducible offline packaging via `tools/model-packer/` turns a pinned upstream commit of `kandinskylab/Kandinsky-ImageSR-2.0` (`10.42 GB` raw) into 2 immutable, chunk-SHA-256-verified `.upcello` (`UPCM` v1) containers:
 
-| Catalog ID | UI Name | Auto-Selected On | Download Size | Activation Heap | Peak App RAM (8K) | Quality Gate |
+| Catalog ID | UI Name | Auto-Selected On | Download Size | Activation Heap | Peak App RAM / Dirty RAM | Quality Gate |
 |---|---|---|---:|---:|---:|---|
-| `kandinsky-sr2-compact` | **Compact** | iOS/iPadOS 27 (`12 GB`) | **`3.05 GB`** (`2.84 GiB`) | `512 MiB` | **`3.82 GiB`** | `36.13 dB PSNR` / `0.9737 SSIM` |
-| `kandinsky-sr2-studio` | **Studio** | macOS 27 (`16 GB+`) & `16 GB` iPad Pro | **`4.20 GB`** (`3.91 GiB`) | `768 MiB` | **`5.12 GiB`** | `44.08 dB PSNR` / `0.9945 SSIM` |
-| `kandinsky-sr2-reference` | **Reference** | Optional Mac Pro (`≥ 24 GB` rec.) | **`8.13 GB`** (`7.57 GiB`) | `768 MiB` | **`8.81 GiB`** | `48.42 dB PSNR` / `0.9970 SSIM` (BF16) |
+| `kandinsky-sr2-studio` | **Studio** *(Default)* | All supported Macs (`16 GB+`), iPhones (`12 GB`) & iPads (`12 GB+`) | **`4.20 GB`** (`3.91 GiB`) | `512 MiB` (12 GB iOS) / `768 MiB` (16 GB+) | **`5.12 GiB`** Mac / **`0.60 GiB`** dirty iOS | `43.90 - 43.98 dB PSNR` / `0.9973 MS-SSIM` (`0.57` ΔE₀₀) |
+| `kandinsky-sr2-reference` | **Reference** *(Optional)* | Optional Pro Mac / 16 GB+ iPad (`≥ 24 GB` rec.) | **`8.13 GB`** (`7.57 GiB`) | `768 MiB` | **`8.81 GiB`** | `48.15 dB PSNR` / `0.9986 MS-SSIM` (`0.42` ΔE₀₀, BF16) |
 
 ---
 

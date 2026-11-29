@@ -14,7 +14,7 @@ Paste ONLY the block inside the fenced section below into **App Store Connect > 
 Upcello v1.0.1 - App Review Notes (Guideline 2.1 Checklist)
 
 1. Physical-Device Screen Recording
-Attached in App Review Information > Attachment: unedited capture on a physical iPhone 17 Pro (iOS 27.2.1) showing app launch, model storage verification (Compact 3.05 GB), selecting a photo, 1-tile preview, 4x upscale with Split-Curtain Wipe and zoom inspection, Export Sheet with native Photos add-only permission prompt, Share Extension handoff, and Settings.
+Attached in App Review Information > Attachment: unedited capture on a physical iPhone 17 Pro (iOS 27.2.1) showing app launch, model storage verification (Studio 4.20 GB), selecting a photo, 1-tile preview, 4x upscale with Split-Curtain Wipe and zoom inspection, Export Sheet with native Photos add-only permission prompt, Share Extension handoff, and Settings.
 
 2. Purpose, Target Audience & Value
 Upcello is a local-first AI image super-resolution darkroom for photographers, illustrators, and creatives. It restores soft photos, tight crops, and artwork at x1 Enhance, x2, or x4 up to 8192x8192 natively on Apple Silicon using a custom Swift 6 + Metal 4.1 engine (Kandinsky-ImageSR-2.0 + FLUX.1 VAE). It preserves Display P3/sRGB/Adobe RGB ICC profiles, 8/16-bit PNG/TIFF/HEIC/JPEG, Apple ProRAW/DNG, EXIF/IPTC metadata (with GPS stripping on by default), and ISO 21496-1 HDR Gain Maps entirely on device.
@@ -22,8 +22,8 @@ Upcello is a local-first AI image super-resolution darkroom for photographers, i
 3. Step-by-Step Review Instructions
 - Hardware requirement: Requires an Apple10+ GPU (A19 Pro or M5+) with 12 GB+ RAM (iPhone 17 Pro/Pro Max/Air, M5 iPad Pro) running iOS/iPadOS 27.0+. Older devices cleanly display an unsupported-hardware screen without crashing.
 - No account, login, or paywall: Upcello is 100% free with no sign-in or in-app purchases.
-- First launch: The Model Setup screen discloses the exact download size upfront (Compact 3.05 GB on 12 GB devices; Studio 4.20 GB optional on 16 GB+ iPads) per Guideline 4.2.3(ii), with pause/resume/cancel, SHA-256 verification, and iCloud backup exclusion (Guideline 2.23). Tap Download once.
-- Core workflow: Tap Select Photo or Open File > pick Scale (x1/x2/x4) and Creativity (0-8) > tap Preview (1 tile, ~10-11 s on iPhone 17 Pro) or Upscale > drag the Split-Curtain Wipe or zoom 1:1/200%/400% > tap Export > Save to Photos (triggers native Photos add-only prompt), Save to Files, or Share.
+- First launch: The Model Setup screen discloses the exact download size upfront (Studio 4.20 GB default on all supported iPhone/iPad models, running over a 512 MiB strip-tiled heap on 12 GB devices; Reference 8.13 GB optional on 16 GB+ iPads) per Guideline 4.2.3(ii), with pause/resume/cancel, SHA-256 verification, and iCloud backup exclusion (Guideline 2.23). Tap Download once.
+- Core workflow: Tap Select Photo or Open File > pick Scale (x1/x2/x4) and Creativity (0-8) > tap Preview (1 tile, ~11 s on iPhone 17 Pro) or Upscale > drag the Split-Curtain Wipe or zoom 1:1/200%/400% > tap Export > Save to Photos (triggers native Photos add-only prompt), Save to Files, or Share.
 - Extensions & Background GPU: Share an image from Photos/Files via "Upscale in Upcello"; long jobs continue via BGContinuedProcessingTaskRequest (.gpu) with Dynamic Island Live Activity and bit-exact per-tile thermal checkpoints.
 - Diagnostics: Settings > Performance includes a Metal 4.1 Hardware Self-Check.
 

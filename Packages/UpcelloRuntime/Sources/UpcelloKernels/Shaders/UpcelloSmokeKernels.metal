@@ -60,7 +60,7 @@ kernel void upcello_smoke_matmul_w8a8(
     }
 }
 
-// Mobile Compact bulk blocks (3..46):
+// Apple10+ hardware smoke probe: Dual-Scale W4A16-BF16(UE8M0 blk-32) matmul2d.
 // Dual-Scale W4A16-BF16 using hardware-exact UE8M0 block-32 scales + FP32 fine per-channel scale.
 using W4ScaledTensor = tensor<
     device int4b_format,
@@ -100,7 +100,7 @@ kernel void upcello_smoke_matmul_w4a16_bf16(
     }
 }
 
-// Mobile Compact bulk FFN blocks (3..46):
+// Apple10+ hardware smoke probe: unscaled W4A8 (int8 x int4 -> int32) matmul2d.
 // Unscaled FWHT-128 Clip-W4A8 (`int8_t x int4b_format -> int32_t`, 25.7 TOPS on Apple10/11!).
 // Zero UE8M0 scale plane: FP32 actScale * chScale applied once in register epilogue.
 kernel void upcello_smoke_matmul_w4a8_i8xi4(

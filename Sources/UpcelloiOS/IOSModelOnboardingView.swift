@@ -145,8 +145,7 @@ struct IOSModelOnboardingView: View {
         let exactSizeStr = ByteCountFormatter.string(fromByteCount: Int64(entry.approximateBytes), countStyle: .file)
         let accent: Color = {
             switch entry.tier {
-            case .compact: UpcelloTheme.Brand.prism
-            case .studio: UpcelloTheme.Brand.glacier
+            case .studio: UpcelloTheme.Brand.prism
             case .reference: UpcelloTheme.Brand.lavender
             }
         }()
@@ -264,10 +263,8 @@ struct IOSModelOnboardingView: View {
 
     private func tierDescription(for tier: ComputeTier) -> String {
         switch tier {
-        case .compact:
-            "Hybrid W8A8 + FWHT-128 W4A8 engineered specifically for 12 GB iPhone and iPad with a 512 MiB GPU activation heap."
         case .studio:
-            "Full 50-block SmoothQuant W8A8 matching upstream PyTorch BF16 below human perceptual JND (0.57 ΔE₀₀). Ideal for 16 GB+ M5 iPad Pro."
+            "Full 50-block SmoothQuant W8A8 matching upstream PyTorch BF16 below human perceptual JND (43.98 dB PSNR, 0.57 ΔE₀₀). Runs with a bit-exact 512 MiB strip heap on 12 GB iPhone and iPad."
         case .reference:
             "Unquantized pre-baked BF16 weights for archival reference fidelity. Best reserved for 16 GB+ iPads with ample free storage."
         }

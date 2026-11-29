@@ -48,22 +48,10 @@ public enum ModelCatalog {
 
     public static let entries: [ModelCatalogEntry] = [
         ModelCatalogEntry(
-            id: ComputeTier.compact.rawValue,
-            tier: .compact,
-            displayName: "Compact",
-            summary: "Hybrid Attention W8A8 + Bulk FFN FWHT-128 W4A8 (36.13 dB / 0.974 SSIM E2E, 512 MiB unified iOS heap). Auto-selected for 12 GB iPhone and iPad.",
-            hostingRepo: hostingRepo,
-            filename: "kandinsky-sr2-compact.upcello",
-            approximateBytes: 3_049_209_856,
-            sha256: "10298e4043a524e013d28ba7b10b3238ccb1e685e7be52e884df0db9a20ad158",
-            downloadURL: URL(string: "https://huggingface.co/PowerBeef02/Upcello-Models/resolve/main/kandinsky-sr2-compact.upcello")!,
-            activationHeapMiB: 512
-        ),
-        ModelCatalogEntry(
             id: ComputeTier.studio.rawValue,
             tier: .studio,
             displayName: "Studio",
-            summary: "All 50 blocks in SmoothQuant W8A8 (44.08 dB / 0.994 SSIM E2E, 5.60 s/tile on Apple M6). Default for M5+ Macs and 16 GB+ iPads.",
+            summary: "All 50 blocks in SmoothQuant W8A8 (43.98 dB / 0.997 MS-SSIM vs. BF16; 512 MiB strip heap on 12 GB iOS, 768 MiB on 16 GB+ Macs and iPads). Default across all supported Apple10+ devices.",
             hostingRepo: hostingRepo,
             filename: "kandinsky-sr2-studio.upcello",
             approximateBytes: 4_204_118_016,
@@ -75,7 +63,7 @@ public enum ModelCatalog {
             id: ComputeTier.reference.rawValue,
             tier: .reference,
             displayName: "Reference",
-            summary: "Pre-baked lossless BF16 weights (48.42 dB / 0.997 SSIM E2E, 26 baked timesteps: x1, x2, x4). Optional download for 24 GB+ Macs.",
+            summary: "Pre-baked lossless BF16 weights (48.15 dB / 0.999 MS-SSIM vs. BF16, 26 baked timesteps: x1, x2, x4). Optional archival download for 16 GB+ Macs and iPads.",
             hostingRepo: hostingRepo,
             filename: "kandinsky-sr2-reference.upcello",
             approximateBytes: 8_128_036_864,
@@ -86,7 +74,7 @@ public enum ModelCatalog {
     ]
 
     public static func entry(for tier: ComputeTier) -> ModelCatalogEntry {
-        entries.first { $0.tier == tier } ?? entries[1]
+        entries.first { $0.tier == tier } ?? entries[0]
     }
 
     public static func entry(id: String) -> ModelCatalogEntry? {

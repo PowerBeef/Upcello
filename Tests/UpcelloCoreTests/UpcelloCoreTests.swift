@@ -28,7 +28,7 @@ struct UpcelloCoreTests {
             supportsMetal4: true,
             physicalMemoryBytes: 12 * 1_073_741_824
         )
-        #expect(DeviceProfilePolicy.evaluate(iphone17Pro) == .supported(defaultTierID: "kandinsky-sr2-compact"))
+        #expect(DeviceProfilePolicy.evaluate(iphone17Pro) == .supported(defaultTierID: "kandinsky-sr2-studio"))
 
         let m5iPadPro16 = DeviceCapabilitiesSnapshot(
             platform: .iOS,
@@ -94,11 +94,10 @@ struct UpcelloCoreTests {
         #expect(critical.shouldPauseAtTileBoundary)
     }
 
-    @Test("ModelCatalog exposes 3 canonical pre-baked tiers on PowerBeef02/Upcello-Models")
+    @Test("ModelCatalog exposes 2 canonical pre-baked tiers on PowerBeef02/Upcello-Models")
     func modelCatalogEntries() {
         #expect(ModelCatalog.hostingRepo == "PowerBeef02/Upcello-Models")
-        #expect(ModelCatalog.entries.count == 3)
-        #expect(ModelCatalog.entry(for: .compact).activationHeapMiB == 512)
+        #expect(ModelCatalog.entries.count == 2)
         #expect(ModelCatalog.entry(for: .studio).activationHeapMiB == 768)
         #expect(ModelCatalog.entry(for: .reference).activationHeapMiB == 768)
     }
