@@ -141,6 +141,22 @@ codesign --force --options runtime --timestamp \
 codesign --verify --deep --strict --verbose=2 "$APP_OUT"
 echo "    Upcello.app signature verified strict."
 
+staple_with_retry() {
+    local target="$1"
+    local attempt=1
+    while [[ $attempt -le 4 ]]; do
+        if xcrun stapler staple "$target"; then
+            xcrun stapler validate "$target"
+            return 0
+        fi
+        echo "    Stapler attempt ${attempt} failed (transient CloudKit blip); retrying in 5s..." >&2
+        sleep 5
+        attempt=$((attempt + 1))
+    done
+    echo "ERROR: stapler failed for $target after 4 attempts." >&2
+    return 1
+}
+
 # 6. Notarize & staple Upcello.app BEFORE creating its DMG so Upcello.app carries an offline ticket too
 if [[ $SKIP_NOTARIZE -eq 0 ]]; then
     APP_NOTARY_ZIP="$DIST_DIR/Upcello-${VERSION}-notary.zip"
@@ -161,8 +177,7 @@ if status != "Accepted":
 ' "$DIST_DIR/notarization-app.json"
 
     echo "==> Stapling notarization ticket to Upcello.app..."
-    xcrun stapler staple "$APP_OUT"
-    xcrun stapler validate "$APP_OUT"
+    staple_with_retry "$APP_OUT"
     rm -f "$APP_NOTARY_ZIP"
 fi
 
@@ -350,8 +365,7 @@ if status != "Accepted":
 ' "$DIST_DIR/notarization-${label}.json"
 
         echo "==> Stapling notarization ticket to $(basename "$dmg_path")..."
-        xcrun stapler staple "$dmg_path"
-        xcrun stapler validate "$dmg_path"
+        staple_with_retry "$dmg_path"
     done
 fi
 
