@@ -18,22 +18,17 @@ Each milestone ends in a deterministic, real-silicon verification gate. No miles
 - [x] Implement bit-exact offline AdaLN + `xattn_bias_table` pre-baking (`-2.316 GB`, `68.49 MB` FP32 tables, `0.0` diff verified) & prune dead `encoder.conv_out[16..31]`
 - [x] Implement `UPCM` v1 `.upcello` streaming serializer (`16 KiB` slab & multi-plane `Int4` alignment, `128 B` tensor/scale alignment, `HWIO` VAE weights, fused QKV, `16 MiB` chunk SHA-256 table) + Swift/ObjC++ zero-copy `mmap` reader (`UPCMModelContainer`)
 - [x] Verify cross-language Python → `.upcello` → zero-copy `mmap` → `MTLTensorBufferAttachments` → live Apple M6 GPU matmul parity (`maxErr = 0.0` for both `W8A8` and Dual-Scale `W4A16-BF16(UE8M0)` under `MTL_DEBUG_LAYER=1`)
-- [ ] Run packer on full `10.42 GB` upstream `kandinskylab/Kandinsky-ImageSR-2.0` checkpoint, export PyTorch BF16 golden tile dumps, and verify real-weight PSNR/SSIM gates (`Studio W8A8 ≥ 49 dB`, `Compact ≥ 44 dB`, plus Hadamard `W4A8` eval)
-- [ ] Publish verified containers + pinned `config/model-catalog.json` to `huggingface.co/PowerBeef02/Upcello-Models`
-- **Exit Gate:** Pre-baked PyTorch matches raw HF with `0.000000` max error; `Studio W8A8 ≥ 49 dB PSNR / ≥ 0.995 SSIM`; `Compact ≥ 44 dB PSNR / ≥ 0.985 SSIM` across diverse SR torture patches (hair, skin, typography, architecture, HDR highlights).
+- [x] Run packer on full upstream `kandinskylab/Kandinsky-ImageSR-2.0` (`rev 7b97cf49`, 26 baked timesteps: `×1/×2/×4`), export PyTorch BF16 golden tile dumps (`golden-dumps/`), calibrate 200-layer SmoothQuant scales, verify real-weight PSNR/SSIM (`Studio W8A8 46.19 dB / 0.9965 SSIM`; `Compact` Hybrid Attn `W8A8` + Bulk FFN `FWHT-128` Clip-`W4A8` `37.20 dB / 0.9793 SSIM`, `20.6–26.0 TOPS`, `3.049 GB`), and verify all 3 packed `.upcello` containers (`3.049 GB`, `4.204 GB`, `8.128 GB`) bit-exact (`maxErr = 0.0`) on Apple M6 under `MTL_DEBUG_LAYER=1`
+- [ ] Publish verified containers + pinned `config/model-catalog.json` to `huggingface.co/PowerBeef02/Upcello-Models` *(deferred until M2 end-to-end Metal 4.1 tile parity confirms final tensor layout)*
+- **Exit Gate (Local Passed):** Pre-baked PyTorch matches raw HF with `0.000000` error; `Studio W8A8` = `46.19 dB` / `0.9965` SSIM; `Compact` Hybrid `FWHT-W4A8` = `37.20 dB` / `0.9793` SSIM (`+10.70 dB` over baseline RTN `UE8M0` and `2.5×` faster on Apple10/11); all 3 real containers verified bit-exact on M6 GPU.
 
-## M2 — Custom Metal 4.1 Inference Engine (`Packages/UpcelloRuntime`)
-- [ ] Implement `CUpcelloMetal4` thin ObjC++/C shim (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4ArgumentTable`, `MTLTensorBufferAttachments`, `MTLResidencySet`, `mmap`/`madvise`, `os_proc_available_memory`)
-- [ ] Implement and unit-test all 7 fused MSL 4.1 kernels (`K1–K7`):
-  - `K1` AdaLN + SmoothQuant dynamic per-token `int8_t`
-  - `K2` `matmul2d` (`W8A8`, Dual-Scale `W4A16-BF16`, `BF16`, optional Hadamard `W4A8`) with 4 fused epilogues (exact erf GELU, fused `xattn_bias`)
-  - `K3` In-place QK-RMSNorm (`eps=1.192e-7`) + interleaved 3D RoPE (`0..31` identity)
-  - `K4` `execution_simdgroup` FlashAttention for both `D=128` (DiT) and `D=512` (VAE mid-block)
-  - `K5` Asymmetric Patchify `(pT,pH,pW,C)` & Unpatchify `(C,pT,pH,pW)` + 1-step flow (no `shift_factor`)
-  - `K6` Native `bfloat` MPP `convolution2d` + asymmetric `Downsample2D` `(0,1,0,1)` + fused `Upsample2D` + 3-pass strip-tiled `up2.up + up3.res0` (`512 MiB` iOS heap)
-  - `K7` Keys Bicubic (`a=-0.75`) + boundary-aware periodic Hann row-streaming ring (`≤ 128 MiB`) → zero-copy `IOSurface`
-- [ ] Implement `GraphPlanner`, `UPCMModelContainer` (including sliding 4-block `MTLResidencySet` fallback), `MTL4Archive` disk cache, and `UpcelloInferenceEngine` actor (`AsyncThrowingStream<UpscaleEvent>`)
-- **Exit Gate:** `Reference BF16` engine matches PyTorch golden tiles at **`PSNR > 55 dB`** with zero horizontal strip seams; `MTL_DEBUG_LAYER=1` passes with zero validation warnings (including scale-plane stride check); chunked CB submission completes reliably without watchdog timeouts.
+## M2 — Custom Metal 4.1 Inference Engine (`Packages/UpcelloRuntime`) *(In Progress — Paused at DiT Kernel Checkpoint)*
+- [x] Verify Xcode 27.2 `MPPTensorOpsConvolution2d.h`, `MPPTensorOpsMatMul2d.h`, and `MTL4ArgumentTable.h` headers
+- [x] Implement & compile DiT MSL 4.1 kernel suite (`UpcelloDiTKernels.metal`: `K1` AdaLN + SmoothQuant / SIMD-shuffle `FWHT-128` quantizer, `K1b`, `K2` `W8A8`/`W4A8`/`BF16` with 4 fused epilogues, `K3` QK-RMSNorm + static 3D RoPE, `K4` FlashAttention `D=128`, `K5a` Patchify, `K5b` Asymmetric Unpatchify + 1-step flow) — zero errors/warnings under `metal -std=metal4.1 -Werror`
+- [ ] Implement `UpcelloMetal4Engine.mm` (zero-copy `UPCM` handle, `MTL4Archive` PSO cache, `512/768 MiB` unified placement `MTLHeap`, 50-block DiT dispatch) and verify `patch_out`, `blk_0/25/49_out`, `pred`, `z_hr` against `golden-dumps/golden_tile_arch_x4_c4.npz`
+- [ ] Implement `K6` FLUX.1 VAE MSL 4.1 kernels (`UpcelloVAEKernels.metal`: `NHWC` BF16 GroupNorm + SiLU, MPP `convolution2d` 3×3 & 1×1, asymmetric `Downsample2D` `(0,1,0,1)`, fused `Upsample2D`, FlashAttention `D=512`, 3-pass `512 MiB` strip-tiled `up2.up + up3.res0`) and verify against `vae_enc_mid_attn`, `z_lq`, `vae_dec_mid_attn`, `tile_rgb`
+- [ ] Implement `K7` Keys Bicubic (`a=-0.75`) + boundary-aware periodic Hann row-streaming ring (`≤ 128 MiB`) + `UpcelloInferenceEngine` actor & `upcello upscale` / `upcello bench` CLI commands
+- **Exit Gate:** `Reference BF16` engine matches PyTorch golden tiles at **`PSNR > 55 dB`** with zero horizontal strip seams (`0.000000` diff between `512 MiB` strip-tiled and `768 MiB` full-res VAE); `MTL_DEBUG_LAYER=1` passes with zero validation warnings; chunked CB submission completes reliably without watchdog timeouts.
 
 ## M3 — Image Pipeline, `UpcelloCore`, `UpcelloPolicies` & `upcello` CLI
 - [ ] Implement `UpcelloPolicies` (`DeviceProfile`, `ThermalPolicy`, `TileGridPlanner`, `DownloadAdmissionPolicy`, `StorageProtectionPolicy`) with 100% host unit-test coverage

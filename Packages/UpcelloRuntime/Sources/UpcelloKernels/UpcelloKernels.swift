@@ -5,14 +5,22 @@ public enum UpcelloKernelSourceError: Error, Sendable {
 }
 
 public enum UpcelloKernelLibrary {
-    public static func loadSmokeShaderSource() throws -> String {
+    public static func loadShaderSource(named name: String) throws -> String {
         let bundle = Bundle.module
-        if let url = bundle.url(forResource: "UpcelloSmokeKernels", withExtension: "metal", subdirectory: "Shaders") {
+        if let url = bundle.url(forResource: name, withExtension: "metal", subdirectory: "Shaders") {
             return try String(contentsOf: url, encoding: .utf8)
         }
-        if let url = bundle.url(forResource: "UpcelloSmokeKernels", withExtension: "metal") {
+        if let url = bundle.url(forResource: name, withExtension: "metal") {
             return try String(contentsOf: url, encoding: .utf8)
         }
-        throw UpcelloKernelSourceError.missingShaderResource("Shaders/UpcelloSmokeKernels.metal")
+        throw UpcelloKernelSourceError.missingShaderResource("Shaders/\(name).metal")
+    }
+
+    public static func loadSmokeShaderSource() throws -> String {
+        try loadShaderSource(named: "UpcelloSmokeKernels")
+    }
+
+    public static func loadDiTShaderSource() throws -> String {
+        try loadShaderSource(named: "UpcelloDiTKernels")
     }
 }
