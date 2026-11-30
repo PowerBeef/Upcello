@@ -244,6 +244,11 @@ UpcelloEngineStats upcello_engine_get_stats(UpcelloEngineRef engine);
 void upcello_engine_set_profiling(UpcelloEngineRef engine, bool enabled);
 UpcelloKernelProfileReport upcello_engine_get_last_profile(UpcelloEngineRef engine);
 
+/// Controls 2-slot double-buffered command buffer overlap (`R7`, `inFlight <= 2`), gated by
+/// `ThermalPolicy.allowCommandBufferOverlap` (true on `.nominal`/`.fair`, false on `.serious`/`.critical`/LPM).
+void upcello_engine_set_command_buffer_overlap(UpcelloEngineRef engine, bool enabled);
+bool upcello_engine_get_command_buffer_overlap(UpcelloEngineRef engine);
+
 /// Executes the 50-block Kandinsky-ImageSR-2.0 DiT + 1-step Rectified Flow on `zLqNCHW [16, 128, 128]` FP32.
 /// Optional diagnostic buffers (`[4096 * 2560]` FP32 each) may be NULL in normal execution.
 UpcelloEngineRunReport upcello_engine_run_dit_tile(

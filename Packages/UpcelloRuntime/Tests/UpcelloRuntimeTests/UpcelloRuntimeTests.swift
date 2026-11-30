@@ -249,4 +249,50 @@ struct UpcelloRuntimeTests {
         }
         #expect(rejected)
     }
+
+    @Test("R5 StreamPixelFormat packing properties & upscaleRGBImageStreaming pre-validation")
+    func streamingPixelFormatAndPreValidation() async {
+        #expect(StreamPixelFormat.rgbF32.bytesPerPixel == 12)
+        #expect(!StreamPixelFormat.rgbF32.isPackedGPU)
+        #expect(StreamPixelFormat.rgb8.bytesPerPixel == 3)
+        #expect(StreamPixelFormat.rgb8.isPackedGPU)
+        #expect(StreamPixelFormat.rgba8.bytesPerPixel == 4)
+        #expect(StreamPixelFormat.rgba8.isPackedGPU)
+        #expect(StreamPixelFormat.rgb16BE.bytesPerPixel == 6)
+        #expect(StreamPixelFormat.rgb16BE.isPackedGPU)
+        #expect(StreamPixelFormat.rgba16BE.bytesPerPixel == 8)
+        #expect(StreamPixelFormat.rgba16BE.isPackedGPU)
+
+        let engine = UpcelloInferenceEngine()
+        let dummy = [Float](repeating: 0, count: 12)
+        var rejected = false
+        do {
+            _ = try await unsafe engine.upscaleRGBImageStreaming(
+                srcRGBHWC: dummy,
+                srcWidth: 4096,
+                srcHeight: 4096,
+                scale: .x4,
+                creativity: .balanced,
+                pixelFormat: .rgb8,
+                onBand: { _, _, _, _, _ in true }
+            )
+        } catch {
+            rejected = true
+        }
+        #expect(rejected)
+    }
+
+    @Test("R7 command-buffer overlap toggle defaults enabled and updates cleanly")
+    func commandBufferOverlapToggle() async {
+        let engine = UpcelloInferenceEngine()
+        #expect(await engine.isCommandBufferOverlapEnabled() == true)
+        await engine.setCommandBufferOverlapEnabled(false)
+        #expect(await engine.isCommandBufferOverlapEnabled() == false)
+        engine.applyLiveCommandBufferOverlap(true)
+        #expect(await engine.isCommandBufferOverlapEnabled() == true)
+        engine.applyLiveCommandBufferOverlap(false)
+        #expect(await engine.isCommandBufferOverlapEnabled() == false)
+        await engine.setCommandBufferOverlapEnabled(true)
+        #expect(await engine.isCommandBufferOverlapEnabled() == true)
+    }
 }

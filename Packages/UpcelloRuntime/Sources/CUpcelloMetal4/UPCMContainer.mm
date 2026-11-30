@@ -159,6 +159,7 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
         }
 
         // Verify chunk SHA-256 table covers the entire mapped payload exactly
+        (void)madvise(mapped, pageAlignedSize, MADV_SEQUENTIAL);
         size_t payloadRemaining = fileSize - static_cast<size_t>(header.payloadStartOffset);
         const uint64_t expectedChunkCount = (payloadRemaining == 0)
             ? 1ull
@@ -182,6 +183,7 @@ UpcelloUPCMRoundtripReport upcello_verify_upcm_gpu_roundtrip(
             payloadCursor += len;
             payloadRemaining -= len;
         }
+        (void)madvise(mapped, pageAlignedSize, MADV_NORMAL);
         if (payloadRemaining != 0) {
             unmapNow();
             copyErr(report.errorMessage, @"Trailing unverified bytes remain after UPCM chunk table.");

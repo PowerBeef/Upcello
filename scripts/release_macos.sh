@@ -101,9 +101,22 @@ mkdir -p "$APP_OUT/Contents/Helpers"
 cp "$BUILT_CLI" "$APP_OUT/Contents/Helpers/upcello"
 chmod 755 "$APP_OUT/Contents/Helpers/upcello"
 
-# Ensure UpcelloRuntime_UpcelloKernels.bundle is inside Contents/Resources
-if [[ ! -d "$APP_OUT/Contents/Resources/UpcelloRuntime_UpcelloKernels.bundle" ]]; then
-    ditto "$BUILT_KERNELS_BUNDLE" "$APP_OUT/Contents/Resources/UpcelloRuntime_UpcelloKernels.bundle"
+# Ensure UpcelloRuntime_UpcelloKernels.bundle and precompiled metallib are staged inside Contents/Resources
+APP_KERNELS_BUNDLE="$APP_OUT/Contents/Resources/UpcelloRuntime_UpcelloKernels.bundle"
+if [[ ! -d "$APP_KERNELS_BUNDLE" ]]; then
+    ditto "$BUILT_KERNELS_BUNDLE" "$APP_KERNELS_BUNDLE"
+fi
+if [[ ! -s "$APP_OUT/Contents/Resources/default.metallib" && -s "$PRODUCTS_DIR/default.metallib" ]]; then
+    cp -f "$PRODUCTS_DIR/default.metallib" "$APP_OUT/Contents/Resources/default.metallib"
+fi
+[[ -s "$APP_OUT/Contents/Resources/default.metallib" ]] || {
+    echo "ERROR: Missing precompiled default.metallib in $APP_OUT/Contents/Resources/" >&2
+    exit 1
+}
+if [[ -d "$APP_KERNELS_BUNDLE/Contents/Resources" ]]; then
+    cp -f "$APP_OUT/Contents/Resources/default.metallib" "$APP_KERNELS_BUNDLE/Contents/Resources/UpcelloKernels.metallib"
+else
+    cp -f "$APP_OUT/Contents/Resources/default.metallib" "$APP_KERNELS_BUNDLE/UpcelloKernels.metallib"
 fi
 
 # Strip Finder/quarantine xattrs before signing
@@ -195,6 +208,19 @@ mkdir -p "$CLI_DIR"
 cp "$BUILT_CLI" "$CLI_DIR/upcello"
 chmod 755 "$CLI_DIR/upcello"
 ditto "$BUILT_KERNELS_BUNDLE" "$CLI_DIR/UpcelloRuntime_UpcelloKernels.bundle"
+CLI_KERNELS_BUNDLE="$CLI_DIR/UpcelloRuntime_UpcelloKernels.bundle"
+if [[ -d "$CLI_KERNELS_BUNDLE/Contents/Resources" ]]; then
+    CLI_METALLIB="$CLI_KERNELS_BUNDLE/Contents/Resources/UpcelloKernels.metallib"
+else
+    CLI_METALLIB="$CLI_KERNELS_BUNDLE/UpcelloKernels.metallib"
+fi
+if [[ ! -s "$CLI_METALLIB" && -s "$PRODUCTS_DIR/default.metallib" ]]; then
+    cp -f "$PRODUCTS_DIR/default.metallib" "$CLI_METALLIB"
+fi
+[[ -s "$CLI_METALLIB" ]] || {
+    echo "ERROR: Missing precompiled UpcelloKernels.metallib in standalone CLI payload ($CLI_METALLIB)" >&2
+    exit 1
+}
 cp "$PROJECT_DIR/LICENSE" "$CLI_DIR/LICENSE"
 
 cat > "$CLI_DIR/install.sh" <<'EOF'
@@ -391,7 +417,12 @@ hdiutil attach "$CLI_DMG" -nobrowse -readonly -mountpoint "$MNT_CLI" >/dev/null
 CLI_MOUNTED="$MNT_CLI/Upcello CLI/upcello"
 ln -sf "$CLI_MOUNTED" "$SYMLINK_TEST"
 
-echo "    Testing mounted CLI version & doctor..."
+echo "    Testing mounted CLI version, precompiled metallib & doctor..."
+[[ -s "$MNT_CLI/Upcello CLI/UpcelloRuntime_UpcelloKernels.bundle/Contents/Resources/UpcelloKernels.metallib" || \
+   -s "$MNT_CLI/Upcello CLI/UpcelloRuntime_UpcelloKernels.bundle/UpcelloKernels.metallib" ]] || {
+    echo "ERROR: Mounted CLI DMG is missing precompiled UpcelloKernels.metallib" >&2
+    exit 1
+}
 "$CLI_MOUNTED" version
 "$CLI_MOUNTED" doctor --json | head -n 8
 echo "    Testing symlinked CLI shader lookup (smoke)..."

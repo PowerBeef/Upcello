@@ -256,6 +256,10 @@ struct UpcelloUpscaleLiveActivity: Widget {
             "Paused to cool down (\(state.completedTiles)/\(state.totalTiles) tiles saved)"
         case "completed":
             "Upscale complete"
+        case "cancelled":
+            "Upscale cancelled"
+        case "failed":
+            "Upscale failed"
         default:
             state.thermalStatus ?? "Tile \(min(state.completedTiles + 1, max(1, state.totalTiles))) of \(max(1, state.totalTiles))"
         }

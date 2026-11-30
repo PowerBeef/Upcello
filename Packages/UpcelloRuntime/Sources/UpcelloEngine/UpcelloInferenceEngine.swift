@@ -2,6 +2,7 @@ import CryptoKit
 import CUpcelloMetal4
 import Dispatch
 import Foundation
+import os
 import UpcelloKernels
 
 public enum UpcelloEngineError: Error, LocalizedError, Sendable {
@@ -337,7 +338,15 @@ public actor UpcelloInferenceEngine {
         unsafe executorQueue.asUnownedSerialExecutor()
     }
 
+    private struct LiveControlState: Sendable {
+        var handleBox: EngineHandleBox? = nil
+        var desiredCommandBufferOverlap: Bool = true
+    }
+
     internal var handleBox: EngineHandleBox?
+    private nonisolated let liveControlLock = OSAllocatedUnfairLock<LiveControlState>(
+        initialState: LiveControlState()
+    )
     private var loadedFingerprint: LoadedModelFingerprint?
     private var loadedArchivePath: String?
     private var desiredProfilingEnabled = false
@@ -349,6 +358,7 @@ public actor UpcelloInferenceEngine {
     }
 
     public func unloadModel() {
+        liveControlLock.withLock { $0.handleBox = nil }
         handleBox = nil
         loadedFingerprint = nil
         loadedArchivePath = nil
@@ -454,8 +464,14 @@ public actor UpcelloInferenceEngine {
         usePSOArchiveCache: Bool = true
     ) throws -> EngineLoadStats {
         let nextFP = Self.fingerprint(for: url, activationHeapMiB: activationHeapMiB)
-        if loadedFingerprint == nextFP, let existing = unsafe handleBox?.raw {
+        if loadedFingerprint == nextFP, let existingBox = handleBox {
+            let existing = unsafe existingBox.raw
             unsafe upcello_engine_set_profiling(existing, desiredProfilingEnabled)
+            let desiredOverlap = liveControlLock.withLock { state -> Bool in
+                state.handleBox = existingBox
+                return state.desiredCommandBufferOverlap
+            }
+            unsafe upcello_engine_set_command_buffer_overlap(existing, desiredOverlap)
             return unsafe Self.makeStats(from: existing, archivePath: loadedArchivePath)
         }
         unloadModel()
@@ -533,9 +549,15 @@ public actor UpcelloInferenceEngine {
             }
             throw UpcelloEngineError.initializationFailed(msg)
         }
-        handleBox = unsafe EngineHandleBox(validRef)
+        let createdBox = unsafe EngineHandleBox(validRef)
+        handleBox = createdBox
+        let desiredOverlap = liveControlLock.withLock { state -> Bool in
+            state.handleBox = createdBox
+            return state.desiredCommandBufferOverlap
+        }
         loadedFingerprint = nextFP
         loadedArchivePath = usedArchivePath
+        unsafe upcello_engine_set_command_buffer_overlap(validRef, desiredOverlap)
         if desiredProfilingEnabled {
             unsafe upcello_engine_set_profiling(validRef, true)
         }
@@ -1338,6 +1360,38 @@ public actor UpcelloInferenceEngine {
         desiredProfilingEnabled = enabled
         guard let h = unsafe handleBox?.raw else { return }
         unsafe upcello_engine_set_profiling(h, enabled)
+    }
+
+    /// Enables or disables R7 2-slot double-buffered command-buffer overlap (`inFlight <= 2`).
+    /// Driven by `ThermalPolicy.allowCommandBufferOverlap` (true on `.nominal`/`.fair`, false on `.serious`/`.critical`/LPM).
+    public func setCommandBufferOverlapEnabled(_ enabled: Bool) {
+        liveControlLock.withLock { state in
+            state.desiredCommandBufferOverlap = enabled
+            if let box = state.handleBox {
+                unsafe upcello_engine_set_command_buffer_overlap(box.raw, enabled)
+            }
+        }
+    }
+
+    /// Returns whether R7 2-slot command-buffer overlap is currently enabled.
+    public func isCommandBufferOverlapEnabled() -> Bool {
+        liveControlLock.withLock { state in
+            if let box = state.handleBox {
+                return unsafe upcello_engine_get_command_buffer_overlap(box.raw)
+            }
+            return state.desiredCommandBufferOverlap
+        }
+    }
+
+    /// Thread-safe, lock-protected live overlap toggle callable from synchronous per-tile boundary
+    /// callbacks while the actor executor is busy running multi-tile GPU inference.
+    public nonisolated func applyLiveCommandBufferOverlap(_ enabled: Bool) {
+        liveControlLock.withLock { state in
+            state.desiredCommandBufferOverlap = enabled
+            if let box = state.handleBox {
+                unsafe upcello_engine_set_command_buffer_overlap(box.raw, enabled)
+            }
+        }
     }
 
     public func lastKernelProfile() -> EngineKernelProfile? {

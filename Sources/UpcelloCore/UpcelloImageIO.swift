@@ -1695,7 +1695,8 @@ public enum UpcelloImageIO {
 }
 
 public enum UpcelloImagePipeline {
-    private static func checkThermalSafetyBeforeDispatch() async throws {
+    @discardableResult
+    private static func checkThermalSafetyBeforeDispatch() async throws -> ThermalGuidance {
         let state = ProcessInfo.processInfo.thermalState
         let guidance = ThermalPolicy.guidance(
             level: ThermalLevel(systemState: state),
@@ -1707,6 +1708,7 @@ public enum UpcelloImagePipeline {
         if guidance.interCommandBufferCooldownMs > 0 {
             try await Task.sleep(for: .milliseconds(guidance.interCommandBufferCooldownMs))
         }
+        return guidance
     }
 
     /// Builds a per-tile boundary callback handling atomic disk checkpointing (synchronously or via
@@ -1719,6 +1721,7 @@ public enum UpcelloImagePipeline {
         thermalLevelProvider: @escaping @Sendable () -> ThermalLevel = { ThermalLevel(systemState: ProcessInfo.processInfo.thermalState) },
         lowPowerProvider: @escaping @Sendable () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled },
         onThermalBanner: (@Sendable (String?) -> Void)? = nil,
+        onCommandBufferOverlapChanged: (@Sendable (Bool) -> Void)? = nil,
         onCheckpointSaved: (@Sendable (TileCheckpointManifest) -> Void)? = nil,
         asyncWriter: AsyncCheckpointWriter? = nil
     ) -> @Sendable (TileBoundarySnapshot) -> TileBoundaryAction {
@@ -1733,6 +1736,7 @@ public enum UpcelloImagePipeline {
                 )
             }
             onThermalBanner?(guidance.userBannerText)
+            onCommandBufferOverlapChanged?(guidance.allowCommandBufferOverlap)
 
             let cancelled = shouldCancel()
             let shouldPauseThermal = guidance.shouldPauseAtTileBoundary && (snap.completedTiles < snap.totalTiles)
@@ -1825,6 +1829,7 @@ public enum UpcelloImagePipeline {
         thermalLevelProvider: @escaping @Sendable () -> ThermalLevel = { ThermalLevel(systemState: ProcessInfo.processInfo.thermalState) },
         lowPowerProvider: @escaping @Sendable () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled },
         onThermalBanner: (@Sendable (String?) -> Void)? = nil,
+        onCommandBufferOverlapChanged: (@Sendable (Bool) -> Void)? = nil,
         onCheckpointSaved: (@Sendable (TileCheckpointManifest) -> Void)? = nil,
         asyncWriter: AsyncCheckpointWriter? = nil,
         onNewlyEmittedRows: (@Sendable (Int, Int, UnsafeRawBufferPointer) -> Bool)? = nil
@@ -1850,6 +1855,7 @@ public enum UpcelloImagePipeline {
                 )
             }
             onThermalBanner?(guidance.userBannerText)
+            onCommandBufferOverlapChanged?(guidance.allowCommandBufferOverlap)
 
             let cancelled = shouldCancel()
             let shouldPauseThermal = guidance.shouldPauseAtTileBoundary && (completedTiles < totalTiles)
@@ -1972,10 +1978,35 @@ public enum UpcelloImagePipeline {
         internal let outputAlpha: [Float]?
         internal let outputGainMap: UpcelloGainMapData?
         internal let streamingPNG: StreamingPNGEncoder?
+        internal let streamingHadAlpha: Bool
 
         /// Cancels any uncommitted streaming PNG temporary file if the batch is aborted before Stage 3 runs.
         public func cancelPendingExport() {
             streamingPNG?.cancel()
+        }
+    }
+
+    /// Selects the zero-allocation GPU row-streaming format for direct PNG exports (`R5`),
+    /// eliminating the full-frame `outRGB: [Float]` allocation (`-192 MiB` at 4K / `-768 MiB` at 8K)
+    /// and offloading quantization to GPU `tiling_finalize_rows_to_rgba8/16` when no color-space rewrite
+    /// or multi-tile FP32 disk checkpointing is needed.
+    public static func directStreamingPNGPixelFormat(
+        format: UpcelloImageFormat,
+        bitDepth: Int,
+        hasAlpha: Bool,
+        needsColorConversion: Bool,
+        usesTileCheckpoint: Bool
+    ) -> StreamPixelFormat? {
+        guard format == .png, !usesTileCheckpoint else { return nil }
+        if needsColorConversion {
+            return hasAlpha ? nil : .rgbF32
+        }
+        let is16Bit = (bitDepth >= 16)
+        switch (is16Bit, hasAlpha) {
+        case (false, false): return .rgb8
+        case (false, true):  return .rgba8
+        case (true, false):  return .rgb16BE
+        case (true, true):   return .rgba16BE
         }
     }
 
@@ -2041,7 +2072,8 @@ public enum UpcelloImagePipeline {
         checkpointWriter: AsyncCheckpointWriter? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) async throws -> BatchGPUResult {
-        try await checkThermalSafetyBeforeDispatch()
+        let initialThermal = try await checkThermalSafetyBeforeDispatch()
+        await engine.setCommandBufferOverlapEnabled(initialThermal.allowCommandBufferOverlap)
 
         let sourceMeta = decoded.metadata
         let plan = TileGridPlanner.plan(
@@ -2088,15 +2120,29 @@ public enum UpcelloImagePipeline {
             ))
             : nil
 
-        // Overlap row-streaming PNG deflate directly with tile-row GPU execution for opaque PNG exports.
-        let useStreamingPNG = (format == .png && decoded.alphaPlane == nil)
-        let streamingEncoder: StreamingPNGEncoder?
+        let hasAlpha = (decoded.alphaPlane != nil)
         let needsColorConversion = UpcelloImageIO.needsColorSpaceConversion(metadata: sourceMeta, metadataPolicy: metadataPolicy)
+        let usesTileCheckpoint = (manifest != nil || resumeState != nil)
+        let directStreamFormat = directStreamingPNGPixelFormat(
+            format: format,
+            bitDepth: bitDepth,
+            hasAlpha: hasAlpha,
+            needsColorConversion: needsColorConversion,
+            usesTileCheckpoint: usesTileCheckpoint
+        )
+        // Overlap row-streaming PNG deflate directly with tile-row GPU execution:
+        // - Direct PNG path (`directStreamFormat != nil`): zero full-frame `outRGB: [Float]` allocation
+        //   (`-192 MiB` at 4K / `-768 MiB` at 8K) via GPU packed `RGB8`/`RGBA8`/`RGB16BE`/`RGBA16BE`
+        //   or strip-wise FP32 sRGB conversion.
+        // - Resumable multi-tile checkpoint PNG path (`format == .png && !hasAlpha`): streams FP32
+        //   bands while preserving FP32 `output.f32` disk checkpointing for exact thermal resume.
+        let useStreamingPNG = (directStreamFormat != nil) || (format == .png && !hasAlpha)
+        let streamingEncoder: StreamingPNGEncoder?
         if useStreamingPNG {
             streamingEncoder = try UpcelloImageIO.makeStreamingPNGEncoder(
                 width: plan.outputSize.width,
                 height: plan.outputSize.height,
-                hasAlpha: false,
+                hasAlpha: (directStreamFormat != nil) ? hasAlpha : false,
                 bitDepth: bitDepth,
                 metadata: sourceMeta,
                 metadataPolicy: metadataPolicy,
@@ -2108,6 +2154,100 @@ public enum UpcelloImagePipeline {
 
         let streamErrorLock = OSAllocatedUnfairLock<Error?>(initialState: nil)
         do {
+            let outWidth = plan.outputSize.width
+
+            if let directFmt = directStreamFormat, let encoder = streamingEncoder {
+                let boundaryHandler = unsafe makeTileBoundaryRawHandler(
+                    checkpointStore: nil,
+                    initialManifest: nil,
+                    shouldCancel: effectiveCancel,
+                    onThermalBanner: onThermalBanner,
+                    onCommandBufferOverlapChanged: { engine.applyLiveCommandBufferOverlap($0) }
+                )
+                let streamTurn: (loadStats: EngineLoadStats, upscaled: StreamingImageUpscaleOutput, hadAlpha: Bool)
+                do {
+                    streamTurn = try await unsafe engine.runCompleteStreamingUpscaleTurn(
+                        modelURL: modelURL,
+                        srcRGBHWC: decoded.rgbHWC,
+                        srcWidth: decoded.width,
+                        srcHeight: decoded.height,
+                        workingWidth: plan.workingInputSize.width,
+                        workingHeight: plan.workingInputSize.height,
+                        wasDownscaledForOutputCap: plan.wasDownscaledForOutputCap,
+                        alphaPlane: decoded.alphaPlane,
+                        scale: scale,
+                        creativity: creativity,
+                        forceStrip512MiB: forceStrip512MiB,
+                        pixelFormat: directFmt,
+                        premultiplyAlpha: false,
+                        onTileProgress: onTileProgress,
+                        onTileBoundaryRaw: boundaryHandler,
+                        shouldCancel: effectiveCancel,
+                        onBand: { _, rowCount, _, _, bandBytes in
+                            do {
+                                if directFmt.isPackedGPU {
+                                    try unsafe encoder.submitPreQuantizedBand(bandBytes, rowCount: rowCount)
+                                } else {
+                                    try unsafe submitStreamingFP32Band(
+                                        bandBytes,
+                                        rowCount: rowCount,
+                                        outputWidth: outWidth,
+                                        encoder: encoder,
+                                        needsColorConversion: needsColorConversion,
+                                        sourceMeta: sourceMeta
+                                    )
+                                }
+                                return true
+                            } catch {
+                                streamErrorLock.withLock { if $0 == nil { $0 = error } }
+                                return false
+                            }
+                        }
+                    )
+                } catch UpcelloEngineError.pausedForThermal(let done, let total) {
+                    throw UpcelloImageIOError.thermalPaused(checkpointID: nil, completedTiles: done, totalTiles: total)
+                } catch {
+                    if let streamErr = streamErrorLock.withLock({ $0 }) {
+                        throw streamErr
+                    }
+                    throw error
+                }
+                if let streamErr = streamErrorLock.withLock({ $0 }) {
+                    throw streamErr
+                }
+
+                return BatchGPUResult(
+                    inputURL: inputURL,
+                    outputURL: outputURL,
+                    format: format,
+                    bitDepth: bitDepth,
+                    sourceMeta: sourceMeta,
+                    plan: plan,
+                    scale: scale,
+                    creativity: creativity,
+                    metadataPolicy: metadataPolicy,
+                    loadStats: streamTurn.loadStats,
+                    outputWidth: streamTurn.upscaled.outputWidth,
+                    outputHeight: streamTurn.upscaled.outputHeight,
+                    tileRows: streamTurn.upscaled.tileRows,
+                    tileColumns: streamTurn.upscaled.tileColumns,
+                    totalTiles: streamTurn.upscaled.totalTiles,
+                    vaeEncGpuMilliseconds: streamTurn.upscaled.vaeEncGpuMilliseconds,
+                    ditGpuMilliseconds: streamTurn.upscaled.ditGpuMilliseconds,
+                    vaeDecGpuMilliseconds: streamTurn.upscaled.vaeDecGpuMilliseconds,
+                    tilingGpuMilliseconds: streamTurn.upscaled.tilingGpuMilliseconds,
+                    totalGpuMilliseconds: streamTurn.upscaled.totalGpuMilliseconds,
+                    heapSizeBytes: streamTurn.upscaled.heapSizeBytes,
+                    ringBufferBytes: streamTurn.upscaled.ringBufferBytes,
+                    itemWallStart: itemWallStart,
+                    rgbHWC: nil,
+                    outputAlpha: nil,
+                    outputGainMap: nil,
+                    streamingPNG: encoder,
+                    streamingHadAlpha: streamTurn.hadAlpha
+                )
+            }
+
             // If resuming a checkpointed multi-tile PNG, seed already-emitted rows into the streaming encoder first.
             if let encoder = streamingEncoder, let rs = resumeState, rs.emittedRows > 0 {
                 let clampedRows = min(rs.emittedRows, plan.outputSize.height)
@@ -2138,13 +2278,13 @@ public enum UpcelloImagePipeline {
                 nil
             }
 
-            let outWidth = plan.outputSize.width
             let boundaryHandler: @Sendable (TileBoundaryRawSnapshot) -> TileBoundaryAction = if let encoder = streamingEncoder {
                 unsafe makeTileBoundaryRawHandler(
                     checkpointStore: checkpointStore,
                     initialManifest: manifest,
                     shouldCancel: effectiveCancel,
                     onThermalBanner: onThermalBanner,
+                    onCommandBufferOverlapChanged: { engine.applyLiveCommandBufferOverlap($0) },
                     asyncWriter: effectiveWriter,
                     onNewlyEmittedRows: { _, rowCount, rgbBytes in
                         do {
@@ -2169,6 +2309,7 @@ public enum UpcelloImagePipeline {
                     initialManifest: manifest,
                     shouldCancel: effectiveCancel,
                     onThermalBanner: onThermalBanner,
+                    onCommandBufferOverlapChanged: { engine.applyLiveCommandBufferOverlap($0) },
                     asyncWriter: effectiveWriter
                 )
             }
@@ -2257,7 +2398,8 @@ public enum UpcelloImagePipeline {
                 rgbHWC: retainedRGB,
                 outputAlpha: rawTurn.outputAlpha,
                 outputGainMap: outGM,
-                streamingPNG: streamingEncoder
+                streamingPNG: streamingEncoder,
+                streamingHadAlpha: false
             )
         } catch {
             streamingEncoder?.cancel()
@@ -2306,7 +2448,7 @@ public enum UpcelloImagePipeline {
             creativityLabel: result.creativity.semanticLabel,
             wasDownscaledForOutputCap: result.plan.wasDownscaledForOutputCap,
             preservedICCProfile: result.sourceMeta.colorSpaceICCData != nil,
-            preservedAlpha: result.outputAlpha != nil && (result.format == .png || result.format == .tiff || result.format == .heic),
+            preservedAlpha: (result.outputAlpha != nil || result.streamingHadAlpha) && (result.format == .png || result.format == .tiff || result.format == .heic),
             preservedGainMap: preservedGM,
             tierID: result.loadStats.tierID,
             heapMiB: result.heapSizeBytes / (1024 * 1024),
@@ -2401,7 +2543,8 @@ public enum UpcelloImagePipeline {
         engine: UpcelloInferenceEngine = .shared
     ) async throws -> UpcelloFileUpscaleSummary {
         let wallStart = CFAbsoluteTimeGetCurrent()
-        try await checkThermalSafetyBeforeDispatch()
+        let initialThermal = try await checkThermalSafetyBeforeDispatch()
+        await engine.setCommandBufferOverlapEnabled(initialThermal.allowCommandBufferOverlap)
 
         let sourceMeta: UpcelloSourceMetadata
         let cropW: Int
@@ -2543,7 +2686,8 @@ public enum UpcelloImagePipeline {
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) async throws -> InMemoryResult {
         let wallStart = CFAbsoluteTimeGetCurrent()
-        try await checkThermalSafetyBeforeDispatch()
+        let initialThermal = try await checkThermalSafetyBeforeDispatch()
+        await engine.setCommandBufferOverlapEnabled(initialThermal.allowCommandBufferOverlap)
 
         let effectiveCancel: @Sendable () -> Bool = {
             Task.isCancelled || (shouldCancel?() ?? false)
@@ -2599,6 +2743,7 @@ public enum UpcelloImagePipeline {
             initialManifest: manifest,
             shouldCancel: effectiveCancel,
             onThermalBanner: onThermalBanner,
+            onCommandBufferOverlapChanged: { engine.applyLiveCommandBufferOverlap($0) },
             asyncWriter: effectiveWriter
         )
 
@@ -2711,7 +2856,8 @@ public enum UpcelloImagePipeline {
         engine: UpcelloInferenceEngine = .shared
     ) async throws -> InMemoryResult {
         let wallStart = CFAbsoluteTimeGetCurrent()
-        try await checkThermalSafetyBeforeDispatch()
+        let initialThermal = try await checkThermalSafetyBeforeDispatch()
+        await engine.setCommandBufferOverlapEnabled(initialThermal.allowCommandBufferOverlap)
 
         let lqSize = scale.lqTileSize
         let cropW = min(decoded.width, lqSize)

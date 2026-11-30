@@ -1376,6 +1376,8 @@ bool snapshotMid128x512NCHW(UpcelloMetal4EngineOpaque *eng, id<MTLBuffer> nhwcBu
         [eng->arenaResidencySet addAllocation:eng->bufDiagShared];
         [eng->arenaResidencySet commit];
     }
+    if (!drainAllCBSlots(eng, outErr)) return false;
+    selectActiveCBSlot(eng, 0u);
     [eng->allocator reset];
     [eng->cmdBuf beginCommandBufferWithAllocator:eng->allocator];
     id<MTL4ComputeCommandEncoder> enc = [eng->cmdBuf computeCommandEncoder];
@@ -1535,6 +1537,21 @@ bool initVAEWeightsAndHeap(
     if (!bindNorm(eng, tensorMap, @"vae.decoder.conv_norm_out", eng->vaeDec.convNormOut, outError) ||
         !bindConv3x3(eng, tensorMap, @"vae.decoder.conv_out", false, eng->vaeDec.convOut, outError)) {
         return false;
+    }
+
+    // Record VAE encoder & decoder mmap byte spans for R6 sliding-window F_RDADVISE prefetch
+    eng->vaeEncMmapRange = {};
+    eng->vaeDecMmapRange = {};
+    for (NSString *tName in tensorMap) {
+        NSDictionary *meta = tensorMap[tName];
+        if (![meta isKindOfClass:[NSDictionary class]]) continue;
+        const uint64_t off = [meta[@"data_offset"] unsignedLongLongValue];
+        const uint64_t bytes = [meta[@"data_bytes"] unsignedLongLongValue];
+        if ([tName hasPrefix:@"vae.encoder."]) {
+            eng->vaeEncMmapRange.include(off, bytes);
+        } else if ([tName hasPrefix:@"vae.decoder."]) {
+            eng->vaeDecMmapRange.include(off, bytes);
+        }
     }
 
     // 2. Phase 1 V2: Algebraically fold up_blocks.{0,1,2}.upsamplers.0.conv (3x3 -> 4x 2x2 phases, 18 MiB total)
@@ -1843,36 +1860,37 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
         }
 
         const bool useStrip = forceStrip512MiB || (engine->vaeBuf2_256M_768 == nil);
-        double totalMs = 0.0;
+        const bool needLocalDrain = !engine->deferStageDrain || (zLqOutNCHW != nullptr) || (diagMidAttnOut != nullptr);
+        if (!engine->deferStageDrain) {
+            engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::VAEEnc)] = 0.0;
+        }
         NSString *errText = nil;
 
         auto runCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
-            if (checkEngineCancelled(engine)) {
-                errText = @"Cancelled";
-                return false;
-            }
-            engine->vaeParamCursor = 0u;
-            [engine->allocator reset];
-            [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
-            id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
-            [enc setArgumentTable:engine->argTable];
-            beginCBProfile(engine, enc);
-            work(enc);
-            endCBProfile(engine, enc);
-            [enc endEncoding];
-            [engine->cmdBuf endCommandBuffer];
-            double ms = 0.0;
-            if (!commitAndWaitEngine(engine, &ms, &errText)) return false;
-            resolveCBProfile(engine, ms);
-            totalMs += ms;
-            return true;
+            return submitEngineCB(
+                engine,
+                diagMidAttnOut == nullptr,
+                UpcelloMetal4EngineOpaque::CBStageKind::VAEEnc,
+                &errText,
+                nil,
+                work
+            );
         };
+
+        // R6: First-pass UBC read-ahead for VAE Enc & DiT Chunk 0 (blocks 0..12) while GPU runs VAE Enc
+        if (engine->vaeEncMmapRange.valid()) {
+            prefetchMmapRangeOnceAsync(engine, 0u, engine->vaeEncMmapRange.start, engine->vaeEncMmapRange.end);
+        }
+        if (engine->numBlocks > 0u) {
+            prefetchDiTBlockRangeOnceAsync(engine, 0u, 0u, std::min<uint32_t>(engine->numBlocks - 1u, 12u), UINT32_MAX);
+        }
 
         // CB0: Fused rgb_nchw -> conv_in (3->128) + fused GN1 + down_blocks.0.res0
         if (!runCB(^(id<MTL4ComputeCommandEncoder> enc) {
             // Phase 1 V4 + Phase 2 V3b: Fused RGB -> conv_in (3->128) + exact Chan's GN1 stats for down0.res0!
             {
-                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB, BarrierKind::Compute);
+                ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_VAE_ENC_IO_RGB,
+                                       kVaeUseFusedGNStatsEnc ? BarrierKind::Compute : BarrierKind::AliasCompute);
                 VaeSmallConvParams p{1024u, 1024u, 3u, 128u, 1.0f, 0u};
                 uint64_t pGPU = pushVaeParam(engine, p);
                 [engine->argTable setAddress:engine->bufRgbShared.gpuAddress atIndex:0];
@@ -2002,10 +2020,18 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
             return report;
         }
 
+        if (needLocalDrain) {
+            if (!drainAllCBSlots(engine, &errText)) {
+                copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Enc drain failed: %@", errText]);
+                return report;
+            }
+        }
+
         if (zLqOutNCHW) {
             std::memcpy(zLqOutNCHW, engine->bufZLqShared.contents, 16u * 128u * 128u * sizeof(float));
         }
 
+        const double totalMs = engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::VAEEnc)];
         report.succeeded = true;
         report.vaeEncGpuMilliseconds = totalMs;
         report.totalGpuMilliseconds = totalMs;
@@ -2038,11 +2064,21 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
         report.heapSizeBytes = engine->heapSizeBytes;
 
         const bool useStrip = forceStrip512MiB || (engine->vaeBuf2_256M_768 == nil);
-        double totalMs = 0.0;
+        const bool needLocalDrain = !engine->deferStageDrain || (rgbOutNCHW != nullptr) || (diagMidAttnOut != nullptr);
+        if (!engine->deferStageDrain) {
+            engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::VAEDec)] = 0.0;
+        }
         NSString *errText = nil;
 
         // If caller supplied external zHrInNCHW (standalone decode test), convert to dec_in_nhwc BF16 -> vaeBufDecIn
         if (zHrInNCHW != nullptr) {
+            if (!drainAllCBSlots(engine, &errText)) {
+                copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec pre-upload drain failed: %@", errText]);
+                return report;
+            }
+            if (engine->vaeDecMmapRange.valid()) {
+                prefetchMmapRangeOnceAsync(engine, 2u, engine->vaeDecMmapRange.start, engine->vaeDecMmapRange.end);
+            }
             const NSUInteger decInBytes = 128u * 128u * 16u * sizeof(uint16_t);
             id<MTLBuffer> tmpStage = [engine->device newBufferWithLength:decInBytes options:MTLResourceStorageModeShared];
             if (!tmpStage) {
@@ -2069,6 +2105,7 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             }
             [tmpRS addAllocation:tmpStage];
             [tmpRS commit];
+            selectActiveCBSlot(engine, 0u);
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
             [engine->cmdBuf useResidencySet:tmpRS];
@@ -2083,25 +2120,14 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
         }
 
         auto runCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
-            if (checkEngineCancelled(engine)) {
-                errText = @"Cancelled";
-                return false;
-            }
-            engine->vaeParamCursor = 0u;
-            [engine->allocator reset];
-            [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
-            id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
-            [enc setArgumentTable:engine->argTable];
-            beginCBProfile(engine, enc);
-            work(enc);
-            endCBProfile(engine, enc);
-            [enc endEncoding];
-            [engine->cmdBuf endCommandBuffer];
-            double ms = 0.0;
-            if (!commitAndWaitEngine(engine, &ms, &errText)) return false;
-            resolveCBProfile(engine, ms);
-            totalMs += ms;
-            return true;
+            return submitEngineCB(
+                engine,
+                diagMidAttnOut == nullptr,
+                UpcelloMetal4EngineOpaque::CBStageKind::VAEDec,
+                &errText,
+                nil,
+                work
+            );
         };
 
         // CB0: conv_in (16->512) + fused GN1 + mid_block.res0 + mid_block.attn
@@ -2508,7 +2534,7 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
                 [enc copyFromBuffer:engine->vaeBuf1_256M_off128 sourceOffset:(128u * 1024u * 1024u)
                            toBuffer:engine->vaeBuf0_256M destinationOffset:(128u * 1024u * 1024u)
                                size:(128u * 1024u * 1024u)];
-                engine->cbNeedsEndTimestamp = true;
+                markCBNeedsEndTimestamp(engine);
             })) {
                 copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec CB3 (Ref 512M Pass3) failed: %@", errText]);
                 return report;
@@ -2529,10 +2555,18 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             }
         }
 
+        if (needLocalDrain) {
+            if (!drainAllCBSlots(engine, &errText)) {
+                copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec drain failed: %@", errText]);
+                return report;
+            }
+        }
+
         if (rgbOutNCHW) {
             std::memcpy(rgbOutNCHW, engine->bufRgbShared.contents, 3u * 1024u * 1024u * sizeof(float));
         }
 
+        const double totalMs = engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::VAEDec)];
         report.succeeded = true;
         report.vaeDecGpuMilliseconds = totalMs;
         report.totalGpuMilliseconds = totalMs;
@@ -2560,6 +2594,24 @@ UpcelloEngineRunReport upcello_engine_run_full_tile(
 
     ProfileSessionScope profileSession(engine, "Full_Tile_E2E", true);
 
+    // R7: Overlap ALL 13–15 CBs across VAE Enc -> DiT -> VAE Dec seamlessly (`inFlight <= 2`)
+    // and drain once at full-tile exit (RAII guarantees drain on any early error/cancel!).
+    engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::VAEEnc)] = 0.0;
+    engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::DiT)] = 0.0;
+    engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::VAEDec)] = 0.0;
+
+    struct DeferStageDrainGuard {
+        UpcelloMetal4EngineOpaque *eng;
+        bool prev;
+        explicit DeferStageDrainGuard(UpcelloMetal4EngineOpaque *e) : eng(e), prev(e->deferStageDrain) {
+            eng->deferStageDrain = true;
+        }
+        ~DeferStageDrainGuard() {
+            eng->deferStageDrain = prev;
+            drainAllCBSlots(eng, nullptr);
+        }
+    } deferGuard(engine);
+
     // Stage 1: VAE Encoder -> writes z_lq directly into engine->bufZLqShared
     UpcelloEngineRunReport encRep = upcello_engine_run_vae_encode_tile(engine, rgbInNCHW, forceStrip512MiB, nullptr, nullptr);
     if (!encRep.succeeded) return encRep;
@@ -2575,17 +2627,30 @@ UpcelloEngineRunReport upcello_engine_run_full_tile(
     if (!ditRep.succeeded) return ditRep;
 
     // Stage 3: VAE Decoder -> reads engine->vaeBufDecIn directly (zHrInNCHW == nullptr), writes rgb into bufRgbShared!
-    UpcelloEngineRunReport decRep = upcello_engine_run_vae_decode_tile(engine, nullptr, forceStrip512MiB, rgbOutNCHW, nullptr);
+    UpcelloEngineRunReport decRep = upcello_engine_run_vae_decode_tile(engine, nullptr, forceStrip512MiB, nullptr, nullptr);
     if (!decRep.succeeded) return decRep;
 
+    NSString *drainErr = nil;
+    if (!drainAllCBSlots(engine, &drainErr)) {
+        copyErr(report.errorMessage, [NSString stringWithFormat:@"Full tile GPU drain failed: %@", drainErr]);
+        return report;
+    }
+
+    if (rgbOutNCHW) {
+        std::memcpy(rgbOutNCHW, engine->bufRgbShared.contents, 3u * 1024u * 1024u * sizeof(float));
+    }
+
+    const double encMs = engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::VAEEnc)];
+    const double ditMs = engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::DiT)];
+    const double decMs = engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::VAEDec)];
     report.succeeded = true;
     report.tierId = engine->tierId;
     report.numBlocks = engine->numBlocks;
     report.heapSizeBytes = engine->heapSizeBytes;
-    report.vaeEncGpuMilliseconds = encRep.vaeEncGpuMilliseconds;
-    report.ditGpuMilliseconds = ditRep.ditGpuMilliseconds;
-    report.vaeDecGpuMilliseconds = decRep.vaeDecGpuMilliseconds;
-    report.totalGpuMilliseconds = encRep.vaeEncGpuMilliseconds + ditRep.ditGpuMilliseconds + decRep.vaeDecGpuMilliseconds;
+    report.vaeEncGpuMilliseconds = encMs;
+    report.ditGpuMilliseconds = ditMs;
+    report.vaeDecGpuMilliseconds = decMs;
+    report.totalGpuMilliseconds = encMs + ditMs + decMs;
     return report;
 }
 

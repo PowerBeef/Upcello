@@ -4,6 +4,7 @@ import Foundation
 import os
 import UIKit
 import UpcelloCore
+import UpcelloEngine
 
 private final class BGContinuationBridge<Value: Sendable>: @unchecked Sendable {
     let lock = OSAllocatedUnfairLock<CheckedContinuation<Result<Value, Error>?, Never>?>(initialState: nil)
@@ -315,8 +316,12 @@ final class IOSBackgroundUpscaleCoordinator: @unchecked Sendable {
                     await IOSLiveActivityManager.shared.end(completedTiles: totalTiles, totalTiles: totalTiles, phase: "completed")
                     return value
                 case .failure(let error):
-                    let phase = (error is UpcelloImageIOError) ? "paused_thermal" : "completed"
-                    await IOSLiveActivityManager.shared.end(completedTiles: 0, totalTiles: totalTiles, phase: phase)
+                    let outcome = Self.liveActivityFailureOutcome(for: error)
+                    await IOSLiveActivityManager.shared.end(
+                        completedTiles: outcome.completedTiles,
+                        totalTiles: totalTiles,
+                        phase: outcome.phase
+                    )
                     throw error
                 }
             }
@@ -380,10 +385,33 @@ final class IOSBackgroundUpscaleCoordinator: @unchecked Sendable {
             if let onDrainBeforeExpiration {
                 await Self.runBoundedAsync(timeoutSeconds: clampedDrainTimeout, onDrainBeforeExpiration)
             }
-            let phase = (error is UpcelloImageIOError) ? "paused_thermal" : "completed"
-            await IOSLiveActivityManager.shared.end(completedTiles: 0, totalTiles: totalTiles, phase: phase)
+            let outcome = Self.liveActivityFailureOutcome(for: error)
+            await IOSLiveActivityManager.shared.end(
+                completedTiles: outcome.completedTiles,
+                totalTiles: totalTiles,
+                phase: outcome.phase
+            )
             throw error
         }
+    }
+
+    private static func liveActivityFailureOutcome(for error: Error) -> (phase: String, completedTiles: Int) {
+        if case UpcelloEngineError.pausedForThermal(let done, _) = error {
+            return ("paused_thermal", done)
+        }
+        if case UpcelloImageIOError.thermalPaused(_, let done, _) = error {
+            return ("paused_thermal", done)
+        }
+        if case UpcelloImageIOError.thermalPauseRequired = error {
+            return ("paused_thermal", 0)
+        }
+        if error is CancellationError {
+            return ("cancelled", 0)
+        }
+        if case UpcelloEngineError.cancelled = error {
+            return ("cancelled", 0)
+        }
+        return ("failed", 0)
     }
 
     private func nextReusableTaskIdentifier() -> String {

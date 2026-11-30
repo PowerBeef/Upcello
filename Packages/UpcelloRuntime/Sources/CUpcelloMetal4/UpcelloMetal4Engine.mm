@@ -37,6 +37,7 @@ bool bindLinearWeight(
     uint32_t expectedK,
     uint32_t expectedN,
     LinearWeightBinding &outBinding,
+    UpcelloMetal4EngineOpaque::MmapByteRange *rangeOut,
     NSError **outError
 ) {
     NSDictionary *meta = tensorMap[weightName];
@@ -104,6 +105,7 @@ bool bindLinearWeight(
         }
         outBinding.biasOffset = bOff;
         outBinding.hasBias = true;
+        if (rangeOut) rangeOut->include(bOff, static_cast<uint64_t>(N) * sizeof(uint16_t));
     }
 
     if (dtype == 45u) {
@@ -134,6 +136,11 @@ bool bindLinearWeight(
             return false;
         }
         outBinding.smoothScaleOffset = sqOff;
+        if (rangeOut) {
+            rangeOut->include(dataOff, weightBytes);
+            rangeOut->include(fineOff, static_cast<uint64_t>(N) * sizeof(float));
+            rangeOut->include(sqOff, static_cast<uint64_t>(K) * sizeof(float));
+        }
 
         MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
         td.dataType = MTLTensorDataTypeInt8;
@@ -155,6 +162,9 @@ bool bindLinearWeight(
                                             userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"BF16 tensor '%@' exceeds UPCM file bounds.", weightName]}];
             }
             return false;
+        }
+        if (rangeOut) {
+            rangeOut->include(dataOff, weightBytes);
         }
         MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
         td.dataType = MTLTensorDataTypeBFloat16;
@@ -313,6 +323,8 @@ bool snapshotXResToFloat(UpcelloMetal4EngineOpaque *eng, float *dstFloat, NSStri
         [eng->arenaResidencySet commit];
     }
 
+    if (!drainAllCBSlots(eng, outErr)) return false;
+    selectActiveCBSlot(eng, 0u);
     [eng->allocator reset];
     [eng->cmdBuf beginCommandBufferWithAllocator:eng->allocator];
     id<MTL4ComputeCommandEncoder> enc = [eng->cmdBuf computeCommandEncoder];
@@ -388,21 +400,24 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         device.shouldMaximizeConcurrentCompilation = YES;
 #endif
 
-        int fd = open(upcmFilePathUTF8, O_RDONLY);
+        int fd = open(upcmFilePathUTF8, O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"Failed to open UPCM file: %s", upcmFilePathUTF8]);
             return nullptr;
         }
+        struct FdGuard {
+            int fd;
+            ~FdGuard() { if (fd >= 0) close(fd); }
+            int release() { int out = fd; fd = -1; return out; }
+        } fdGuard{fd};
         struct stat st{};
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(UPCMFileHeader))) {
-            close(fd);
             copyErr(errorMessageOut, @"UPCM file must be a regular file at least 64 bytes long.");
             return nullptr;
         }
         const size_t fileSize = static_cast<size_t>(st.st_size);
         const size_t pageAlignedSize = alignUp(fileSize, kPageAlign);
         void *mapped = mmap(nullptr, pageAlignedSize, PROT_READ, MAP_PRIVATE | MAP_FILE, fd, 0);
-        close(fd);
         if (mapped == MAP_FAILED) {
             copyErr(errorMessageOut, @"mmap() failed on UPCM file.");
             return nullptr;
@@ -503,8 +518,10 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         }
 
         eng->queue = [device newMTL4CommandQueueWithDescriptor:[[MTL4CommandQueueDescriptor alloc] init] error:&error];
-        eng->allocator = [device newCommandAllocatorWithDescriptor:[[MTL4CommandAllocatorDescriptor alloc] init] error:&error];
-        eng->cmdBuf = [device newCommandBuffer];
+        for (uint32_t s = 0; s < UpcelloMetal4EngineOpaque::kCBSlotCount; ++s) {
+            eng->allocators[s] = [device newCommandAllocatorWithDescriptor:[[MTL4CommandAllocatorDescriptor alloc] init] error:&error];
+            eng->cmdBufs[s] = [device newCommandBuffer];
+        }
 
         // Optional MTL4Archive PSO disk cache (Guideline 2.23 backup-excluded)
         NSURL *archiveURL = nil;
@@ -539,8 +556,14 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         MTL4ArgumentTableDescriptor *ad = [[MTL4ArgumentTableDescriptor alloc] init];
         ad.maxBufferBindCount = 12;
         ad.initializeBindings = YES;
-        eng->argTable = [device newArgumentTableWithDescriptor:ad error:&error];
-        if (!eng->queue || !eng->allocator || !eng->cmdBuf || !eng->compiler || !eng->argTable) {
+        bool cbSlotsOk = true;
+        for (uint32_t s = 0; s < UpcelloMetal4EngineOpaque::kCBSlotCount; ++s) {
+            eng->argTables[s] = [device newArgumentTableWithDescriptor:ad error:&error];
+            if (!eng->allocators[s] || !eng->cmdBufs[s] || !eng->argTables[s]) {
+                cbSlotsOk = false;
+            }
+        }
+        if (!eng->queue || !cbSlotsOk || !eng->compiler) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"Metal 4.1 queue/compiler init failed: %@", error.localizedDescription]);
             return nullptr;
         }
@@ -813,33 +836,45 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         }
 
         // Bind all DiT blocks zero-copy (runs in parallel with async shader compilation!)
+        eng->ditSharedMmapRange.include(eng->outCondOffset, outCondBytes);
+        eng->ditSharedMmapRange.include(eng->inLayerWeightOffset, inLayerWBytes);
+        eng->ditSharedMmapRange.include(eng->inLayerBiasOffset, inLayerBBytes);
+        eng->ditSharedMmapRange.include(eng->outLayerWeightOffset, outLayerWBytes);
+        eng->ditSharedMmapRange.include(eng->outLayerBiasOffset, outLayerBBytes);
+        eng->ditSharedMmapRange.include(eng->ropeCosHOffset, ropeTableBytes);
+        eng->ditSharedMmapRange.include(eng->ropeSinHOffset, ropeTableBytes);
+        eng->ditSharedMmapRange.include(eng->ropeCosWOffset, ropeTableBytes);
+        eng->ditSharedMmapRange.include(eng->ropeSinWOffset, ropeTableBytes);
+
         eng->weightAllocations = [NSMutableArray array];
         eng->vaeAuxAllocations = [NSMutableArray array];
         [eng->weightAllocations addObject:eng->mmapBuf];
         eng->blocks.resize(eng->numBlocks);
+        eng->ditBlockMmapRanges.assign(eng->numBlocks, {});
 
         for (uint32_t i = 0; i < eng->numBlocks; ++i) {
             DiTBlockBinding &blk = eng->blocks[i];
+            auto &blkRange = eng->ditBlockMmapRanges[i];
             if (!bindLinearWeight(eng, tensorMap,
                                   [NSString stringWithFormat:@"blk.%u.attn.qkv.weight", i],
                                   [NSString stringWithFormat:@"blk.%u.attn.qkv.bias", i],
                                   kModelDim, kQKVDim,
-                                  blk.qkv, &error) ||
+                                  blk.qkv, &blkRange, &error) ||
                 !bindLinearWeight(eng, tensorMap,
                                   [NSString stringWithFormat:@"blk.%u.attn.out.weight", i],
                                   [NSString stringWithFormat:@"blk.%u.attn.out.bias", i],
                                   kModelDim, kModelDim,
-                                  blk.attnOut, &error) ||
+                                  blk.attnOut, &blkRange, &error) ||
                 !bindLinearWeight(eng, tensorMap,
                                   [NSString stringWithFormat:@"blk.%u.ff.in.weight", i],
                                   nil,
                                   kModelDim, kFFDim,
-                                  blk.ffIn, &error) ||
+                                  blk.ffIn, &blkRange, &error) ||
                 !bindLinearWeight(eng, tensorMap,
                                   [NSString stringWithFormat:@"blk.%u.ff.out.weight", i],
                                   nil,
                                   kFFDim, kModelDim,
-                                  blk.ffOut, &error) ||
+                                  blk.ffOut, &blkRange, &error) ||
                 !requireOffset([NSString stringWithFormat:@"blk.%u.attn.query_norm.weight", i], kHeadDim * sizeof(uint16_t), blk.qNormOffset) ||
                 !requireOffset([NSString stringWithFormat:@"blk.%u.attn.key_norm.weight", i], kHeadDim * sizeof(uint16_t), blk.kNormOffset)) {
                 if (error && errorMessageOut && errorMessageOut[0] == '\0') {
@@ -847,6 +882,8 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
                 }
                 return nullptr;
             }
+            blkRange.include(blk.qNormOffset, kHeadDim * sizeof(uint16_t));
+            blkRange.include(blk.kNormOffset, kHeadDim * sizeof(uint16_t));
         }
 
         // Phase 2 (D5/D2): Pre-invert SmoothQuant smooth_scale in FP64 -> FP32 at load time (~3.42 MiB for Studio)
@@ -984,16 +1021,21 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         eng->bufZHrShared  = [device newBufferWithLength:latentBytes options:MTLResourceStorageModeShared];
         eng->bufRgbShared  = [device newBufferWithLength:rgbBytes options:MTLResourceStorageModeShared];
         eng->bufParams     = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
-        eng->bufVAEParams  = [device newBufferWithLength:(512u * 1024u) options:MTLResourceStorageModeShared];
+        for (uint32_t s = 0; s < UpcelloMetal4EngineOpaque::kCBSlotCount; ++s) {
+            eng->bufVAEParamsSlots[s] = [device newBufferWithLength:(512u * 1024u) options:MTLResourceStorageModeShared];
+        }
         eng->bufDummy      = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
         if (!eng->bufZLqShared || !eng->bufPredShared || !eng->bufZHrShared || !eng->bufRgbShared ||
-            !eng->bufParams || !eng->bufVAEParams || !eng->bufDummy) {
+            !eng->bufParams || !eng->bufVAEParamsSlots[0] || !eng->bufVAEParamsSlots[1] || !eng->bufDummy) {
             copyErr(errorMessageOut, @"Failed allocating Metal 4.1 shared staging/parameter buffers.");
             return nullptr;
         }
         std::memset(eng->bufParams.contents, 0, 4096);
-        std::memset(eng->bufVAEParams.contents, 0, 512u * 1024u);
+        for (uint32_t s = 0; s < UpcelloMetal4EngineOpaque::kCBSlotCount; ++s) {
+            std::memset(eng->bufVAEParamsSlots[s].contents, 0, 512u * 1024u);
+        }
         std::memset(eng->bufDummy.contents, 0, 64);
+        selectActiveCBSlot(eng, 0u);
 
         auto writeParam = ^(uint64_t slotOff, const void *src, size_t len) {
             std::memcpy(static_cast<uint8_t *>(eng->bufParams.contents) + slotOff, src, len);
@@ -1116,7 +1158,7 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
             eng->tenHI8_2560, eng->tenHI8_10240, eng->tenQ, eng->tenK, eng->tenV,
             eng->tenHI8_FF_10240,
             eng->bufZLqShared, eng->bufPredShared, eng->bufZHrShared, eng->bufRgbShared,
-            eng->bufParams, eng->bufVAEParams, eng->bufDummy
+            eng->bufParams, eng->bufVAEParamsSlots[0], eng->bufVAEParamsSlots[1], eng->bufDummy
         };
         for (id<MTLAllocation> a in eng->vaeAuxAllocations) {
             arenaList.push_back(a);
@@ -1133,6 +1175,17 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         [eng->arenaResidencySet commit];
         [eng->queue addResidencySet:eng->arenaResidencySet];
         eng->signpostLog = os_log_create("com.patricedery.upcello.engine", "Metal4");
+        eng->upcmFd = fdGuard.release();
+        dispatch_queue_attr_t prefetchAttr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0
+        );
+        eng->prefetchQueue = dispatch_queue_create("com.patricedery.upcello.upcm-prefetch", prefetchAttr);
+        if (eng->vaeEncMmapRange.valid()) {
+            prefetchMmapRangeOnceAsync(eng, 0u, eng->vaeEncMmapRange.start, eng->vaeEncMmapRange.end);
+        }
+        if (eng->ditSharedMmapRange.valid()) {
+            prefetchMmapRangeOnceAsync(eng, 1u, eng->ditSharedMmapRange.start, eng->ditSharedMmapRange.end);
+        }
 
         eng->totalInitMilliseconds = (CFAbsoluteTimeGetCurrent() - initStart) * 1000.0;
         return engOwner.release();
@@ -1152,6 +1205,17 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
 void upcello_engine_destroy(UpcelloEngineRef engine) {
     if (!engine) return;
     @autoreleasepool {
+        drainAllCBSlots(engine, nullptr);
+        if (engine->prefetchCancelled) {
+            engine->prefetchCancelled->store(true, std::memory_order_relaxed);
+        }
+        if (engine->prefetchQueue) {
+            dispatch_sync(engine->prefetchQueue, ^{});
+        }
+        if (engine->upcmFd >= 0) {
+            close(engine->upcmFd);
+            engine->upcmFd = -1;
+        }
         if (engine->queue && engine->weightResidencySet) {
             [engine->queue removeResidencySet:engine->weightResidencySet];
         }
@@ -1199,6 +1263,15 @@ UpcelloKernelProfileReport upcello_engine_get_last_profile(UpcelloEngineRef engi
     UpcelloKernelProfileReport out{};
     if (!engine) return out;
     return engine->lastProfile;
+}
+
+void upcello_engine_set_command_buffer_overlap(UpcelloEngineRef engine, bool enabled) {
+    if (!engine) return;
+    engine->commandBufferOverlapEnabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool upcello_engine_get_command_buffer_overlap(UpcelloEngineRef engine) {
+    return engine ? engine->commandBufferOverlapEnabled.load(std::memory_order_relaxed) : false;
 }
 
 UpcelloEngineRunReport upcello_engine_run_dit_tile(
@@ -1429,30 +1502,21 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
         };
 
         const bool wantDiags = (diagPatchOut || diagBlk0Out || diagBlk25Out || diagBlk49Out);
-        double totalDitMs = 0.0;
+        const bool needLocalDrain = !engine->deferStageDrain || wantDiags || (predOutNCHW != nullptr) || (zHrOutNCHW != nullptr);
+        if (!engine->deferStageDrain) {
+            engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::DiT)] = 0.0;
+        }
         NSString *errText = nil;
 
         auto runChunk = [&](void (^encodeWork)(id<MTL4ComputeCommandEncoder>)) -> bool {
-            if (checkEngineCancelled(engine)) {
-                errText = @"Cancelled";
-                return false;
-            }
-            [engine->allocator reset];
-            [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
-            id<MTL4ComputeCommandEncoder> enc = [engine->cmdBuf computeCommandEncoder];
-            [enc setArgumentTable:engine->argTable];
-            beginCBProfile(engine, enc);
-            encodeWork(enc);
-            endCBProfile(engine, enc);
-            [enc endEncoding];
-            [engine->cmdBuf endCommandBuffer];
-            double ms = 0.0;
-            if (!commitAndWaitEngine(engine, &ms, &errText)) {
-                return false;
-            }
-            resolveCBProfile(engine, ms);
-            totalDitMs += ms;
-            return true;
+            return submitEngineCB(
+                engine,
+                !wantDiags,
+                UpcelloMetal4EngineOpaque::CBStageKind::DiT,
+                &errText,
+                nil,
+                encodeWork
+            );
         };
 
         auto encodePatchify = ^(id<MTL4ComputeCommandEncoder> enc, BarrierKind trailingBarrier) {
@@ -1540,12 +1604,26 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             }
         } else {
             // Production watchdog-safe chunking: 4 CBs (blocks 0..12, 13..25, 26..38, 39..49 + out)
+            // R6: First-pass sliding-window F_RDADVISE prefetches each upcoming DiT chunk (and VAE Dec
+            // on the final chunk) once per model load into UBC while the GPU executes the current chunk,
+            // with zero phys_footprint growth and zero warm-tile syscall overhead.
             const uint32_t chunkSize = 13u;
             uint32_t sB = 0u;
+            uint32_t chunkIdx = 0u;
             while (sB < engine->numBlocks) {
                 const uint32_t eB = std::min(engine->numBlocks - 1u, sB + chunkSize - 1u);
                 const bool isFirst = (sB == 0u);
                 const bool isLast = (eB == engine->numBlocks - 1u);
+                if (isFirst) {
+                    prefetchDiTBlockRangeOnceAsync(engine, 0u, sB, eB, bakedTimestepIndex);
+                }
+                if (!isLast) {
+                    const uint32_t nextSB = eB + 1u;
+                    const uint32_t nextEB = std::min(engine->numBlocks - 1u, nextSB + chunkSize - 1u);
+                    prefetchDiTBlockRangeOnceAsync(engine, chunkIdx + 1u, nextSB, nextEB, bakedTimestepIndex);
+                } else if (engine->vaeDecMmapRange.valid()) {
+                    prefetchMmapRangeOnceAsync(engine, 2u, engine->vaeDecMmapRange.start, engine->vaeDecMmapRange.end);
+                }
                 if (!runChunk(^(id<MTL4ComputeCommandEncoder> enc) {
                     if (isFirst) encodePatchify(enc, BarrierKind::Compute);
                     for (uint32_t b = sB; b <= eB; ++b) {
@@ -1558,6 +1636,14 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                     return report;
                 }
                 sB = eB + 1u;
+                chunkIdx += 1u;
+            }
+        }
+
+        if (needLocalDrain) {
+            if (!drainAllCBSlots(engine, &errText)) {
+                copyErr(report.errorMessage, [NSString stringWithFormat:@"DiT drain failed: %@", errText]);
+                return report;
             }
         }
 
@@ -1568,6 +1654,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
             std::memcpy(zHrOutNCHW, engine->bufZHrShared.contents, latentBytes);
         }
 
+        const double totalDitMs = engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::DiT)];
         report.succeeded = true;
         report.ditGpuMilliseconds = totalDitMs;
         report.totalGpuMilliseconds = totalDitMs;
@@ -1634,6 +1721,9 @@ UpcelloKernelProfileReport upcello_engine_get_last_profile(UpcelloEngineRef /* e
     UpcelloKernelProfileReport report{};
     return report;
 }
+
+void upcello_engine_set_command_buffer_overlap(UpcelloEngineRef /* engine */, bool /* enabled */) {}
+bool upcello_engine_get_command_buffer_overlap(UpcelloEngineRef /* engine */) { return false; }
 
 UpcelloEngineRunReport upcello_engine_run_dit_tile(
     UpcelloEngineRef /* engine */,

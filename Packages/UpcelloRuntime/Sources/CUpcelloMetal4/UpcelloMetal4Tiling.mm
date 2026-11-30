@@ -17,30 +17,6 @@ struct TilingFinalizePackedParams {
     uint32_t srcTileStride;
 };
 
-struct TilingPackedPSOSlots {
-    __strong id<MTLComputePipelineState> finalizeRGBA8 = nil;
-    __strong id<MTLComputePipelineState> finalizeRGBA16 = nil;
-    __strong id<MTLComputePipelineState> tileNCHWToRGBA8 = nil;
-    __strong id<MTLComputePipelineState> tileNCHWToRGBA16 = nil;
-};
-
-std::mutex gTilingPackedPSOMutex;
-std::unordered_map<const UpcelloMetal4EngineOpaque *, std::unique_ptr<TilingPackedPSOSlots>> gTilingPackedPSOs;
-
-TilingPackedPSOSlots *allocateTilingPackedPSOs(const UpcelloMetal4EngineOpaque *eng) {
-    std::lock_guard<std::mutex> lk(gTilingPackedPSOMutex);
-    auto slots = std::make_unique<TilingPackedPSOSlots>();
-    TilingPackedPSOSlots *raw = slots.get();
-    gTilingPackedPSOs[eng] = std::move(slots);
-    return raw;
-}
-
-const TilingPackedPSOSlots *findTilingPackedPSOs(const UpcelloMetal4EngineOpaque *eng) {
-    std::lock_guard<std::mutex> lk(gTilingPackedPSOMutex);
-    auto it = gTilingPackedPSOs.find(eng);
-    return (it != gTilingPackedPSOs.end()) ? it->second.get() : nullptr;
-}
-
 struct StreamFormatInfo {
     uint32_t bytesPerPixel;
     uint32_t channels;
@@ -114,12 +90,10 @@ void collectTilingPSOs(
     add(@"tiling_accumulate_hann_tile",     &eng->psoTilingAccumHann);
     add(@"tiling_finalize_and_clear_rows",  &eng->psoTilingFinalizeRows);
     add(@"tiling_clear_ring",               &eng->psoTilingClearRing);
-
-    TilingPackedPSOSlots *packed = allocateTilingPackedPSOs(eng);
-    add(@"tiling_finalize_rows_to_rgba8",   &packed->finalizeRGBA8);
-    add(@"tiling_finalize_rows_to_rgba16",  &packed->finalizeRGBA16);
-    add(@"tiling_tile_nchw_to_rgba8",       &packed->tileNCHWToRGBA8);
-    add(@"tiling_tile_nchw_to_rgba16",      &packed->tileNCHWToRGBA16);
+    add(@"tiling_finalize_rows_to_rgba8",   &eng->psoTilingFinalizeRGBA8);
+    add(@"tiling_finalize_rows_to_rgba16",  &eng->psoTilingFinalizeRGBA16);
+    add(@"tiling_tile_nchw_to_rgba8",       &eng->psoTilingTileNCHWToRGBA8);
+    add(@"tiling_tile_nchw_to_rgba16",      &eng->psoTilingTileNCHWToRGBA16);
 }
 
 } // namespace upcello
@@ -173,7 +147,12 @@ bool upcello_engine_bicubic_resize_hwc(
         [tmpRS addAllocation:dstBuf];
         [tmpRS commit];
 
-        engine->vaeParamCursor = 0u;
+        NSString *errText = nil;
+        if (!drainAllCBSlots(engine, &errText)) {
+            copyErr(errorMessageOut, [NSString stringWithFormat:@"GPU bicubic pre-drain failed: %@", errText]);
+            return false;
+        }
+        selectActiveCBSlot(engine, 0u);
         TilingBicubicParams p{srcWidth, srcHeight, dstWidth, dstHeight, channels, clamp01 ? 1u : 0u, 0u, 0u};
         const uint64_t pGPU = pushTilingParam(engine, p);
 
@@ -191,7 +170,6 @@ bool upcello_engine_bicubic_resize_hwc(
         [enc endEncoding];
         [engine->cmdBuf endCommandBuffer];
 
-        NSString *errText = nil;
         if (!commitAndWaitEngine(engine, nullptr, &errText, tmpRS)) {
             copyErr(errorMessageOut, [NSString stringWithFormat:@"GPU bicubic resize failed: %@", errText]);
             return false;
@@ -276,11 +254,9 @@ UpcelloImageUpscaleReport upscaleRGBImageInternal(
     const StreamFormatInfo fmtInfo = isStreaming
         ? describeStreamFormat(streamConfig->pixelFormat)
         : StreamFormatInfo{12u, 3u, false, false, false};
-    const TilingPackedPSOSlots *packedPSOs = nullptr;
     if (isStreaming && fmtInfo.isPackedGPU) {
-        packedPSOs = findTilingPackedPSOs(engine);
-        if (!packedPSOs || !packedPSOs->finalizeRGBA8 || !packedPSOs->finalizeRGBA16 ||
-            !packedPSOs->tileNCHWToRGBA8 || !packedPSOs->tileNCHWToRGBA16) {
+        if (!engine->psoTilingFinalizeRGBA8 || !engine->psoTilingFinalizeRGBA16 ||
+            !engine->psoTilingTileNCHWToRGBA8 || !engine->psoTilingTileNCHWToRGBA16) {
             copyErr(rep.errorMessage, @"GPU packed row-streaming finalize pipelines not initialized.");
             return rep;
         }
@@ -433,11 +409,12 @@ UpcelloImageUpscaleReport upscaleRGBImageInternal(
         ProfileSessionScope profileSession(engine, isStreaming ? "Upscale_RGB_Image_Streaming" : "Upscale_RGB_Image");
         NSString *errText = nil;
         auto runTilingCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
+            if (!drainAllCBSlots(engine, &errText)) return false;
             if (checkEngineCancelled(engine)) {
                 errText = @"Cancelled";
                 return false;
             }
-            engine->vaeParamCursor = 0u;
+            selectActiveCBSlot(engine, 0u);
             [engine->allocator reset];
             [engine->cmdBuf beginCommandBufferWithAllocator:engine->allocator];
             [engine->cmdBuf useResidencySet:jobRS];
@@ -617,8 +594,8 @@ UpcelloImageUpscaleReport upscaleRGBImageInternal(
                                     );
                                 }
                                 id<MTLComputePipelineState> packPSO = fmtInfo.is16Bit
-                                    ? packedPSOs->finalizeRGBA16
-                                    : packedPSOs->finalizeRGBA8;
+                                    ? engine->psoTilingFinalizeRGBA16
+                                    : engine->psoTilingFinalizeRGBA8;
                                 const uint64_t alphaAddr = hasStreamAlpha ? bufEmitAlpha.gpuAddress : engine->bufDummy.gpuAddress;
                                 const TilingFinalizePackedParams p{
                                     outW,
@@ -729,8 +706,8 @@ UpcelloImageUpscaleReport upscaleRGBImageInternal(
                                     );
                                 }
                                 id<MTLComputePipelineState> packPSO = fmtInfo.is16Bit
-                                    ? packedPSOs->tileNCHWToRGBA16
-                                    : packedPSOs->tileNCHWToRGBA8;
+                                    ? engine->psoTilingTileNCHWToRGBA16
+                                    : engine->psoTilingTileNCHWToRGBA8;
                                 const uint64_t alphaAddr = hasStreamAlpha ? bufEmitAlpha.gpuAddress : engine->bufDummy.gpuAddress;
                                 const TilingFinalizePackedParams p{
                                     outW,

@@ -10,8 +10,12 @@
 #import <mach/mach.h>
 #import <mach/mach_time.h>
 #import <os/signpost.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -408,8 +412,57 @@ struct VaeDecoderBindings {
 } // namespace upcello
 
 struct UpcelloMetal4EngineOpaque {
+    static constexpr uint32_t kCBSlotCount = 2u;
+
+    enum class CBStageKind : uint8_t {
+        None = 0,
+        VAEEnc = 1,
+        DiT = 2,
+        VAEDec = 3,
+        Tiling = 4,
+    };
+
+    struct ProfileSpan {
+        uint32_t bucket;
+        uint32_t startSlot;
+        uint32_t endSlot;
+    };
+
+    struct CBProfileSlot {
+        id<MTL4CounterHeap> counterHeap = nil;
+        uint32_t nextCounterSlot = 0;
+        uint32_t lastTimestampSlot = 0;
+        uint32_t cbStartSlot = 0;
+        uint32_t cbEndSlot = 0;
+        bool cbProfileActive = false;
+        bool cbNeedsEndTimestamp = false;
+        std::vector<ProfileSpan> cbSpans;
+    };
+
+    struct InFlightCBSlot {
+        bool inFlight = false;
+        std::shared_ptr<upcello::CommitSyncState> syncState;
+        dispatch_semaphore_t sem = nil;
+        CBStageKind stageKind = CBStageKind::None;
+        uint64_t submitOrder = 0;
+    };
+
     id<MTLDevice> device = nil;
     id<MTL4CommandQueue> queue = nil;
+    // R7: 2-slot double-buffered command encoding rings (`inFlight <= 2`, watchdog-safe)
+    id<MTL4CommandAllocator> allocators[kCBSlotCount] = {nil, nil};
+    id<MTL4CommandBuffer> cmdBufs[kCBSlotCount] = {nil, nil};
+    id<MTL4ArgumentTable> argTables[kCBSlotCount] = {nil, nil};
+    id<MTLBuffer> bufVAEParamsSlots[kCBSlotCount] = {nil, nil};
+    std::atomic<bool> commandBufferOverlapEnabled{true};
+    bool deferStageDrain = false;
+    uint32_t activeCBSlot = 0;
+    uint32_t nextCBSlot = 0;
+    uint64_t nextCBSubmitOrder = 1;
+    InFlightCBSlot inFlightSlots[kCBSlotCount];
+    double stageGpuMs[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+
+    // Active-slot aliases (always mirror slot `activeCBSlot` during CB encoding)
     id<MTL4CommandAllocator> allocator = nil;
     id<MTL4CommandBuffer> cmdBuf = nil;
     id<MTL4ArgumentTable> argTable = nil;
@@ -423,12 +476,37 @@ struct UpcelloMetal4EngineOpaque {
 
     // UPCM zero-copy mmap container
     id<MTLBuffer> mmapBuf = nil;
+    int upcmFd = -1;
     size_t fileSize = 0;
     size_t pageAlignedSize = 0;
     uint32_t tierId = 0;
     uint32_t numBlocks = 0;
     uint32_t numBakedTimesteps = 0;
     std::vector<float> bakedTimesteps;
+
+    // R6: Sliding-window mmap slab prefetch spans & background Darwin F_RDADVISE queue
+    struct MmapByteRange {
+        uint64_t start = UINT64_MAX;
+        uint64_t end = 0;
+        void include(uint64_t off, uint64_t len) {
+            if (len == 0) return;
+            start = std::min(start, off);
+            end = std::max(end, off + len);
+        }
+        void merge(const MmapByteRange &other) {
+            if (!other.valid()) return;
+            start = std::min(start, other.start);
+            end = std::max(end, other.end);
+        }
+        bool valid() const { return start < end; }
+    };
+    std::vector<MmapByteRange> ditBlockMmapRanges;
+    MmapByteRange ditSharedMmapRange{};
+    MmapByteRange vaeEncMmapRange{};
+    MmapByteRange vaeDecMmapRange{};
+    dispatch_queue_t prefetchQueue = nil;
+    std::shared_ptr<std::atomic<bool>> prefetchCancelled = std::make_shared<std::atomic<bool>>(false);
+    uint64_t prefetchedSlabsMask = 0ull; // Bitmask: 0=vaeEnc, 1=ditShared, 2=vaeDec, 8+chunkIdx=DiT chunk
 
     // Timeout retirement & sub-second CB cancellation state
     bool poisonedByTimeout = false;
@@ -579,26 +657,18 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLComputePipelineState> psoTilingAccumHann = nil;
     id<MTLComputePipelineState> psoTilingFinalizeRows = nil;
     id<MTLComputePipelineState> psoTilingClearRing = nil;
+    id<MTLComputePipelineState> psoTilingFinalizeRGBA8 = nil;
+    id<MTLComputePipelineState> psoTilingFinalizeRGBA16 = nil;
+    id<MTLComputePipelineState> psoTilingTileNCHWToRGBA8 = nil;
+    id<MTLComputePipelineState> psoTilingTileNCHWToRGBA16 = nil;
     bool hasTiling = false;
 
-    // Hardware GPU Timestamp Telemetry (MTL4CounterHeap + os_signpost)
+    // Hardware GPU Timestamp Telemetry (2-slot MTL4CounterHeap + os_signpost)
     bool profilingEnabled = false;
     uint8_t activeVaeStage = 0; // 0 = encoder, 1 = decoder
     uint32_t profileNestDepth = 0;
     double profileSessionStartWall = 0.0;
-    id<MTL4CounterHeap> counterHeap = nil;
-    uint32_t nextCounterSlot = 0;
-    uint32_t lastTimestampSlot = 0;
-    uint32_t cbStartSlot = 0;
-    uint32_t cbEndSlot = 0;
-    bool cbProfileActive = false;
-    bool cbNeedsEndTimestamp = false;
-    struct ProfileSpan {
-        uint32_t bucket;
-        uint32_t startSlot;
-        uint32_t endSlot;
-    };
-    std::vector<ProfileSpan> cbSpans;
+    CBProfileSlot profileSlots[kCBSlotCount];
     UpcelloKernelProfileReport lastProfile{};
     os_log_t signpostLog = nil;
 
@@ -729,14 +799,17 @@ inline uint64_t queryProcessFootprintBytes() {
 }
 
 inline void ensureCounterHeap(UpcelloMetal4EngineOpaque *eng) {
-    if (!eng || !eng->profilingEnabled || eng->counterHeap != nil || !eng->device) return;
-    MTL4CounterHeapDescriptor *desc = [[MTL4CounterHeapDescriptor alloc] init];
-    desc.type = MTL4CounterHeapTypeTimestamp;
-    desc.count = 2048u;
-    NSError *err = nil;
-    eng->counterHeap = [eng->device newCounterHeapWithDescriptor:desc error:&err];
-    if (eng->counterHeap) {
-        eng->counterHeap.label = @"UpcelloMetal4TimestampHeap";
+    if (!eng || !eng->profilingEnabled || !eng->device) return;
+    for (uint32_t s = 0; s < UpcelloMetal4EngineOpaque::kCBSlotCount; ++s) {
+        if (eng->profileSlots[s].counterHeap != nil) continue;
+        MTL4CounterHeapDescriptor *desc = [[MTL4CounterHeapDescriptor alloc] init];
+        desc.type = MTL4CounterHeapTypeTimestamp;
+        desc.count = 2048u;
+        NSError *err = nil;
+        eng->profileSlots[s].counterHeap = [eng->device newCounterHeapWithDescriptor:desc error:&err];
+        if (eng->profileSlots[s].counterHeap) {
+            eng->profileSlots[s].counterHeap.label = [NSString stringWithFormat:@"UpcelloMetal4TimestampHeap_%u", s];
+        }
     }
 }
 
@@ -768,7 +841,7 @@ struct ProfileSessionScope {
             eng->lastProfile.profilingEnabled = eng->profilingEnabled;
             eng->profileSessionStartWall = CFAbsoluteTimeGetCurrent();
             ensureCounterHeap(eng);
-            eng->lastProfile.counterHeapUsed = (eng->profilingEnabled && eng->counterHeap != nil);
+            eng->lastProfile.counterHeapUsed = (eng->profilingEnabled && eng->profileSlots[0].counterHeap != nil);
         }
         eng->profileNestDepth += 1u;
         if (eng->signpostLog) {
@@ -794,59 +867,68 @@ struct ProfileSessionScope {
     }
 };
 
+inline void markCBNeedsEndTimestamp(UpcelloMetal4EngineOpaque *eng) {
+    if (!eng) return;
+    eng->profileSlots[eng->activeCBSlot].cbNeedsEndTimestamp = true;
+}
+
 inline void beginCBProfile(UpcelloMetal4EngineOpaque *eng, id<MTL4ComputeCommandEncoder> enc) {
     if (!eng) return;
-    eng->cbSpans.clear();
-    eng->nextCounterSlot = 0u;
-    eng->lastTimestampSlot = 0u;
-    eng->cbStartSlot = 0u;
-    eng->cbEndSlot = 0u;
-    eng->cbProfileActive = false;
-    eng->cbNeedsEndTimestamp = false;
+    auto &ps = eng->profileSlots[eng->activeCBSlot];
+    ps.cbSpans.clear();
+    ps.nextCounterSlot = 0u;
+    ps.lastTimestampSlot = 0u;
+    ps.cbStartSlot = 0u;
+    ps.cbEndSlot = 0u;
+    ps.cbProfileActive = false;
+    ps.cbNeedsEndTimestamp = false;
     if (!eng->profilingEnabled) return;
     ensureCounterHeap(eng);
-    if (!eng->counterHeap || eng->counterHeap.count < 4u) return;
-    [eng->counterHeap invalidateCounterRange:NSMakeRange(0, eng->counterHeap.count)];
-    eng->cbStartSlot = eng->nextCounterSlot++;
-    eng->lastTimestampSlot = eng->cbStartSlot;
-    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:eng->counterHeap atIndex:eng->cbStartSlot];
-    eng->cbProfileActive = true;
+    if (!ps.counterHeap || ps.counterHeap.count < 4u) return;
+    [ps.counterHeap invalidateCounterRange:NSMakeRange(0, ps.counterHeap.count)];
+    ps.cbStartSlot = ps.nextCounterSlot++;
+    ps.lastTimestampSlot = ps.cbStartSlot;
+    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ps.counterHeap atIndex:ps.cbStartSlot];
+    ps.cbProfileActive = true;
 }
 
 inline void endCBProfile(UpcelloMetal4EngineOpaque *eng, id<MTL4ComputeCommandEncoder> enc) {
-    if (!eng || !eng->cbProfileActive || !eng->counterHeap) return;
-    if (!eng->cbNeedsEndTimestamp) {
-        eng->cbEndSlot = eng->lastTimestampSlot;
+    if (!eng) return;
+    auto &ps = eng->profileSlots[eng->activeCBSlot];
+    if (!ps.cbProfileActive || !ps.counterHeap) return;
+    if (!ps.cbNeedsEndTimestamp) {
+        ps.cbEndSlot = ps.lastTimestampSlot;
         return;
     }
-    if (eng->nextCounterSlot < eng->counterHeap.count) {
+    if (ps.nextCounterSlot < ps.counterHeap.count) {
         encodeBlitBarrier(enc);
-        eng->cbEndSlot = eng->nextCounterSlot++;
-        [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:eng->counterHeap atIndex:eng->cbEndSlot];
-        eng->lastTimestampSlot = eng->cbEndSlot;
-        eng->cbNeedsEndTimestamp = false;
+        ps.cbEndSlot = ps.nextCounterSlot++;
+        [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ps.counterHeap atIndex:ps.cbEndSlot];
+        ps.lastTimestampSlot = ps.cbEndSlot;
+        ps.cbNeedsEndTimestamp = false;
     } else {
-        eng->cbProfileActive = false;
+        ps.cbProfileActive = false;
     }
 }
 
-inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
-    if (!eng) return;
+inline void resolveCBProfileForSlot(UpcelloMetal4EngineOpaque *eng, uint32_t slot, double cbGpuMs) {
+    if (!eng || slot >= UpcelloMetal4EngineOpaque::kCBSlotCount) return;
+    auto &ps = eng->profileSlots[slot];
     eng->lastProfile.commandBufferCount += 1u;
     eng->lastProfile.totalGpuMilliseconds += cbGpuMs;
     if (!eng->profilingEnabled) {
-        eng->cbProfileActive = false;
-        eng->cbSpans.clear();
+        ps.cbProfileActive = false;
+        ps.cbSpans.clear();
         return;
     }
     sampleEngineFootprint(eng);
-    if (!eng->cbProfileActive || !eng->counterHeap || eng->nextCounterSlot < 2u) {
-        eng->cbProfileActive = false;
-        eng->cbSpans.clear();
+    if (!ps.cbProfileActive || !ps.counterHeap || ps.nextCounterSlot < 2u) {
+        ps.cbProfileActive = false;
+        ps.cbSpans.clear();
         return;
     }
-    NSData *resolved = [eng->counterHeap resolveCounterRange:NSMakeRange(0, eng->nextCounterSlot)];
-    if (resolved && resolved.length >= static_cast<NSUInteger>(eng->nextCounterSlot) * sizeof(MTL4TimestampHeapEntry)) {
+    NSData *resolved = [ps.counterHeap resolveCounterRange:NSMakeRange(0, ps.nextCounterSlot)];
+    if (resolved && resolved.length >= static_cast<NSUInteger>(ps.nextCounterSlot) * sizeof(MTL4TimestampHeapEntry)) {
         const auto *entries = static_cast<const MTL4TimestampHeapEntry *>(resolved.bytes);
 
         // Query exact GPU timestamp frequency from Metal 4 (falling back to Apple Silicon Mach timebase).
@@ -869,8 +951,8 @@ inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
         uint32_t zeroStartSpanIdx = UINT32_MAX;
         uint32_t zeroStartCount = 0u;
         uint64_t spanTickSum = 0ull;
-        for (uint32_t idx = 0u; idx < static_cast<uint32_t>(eng->cbSpans.size()); ++idx) {
-            const auto &span = eng->cbSpans[idx];
+        for (uint32_t idx = 0u; idx < static_cast<uint32_t>(ps.cbSpans.size()); ++idx) {
+            const auto &span = ps.cbSpans[idx];
             const uint64_t t0 = entries[span.startSlot].timestamp;
             const uint64_t t1 = entries[span.endSlot].timestamp;
             if (t1 > t0 && t0 != 0ull) {
@@ -883,7 +965,7 @@ inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
 
         uint64_t firstTs = 0ull;
         uint64_t lastTs = 0ull;
-        for (uint32_t s = 0u; s < eng->nextCounterSlot; ++s) {
+        for (uint32_t s = 0u; s < ps.nextCounterSlot; ++s) {
             const uint64_t ts = entries[s].timestamp;
             if (ts != 0ull) {
                 if (firstTs == 0ull) firstTs = ts;
@@ -891,12 +973,8 @@ inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
             }
         }
 
-        // Only normalize against full cbGpuMs when cbStartSlot is valid and no span is missing its
-        // start timestamp. When slot 0 is 0 (zeroStartCount > 0), (lastTs - firstTs) only covers
-        // spans 1..N-1; dividing full cbGpuMs by it would smear span 0's duration across later
-        // buckets and starve span 0 to 0.0 ms. Use hardwareMsPerTick directly in that case.
-        const bool startSlotValid = (eng->cbStartSlot < eng->nextCounterSlot) &&
-                                    (entries[eng->cbStartSlot].timestamp != 0ull);
+        const bool startSlotValid = (ps.cbStartSlot < ps.nextCounterSlot) &&
+                                    (entries[ps.cbStartSlot].timestamp != 0ull);
         double msPerTick = hardwareMsPerTick;
         if (startSlotValid && zeroStartCount == 0u && lastTs > firstTs && cbGpuMs > 0.0) {
             const uint64_t denomTicks = std::max(lastTs - firstTs, spanTickSum);
@@ -907,8 +985,8 @@ inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
 
         eng->lastProfile.counterHeapUsed = true;
         double accountedMs = 0.0;
-        for (uint32_t idx = 0u; idx < static_cast<uint32_t>(eng->cbSpans.size()); ++idx) {
-            const auto &span = eng->cbSpans[idx];
+        for (uint32_t idx = 0u; idx < static_cast<uint32_t>(ps.cbSpans.size()); ++idx) {
+            const auto &span = ps.cbSpans[idx];
             if (span.bucket >= UPCELLO_PROFILE_BUCKET_COUNT) continue;
             eng->lastProfile.bucketDispatchCount[span.bucket] += 1u;
             const uint64_t t0 = entries[span.startSlot].timestamp;
@@ -919,20 +997,26 @@ inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
                 accountedMs += ms;
             }
         }
-        if (zeroStartCount == 1u && zeroStartSpanIdx < eng->cbSpans.size() && cbGpuMs > accountedMs) {
-            const uint32_t b = eng->cbSpans[zeroStartSpanIdx].bucket;
+        if (zeroStartCount == 1u && zeroStartSpanIdx < ps.cbSpans.size() && cbGpuMs > accountedMs) {
+            const uint32_t b = ps.cbSpans[zeroStartSpanIdx].bucket;
             if (b < UPCELLO_PROFILE_BUCKET_COUNT) {
                 eng->lastProfile.bucketGpuMilliseconds[b] += (cbGpuMs - accountedMs);
             }
         }
     }
-    eng->cbProfileActive = false;
-    eng->cbSpans.clear();
+    ps.cbProfileActive = false;
+    ps.cbSpans.clear();
+}
+
+inline void resolveCBProfile(UpcelloMetal4EngineOpaque *eng, double cbGpuMs) {
+    if (!eng) return;
+    resolveCBProfileForSlot(eng, eng->activeCBSlot, cbGpuMs);
 }
 
 struct ScopedGpuProfile {
     UpcelloMetal4EngineOpaque *eng = nullptr;
     id<MTL4ComputeCommandEncoder> enc = nil;
+    uint32_t slot = 0;
     uint32_t bucket = 0;
     uint32_t startSlot = 0;
     BarrierKind trailingBarrier = BarrierKind::None;
@@ -943,28 +1027,31 @@ struct ScopedGpuProfile {
         id<MTL4ComputeCommandEncoder> encoder,
         uint32_t b,
         BarrierKind barrier = BarrierKind::None
-    ) : eng(e), enc(encoder), bucket(b), trailingBarrier(barrier) {
-        if (!eng || !eng->cbProfileActive || !eng->counterHeap || !enc) return;
+    ) : eng(e), enc(encoder), slot(e ? e->activeCBSlot : 0u), bucket(b), trailingBarrier(barrier) {
+        if (!eng || !enc) return;
+        auto &ps = eng->profileSlots[slot];
+        if (!ps.cbProfileActive || !ps.counterHeap) return;
         // Reserve 1 trailing slot for cbEndSlot
-        if (eng->nextCounterSlot + 2u <= eng->counterHeap.count) {
-            startSlot = eng->lastTimestampSlot;
+        if (ps.nextCounterSlot + 2u <= ps.counterHeap.count) {
+            startSlot = ps.lastTimestampSlot;
             active = true;
         }
     }
 
     ~ScopedGpuProfile() {
         if (active) {
+            auto &ps = eng->profileSlots[slot];
             // Drain the just-dispatched kernel using at least Compute visibility before stamping its
             // end timestamp, reusing the caller's trailing barrier so we NEVER double-barrier!
             const BarrierKind drainKind = (trailingBarrier == BarrierKind::None)
                 ? BarrierKind::Compute
                 : trailingBarrier;
             encodeBarrierKind(enc, drainKind);
-            const uint32_t endSlot = eng->nextCounterSlot++;
-            [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:eng->counterHeap atIndex:endSlot];
-            eng->lastTimestampSlot = endSlot;
-            eng->cbSpans.push_back({bucket, startSlot, endSlot});
-            eng->cbNeedsEndTimestamp = false;
+            const uint32_t endSlot = ps.nextCounterSlot++;
+            [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ps.counterHeap atIndex:endSlot];
+            ps.lastTimestampSlot = endSlot;
+            ps.cbSpans.push_back({bucket, startSlot, endSlot});
+            ps.cbNeedsEndTimestamp = false;
         } else if (trailingBarrier != BarrierKind::None) {
             encodeBarrierKind(enc, trailingBarrier);
         }
@@ -979,6 +1066,294 @@ inline bool checkEngineCancelled(UpcelloMetal4EngineOpaque *eng) {
     return eng ? eng->activeCancelled : false;
 }
 
+/// R6: Asynchronously advises Darwin's Unified Buffer Cache (UBC) to read-ahead `[startOffset, endOffset)`
+/// via `fcntl(fd, F_RDADVISE, &ra)` on `eng->prefetchQueue`. Unlike `madvise(MADV_WILLNEED)` on
+/// `MAP_PRIVATE` (which faults PTEs into `phys_footprint` -> +4..8 GiB Jetsam hazard on iOS), `F_RDADVISE`
+/// populates clean OS file cache pages with ZERO `phys_footprint` growth while overlapping NVMe/flash I/O
+/// with active GPU compute.
+inline void prefetchMmapRangeAsync(
+    UpcelloMetal4EngineOpaque *eng,
+    uint64_t startOffset,
+    uint64_t endOffset
+) {
+    if (!eng || eng->upcmFd < 0 || !eng->prefetchQueue || startOffset >= endOffset) return;
+    const uint64_t alignedStart = (startOffset / kPageAlign) * kPageAlign;
+    const uint64_t clampedEnd = std::min<uint64_t>(endOffset, static_cast<uint64_t>(eng->fileSize));
+    if (alignedStart >= clampedEnd) return;
+
+    const int fd = eng->upcmFd;
+    std::shared_ptr<std::atomic<bool>> cancelFlag = eng->prefetchCancelled;
+    dispatch_async(eng->prefetchQueue, ^{
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return;
+        constexpr uint64_t kAdviseChunkBytes = 32ull * 1024ull * 1024ull;
+        uint64_t cursor = alignedStart;
+        while (cursor < clampedEnd) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return;
+            const uint64_t len = std::min<uint64_t>(kAdviseChunkBytes, clampedEnd - cursor);
+            struct radvisory ra{};
+            ra.ra_offset = static_cast<off_t>(cursor);
+            ra.ra_count = static_cast<int>(len);
+            (void)fcntl(fd, F_RDADVISE, &ra);
+            cursor += len;
+        }
+    });
+}
+
+inline void prefetchDiTBlockRangeAsync(
+    UpcelloMetal4EngineOpaque *eng,
+    uint32_t startBlk,
+    uint32_t endBlkInclusive,
+    uint32_t bakedTimestepIndex
+) {
+    if (!eng || eng->ditBlockMmapRanges.empty() || startBlk > endBlkInclusive) return;
+    const uint32_t maxBlk = std::min<uint32_t>(
+        endBlkInclusive,
+        static_cast<uint32_t>(eng->ditBlockMmapRanges.size()) - 1u
+    );
+    UpcelloMetal4EngineOpaque::MmapByteRange span{};
+    for (uint32_t b = startBlk; b <= maxBlk; ++b) {
+        span.merge(eng->ditBlockMmapRanges[b]);
+    }
+    if (span.valid()) {
+        prefetchMmapRangeAsync(eng, span.start, span.end);
+    }
+    if (eng->numBakedTimesteps > 0u && bakedTimestepIndex < eng->numBakedTimesteps) {
+        const uint64_t T = eng->numBakedTimesteps;
+        const uint64_t c0 = eng->blockCondOffset +
+            ((static_cast<uint64_t>(startBlk) * T + bakedTimestepIndex) * 7ull) * kModelDim * sizeof(float);
+        const uint64_t c1 = eng->blockCondOffset +
+            (((static_cast<uint64_t>(maxBlk) * T + bakedTimestepIndex) * 7ull) + 7ull) * kModelDim * sizeof(float);
+        prefetchMmapRangeAsync(eng, c0, c1);
+    }
+}
+
+inline void prefetchMmapRangeOnceAsync(
+    UpcelloMetal4EngineOpaque *eng,
+    uint32_t slabBit,
+    uint64_t startOffset,
+    uint64_t endOffset
+) {
+    if (!eng || slabBit >= 64u) return;
+    const uint64_t mask = (1ull << slabBit);
+    if ((eng->prefetchedSlabsMask & mask) != 0ull) return;
+    eng->prefetchedSlabsMask |= mask;
+    prefetchMmapRangeAsync(eng, startOffset, endOffset);
+}
+
+inline void prefetchDiTBlockRangeOnceAsync(
+    UpcelloMetal4EngineOpaque *eng,
+    uint32_t chunkIdx,
+    uint32_t startBlk,
+    uint32_t endBlkInclusive,
+    uint32_t bakedTimestepIndex
+) {
+    if (!eng || eng->ditBlockMmapRanges.empty() || startBlk > endBlkInclusive) return;
+    const uint32_t slabBit = 8u + chunkIdx;
+    if (slabBit >= 64u) return;
+    const uint64_t mask = (1ull << slabBit);
+    if ((eng->prefetchedSlabsMask & mask) != 0ull) return;
+    eng->prefetchedSlabsMask |= mask;
+    prefetchDiTBlockRangeAsync(eng, startBlk, endBlkInclusive, bakedTimestepIndex);
+}
+
+inline void selectActiveCBSlot(UpcelloMetal4EngineOpaque *eng, uint32_t slot) {
+    if (!eng || slot >= UpcelloMetal4EngineOpaque::kCBSlotCount) return;
+    eng->activeCBSlot = slot;
+    eng->allocator = eng->allocators[slot];
+    eng->cmdBuf = eng->cmdBufs[slot];
+    eng->argTable = eng->argTables[slot];
+    eng->bufVAEParams = eng->bufVAEParamsSlots[slot];
+    eng->vaeParamCursor = 0u;
+}
+
+/// Waits for in-flight command buffer slot `slot` to finish on GPU, resolves its per-slot
+/// counter heap & stage timing, and retires the engine safely on 30 s watchdog timeout.
+inline bool drainCBSlot(
+    UpcelloMetal4EngineOpaque *eng,
+    uint32_t slot,
+    NSString **outErr
+) {
+    if (!eng || slot >= UpcelloMetal4EngineOpaque::kCBSlotCount) return true;
+    auto &st = eng->inFlightSlots[slot];
+    if (!st.inFlight) return true;
+
+    dispatch_semaphore_t sem = st.sem;
+    std::shared_ptr<CommitSyncState> sync = st.syncState;
+    const auto stageKind = st.stageKind;
+
+    st.inFlight = false;
+    st.sem = nil;
+    st.syncState.reset();
+    st.stageKind = UpcelloMetal4EngineOpaque::CBStageKind::None;
+    st.submitOrder = 0;
+
+    if (!sem || !sync) return true;
+    long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC));
+    if (timedOut != 0) {
+        {
+            std::lock_guard<std::mutex> lock(sync->mtx);
+            sync->timedOut = true;
+        }
+        eng->poisonedByTimeout = true;
+        if (outErr) *outErr = @"MTL4 commit timed out after 30s; engine retired safely to prevent GPU UAF.";
+        return false;
+    }
+
+    bool ok = false;
+    double gpuMs = 0.0;
+    NSString *errText = nil;
+    {
+        std::lock_guard<std::mutex> lock(sync->mtx);
+        ok = sync->ok;
+        gpuMs = sync->gpuMs;
+        errText = sync->errText;
+    }
+    const size_t stageIdx = static_cast<size_t>(stageKind);
+    if (ok && stageIdx < 5u) {
+        eng->stageGpuMs[stageIdx] += gpuMs;
+    }
+    resolveCBProfileForSlot(eng, slot, gpuMs);
+    if (!ok) {
+        if (outErr && *outErr == nil) *outErr = errText;
+        return false;
+    }
+    return true;
+}
+
+/// Drains all in-flight command buffer slots in chronological submission order.
+inline bool drainAllCBSlots(
+    UpcelloMetal4EngineOpaque *eng,
+    NSString **outErr
+) {
+    if (!eng) return true;
+    const bool in0 = eng->inFlightSlots[0].inFlight;
+    const bool in1 = eng->inFlightSlots[1].inFlight;
+    if (!in0 && !in1) return true;
+    if (in0 && !in1) return drainCBSlot(eng, 0u, outErr);
+    if (!in0 && in1) return drainCBSlot(eng, 1u, outErr);
+    const uint32_t first = (eng->inFlightSlots[0].submitOrder <= eng->inFlightSlots[1].submitOrder) ? 0u : 1u;
+    const uint32_t second = 1u - first;
+    const bool ok0 = drainCBSlot(eng, first, outErr);
+    const bool ok1 = drainCBSlot(eng, second, outErr);
+    return ok0 && ok1;
+}
+
+/// R7: Encodes and commits a command buffer using the 2-slot double-buffered allocator/CB/param ring
+/// (`inFlight <= 2` watchdog-safe). When `allowAsyncOverlap && eng->commandBufferOverlapEnabled`,
+/// CPU encodes CB `k+1` into the idle slot while GPU executes CB `k`, emitting a producer queue
+/// barrier (`MTLStageDispatch | MTLStageBlit`, `Device | ResourceAlias`) so CB `k+1` launches
+/// back-to-back with zero host bubble. When overlap is disabled (e.g., thermal `.serious`/`.critical`/LPM),
+/// degenerates cleanly to 1-in-flight synchronous commits.
+inline bool submitEngineCB(
+    UpcelloMetal4EngineOpaque *eng,
+    bool allowAsyncOverlap,
+    UpcelloMetal4EngineOpaque::CBStageKind stageKind,
+    NSString **outErr,
+    id<MTLResidencySet> extraResidencySet,
+    void (^encodeWork)(id<MTL4ComputeCommandEncoder>)
+) {
+    if (!eng || eng->poisonedByTimeout) {
+        if (outErr) *outErr = @"Metal 4.1 engine was retired after a previous GPU timeout; reload the model.";
+        return false;
+    }
+
+    const bool doOverlap = allowAsyncOverlap &&
+                           eng->commandBufferOverlapEnabled.load(std::memory_order_relaxed);
+    uint32_t slot = 0u;
+    if (!doOverlap) {
+        if (!drainAllCBSlots(eng, outErr)) return false;
+        slot = 0u;
+    } else {
+        slot = eng->nextCBSlot & 1u;
+        // Wait ONLY for the older slot we are about to reuse, leaving the other slot executing on GPU!
+        if (!drainCBSlot(eng, slot, outErr)) {
+            drainAllCBSlots(eng, nullptr);
+            return false;
+        }
+    }
+
+    if (checkEngineCancelled(eng)) {
+        drainAllCBSlots(eng, nullptr);
+        if (outErr) *outErr = @"Cancelled";
+        return false;
+    }
+
+    selectActiveCBSlot(eng, slot);
+    [eng->allocator reset];
+    [eng->cmdBuf beginCommandBufferWithAllocator:eng->allocator];
+    if (extraResidencySet != nil) {
+        [eng->cmdBuf useResidencySet:extraResidencySet];
+    }
+    id<MTL4ComputeCommandEncoder> enc = [eng->cmdBuf computeCommandEncoder];
+    [enc setArgumentTable:eng->argTable];
+    beginCBProfile(eng, enc);
+    encodeWork(enc);
+    endCBProfile(eng, enc);
+    if (doOverlap) {
+        // Producer queue barrier orders subsequent CBs on `eng->queue` with full placement-heap alias visibility.
+        const MTLStages allStages = MTLStageDispatch | MTLStageBlit;
+        [enc barrierAfterStages:allStages
+              beforeQueueStages:allStages
+              visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+    }
+    [enc endEncoding];
+    [eng->cmdBuf endCommandBuffer];
+
+    auto state = std::make_shared<CommitSyncState>();
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+    // Strongly retain all GPU resources referenced by this slot until Metal's feedback handler runs.
+    id<MTL4CommandAllocator> keepAlloc = eng->allocators[slot];
+    id<MTL4CommandBuffer> keepCB = eng->cmdBufs[slot];
+    id<MTL4ArgumentTable> keepArg = eng->argTables[slot];
+    id<MTLBuffer> keepParams = eng->bufVAEParamsSlots[slot];
+    id<MTLHeap> keepHeap = eng->activationHeap;
+    id<MTLBuffer> keepMmap = eng->mmapBuf;
+    id<MTLResidencySet> keepW = eng->weightResidencySet;
+    id<MTLResidencySet> keepA = eng->arenaResidencySet;
+    id<MTLResidencySet> keepExtra = extraResidencySet;
+    id<MTL4CounterHeap> keepCounters = eng->profileSlots[slot].counterHeap;
+
+    MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        (void)keepAlloc;
+        (void)keepCB;
+        (void)keepArg;
+        (void)keepParams;
+        (void)keepHeap;
+        (void)keepMmap;
+        (void)keepW;
+        (void)keepA;
+        (void)keepExtra;
+        (void)keepCounters;
+        std::lock_guard<std::mutex> lock(state->mtx);
+        if (fb.error != nil) {
+            state->ok = false;
+            state->errText = fb.error.localizedDescription;
+        } else {
+            state->ok = true;
+            state->gpuMs = (fb.GPUEndTime - fb.GPUStartTime) * 1000.0;
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+
+    id<MTL4CommandBuffer> cbs[1] = {eng->cmdBufs[slot]};
+    [eng->queue commit:cbs count:1 options:opts];
+
+    auto &inflight = eng->inFlightSlots[slot];
+    inflight.inFlight = true;
+    inflight.syncState = state;
+    inflight.sem = sem;
+    inflight.stageKind = stageKind;
+    inflight.submitOrder = eng->nextCBSubmitOrder++;
+    eng->nextCBSlot = (slot + 1u) & 1u;
+
+    if (!doOverlap) {
+        return drainCBSlot(eng, slot, outErr);
+    }
+    return true;
+}
+
 /// Safe Metal 4.1 synchronous commit with heap-owned feedback state and GPU resource retention
 /// on host timeout (eliminating allocator reset & mmap UAF if a CB exceeds 30 s).
 inline bool commitAndWaitEngine(
@@ -991,23 +1366,28 @@ inline bool commitAndWaitEngine(
         if (outErr) *outErr = @"Metal 4.1 engine was retired after a previous GPU timeout; reload the model.";
         return false;
     }
+    const uint32_t slot = eng->activeCBSlot;
     auto state = std::make_shared<CommitSyncState>();
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
     // Strongly retain all GPU resources referenced by this CB until Metal's feedback handler runs.
     id<MTL4CommandAllocator> keepAlloc = eng->allocator;
     id<MTL4CommandBuffer> keepCB = eng->cmdBuf;
+    id<MTL4ArgumentTable> keepArg = eng->argTable;
+    id<MTLBuffer> keepParams = eng->bufVAEParams;
     id<MTLHeap> keepHeap = eng->activationHeap;
     id<MTLBuffer> keepMmap = eng->mmapBuf;
     id<MTLResidencySet> keepW = eng->weightResidencySet;
     id<MTLResidencySet> keepA = eng->arenaResidencySet;
     id<MTLResidencySet> keepExtra = extraResidencySet;
-    id<MTL4CounterHeap> keepCounters = eng->counterHeap;
+    id<MTL4CounterHeap> keepCounters = eng->profileSlots[slot].counterHeap;
 
     MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)keepAlloc;
         (void)keepCB;
+        (void)keepArg;
+        (void)keepParams;
         (void)keepHeap;
         (void)keepMmap;
         (void)keepW;

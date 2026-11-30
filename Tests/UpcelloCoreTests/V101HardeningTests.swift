@@ -962,4 +962,213 @@ struct Phase2DRuntimeIOAndPipelineTests {
         await controller.cancelAndUnloadNow()
         #expect(unloadCount.withLock { $0 } == 2)
     }
+
+    @Test("R5: Direct GPU streaming PNG routing, pre-validation, and parity vs non-streaming export")
+    func directGPUStreamingPNGRoutingAndParity() async throws {
+        // 1. Verify exact routing across formats, bit depths, alpha, color conversion, and checkpoints
+        #expect(UpcelloImagePipeline.directStreamingPNGPixelFormat(
+            format: .png, bitDepth: 8, hasAlpha: false, needsColorConversion: false, usesTileCheckpoint: false
+        ) == .rgb8)
+        #expect(UpcelloImagePipeline.directStreamingPNGPixelFormat(
+            format: .png, bitDepth: 8, hasAlpha: true, needsColorConversion: false, usesTileCheckpoint: false
+        ) == .rgba8)
+        #expect(UpcelloImagePipeline.directStreamingPNGPixelFormat(
+            format: .png, bitDepth: 16, hasAlpha: false, needsColorConversion: false, usesTileCheckpoint: false
+        ) == .rgb16BE)
+        #expect(UpcelloImagePipeline.directStreamingPNGPixelFormat(
+            format: .png, bitDepth: 16, hasAlpha: true, needsColorConversion: false, usesTileCheckpoint: false
+        ) == .rgba16BE)
+        // Opaque PNG with sRGB color-space conversion still streams zero-alloc via FP32 bands
+        #expect(UpcelloImagePipeline.directStreamingPNGPixelFormat(
+            format: .png, bitDepth: 8, hasAlpha: false, needsColorConversion: true, usesTileCheckpoint: false
+        ) == .rgbF32)
+        // Alpha PNG with sRGB conversion, multi-tile checkpoints, and non-PNG formats keep full-frame path
+        #expect(UpcelloImagePipeline.directStreamingPNGPixelFormat(
+            format: .png, bitDepth: 8, hasAlpha: true, needsColorConversion: true, usesTileCheckpoint: false
+        ) == nil)
+        #expect(UpcelloImagePipeline.directStreamingPNGPixelFormat(
+            format: .png, bitDepth: 8, hasAlpha: false, needsColorConversion: false, usesTileCheckpoint: true
+        ) == nil)
+        #expect(UpcelloImagePipeline.directStreamingPNGPixelFormat(
+            format: .heic, bitDepth: 8, hasAlpha: false, needsColorConversion: false, usesTileCheckpoint: false
+        ) == nil)
+
+        #expect(StreamPixelFormat.rgbF32.bytesPerPixel == 12 && !StreamPixelFormat.rgbF32.isPackedGPU)
+        #expect(StreamPixelFormat.rgb8.bytesPerPixel == 3 && StreamPixelFormat.rgb8.isPackedGPU)
+        #expect(StreamPixelFormat.rgba8.bytesPerPixel == 4 && StreamPixelFormat.rgba8.isPackedGPU)
+        #expect(StreamPixelFormat.rgb16BE.bytesPerPixel == 6 && StreamPixelFormat.rgb16BE.isPackedGPU)
+        #expect(StreamPixelFormat.rgba16BE.bytesPerPixel == 8 && StreamPixelFormat.rgba16BE.isPackedGPU)
+
+        // 2. Pre-validation rejects unloaded engine cleanly without allocating full-frame buffers
+        let unloaded = UpcelloInferenceEngine()
+        var threwNotLoaded = false
+        do {
+            _ = try await unsafe unloaded.upscaleRGBImageStreaming(
+                srcRGBHWC: [Float](repeating: 0.5, count: 16 * 16 * 3),
+                srcWidth: 16,
+                srcHeight: 16,
+                scale: .x4,
+                pixelFormat: .rgb8,
+                onBand: { _, _, _, _, _ in true }
+            )
+        } catch UpcelloEngineError.modelNotLoaded {
+            threwNotLoaded = true
+        }
+        #expect(threwNotLoaded)
+
+        // 3. Optional live Metal 4.1 streaming PNG export parity vs non-streaming encode
+        //    (runs automatically whenever Studio UPCM is present in repo Models/ or ModelStore).
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let repoStudioURL = repoRoot.appendingPathComponent("Models/packed/kandinsky-sr2-studio.upcello")
+        let resolvedStudioURL: URL?
+        if FileManager.default.fileExists(atPath: repoStudioURL.path) {
+            resolvedStudioURL = repoStudioURL
+        } else {
+            resolvedStudioURL = try? await ModelStore.shared.resolveModelURL(specifier: "studio")
+        }
+        guard let modelURL = resolvedStudioURL,
+              FileManager.default.fileExists(atPath: modelURL.path) else {
+            return
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upcello-r5-stream-parity-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Deterministic 128x128 RGB+Alpha test image (x4 -> 512x512 single-tile GPU packed finalize)
+        let w = 128
+        let h = 128
+        var srcRGB = [Float](repeating: 0, count: w * h * 3)
+        var srcAlpha = [Float](repeating: 1, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let p = y * w + x
+                srcRGB[p * 3 + 0] = Float(x) / Float(w - 1)
+                srcRGB[p * 3 + 1] = Float(y) / Float(h - 1)
+                srcRGB[p * 3 + 2] = 0.25 + 0.5 * Float((x &* 5 + y &* 7) % 64) / 63.0
+                srcAlpha[p] = 0.2 + 0.8 * Float((x + y) % 128) / 127.0
+            }
+        }
+        let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let decoded = UpcelloDecodedImage(
+            width: w,
+            height: h,
+            originalBitDepth: 8,
+            hasAlpha: true,
+            rgbHWC: srcRGB,
+            alphaPlane: srcAlpha,
+            colorSpaceICCData: srgb.copyICCData() as Data?,
+            colorSpaceName: srgb.name as String?,
+            properties: nil,
+            gainMap: nil
+        )
+        let meta = decoded.metadata
+        let inDummy = tmpDir.appendingPathComponent("input.png")
+        let streamOut = tmpDir.appendingPathComponent("stream_rgba8.png")
+        let refOut = tmpDir.appendingPathComponent("ref_rgba8.png")
+
+        let engine = UpcelloInferenceEngine()
+        let gpuRes = try await UpcelloImagePipeline.upscaleDecodedForBatch(
+            decoded: decoded,
+            inputURL: inDummy,
+            outputURL: streamOut,
+            modelURL: modelURL,
+            scale: .x4,
+            creativity: .balanced,
+            requestedBitDepth: 8,
+            requestedFormat: .png,
+            engine: engine
+        )
+        let summary = try UpcelloImagePipeline.finishBatchExport(gpuRes)
+        #expect(summary.preservedAlpha)
+        #expect(summary.outputWidth == w * 4 && summary.outputHeight == h * 4)
+
+        let inMem = try await UpcelloImagePipeline.upscaleInMemory(
+            decoded: decoded,
+            inputPath: inDummy.path,
+            modelURL: modelURL,
+            scale: .x4,
+            creativity: .balanced,
+            engine: engine
+        )
+        try UpcelloImageIO.encode(
+            rgbHWC: inMem.rgbHWC,
+            width: inMem.width,
+            height: inMem.height,
+            alphaPlane: inMem.alphaPlane,
+            metadata: meta,
+            to: refOut,
+            format: .png,
+            bitDepth: 8
+        )
+
+        let streamDecoded = try Self.decodePNGViaCGImageSource(try Data(contentsOf: streamOut))
+        let refDecoded = try Self.decodePNGViaCGImageSource(try Data(contentsOf: refOut))
+        #expect(streamDecoded.width == refDecoded.width)
+        #expect(streamDecoded.height == refDecoded.height)
+        #expect(streamDecoded.bitsPerComponent == 8)
+        #expect(streamDecoded.hasAlpha)
+        #expect(streamDecoded.pixelBytes.count == refDecoded.pixelBytes.count)
+
+        var maxByteDiff = 0
+        for (a, b) in zip(streamDecoded.pixelBytes, refDecoded.pixelBytes) {
+            let d = abs(Int(a) - Int(b))
+            if d > maxByteDiff { maxByteDiff = d }
+        }
+        #expect(maxByteDiff <= 1, "Streaming GPU RGBA8 PNG drifted by \(maxByteDiff)/255 vs non-streaming encode")
+    }
+
+    @Test("R7: Tile boundary thermal callback propagates allowCommandBufferOverlap transitions cleanly")
+    func thermalBoundaryPropagatesCommandBufferOverlap() {
+        let levelBox = OSAllocatedUnfairLock<ThermalLevel>(initialState: .nominal)
+        let lpmBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let observed = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+
+        let handler = unsafe UpcelloImagePipeline.makeTileBoundaryRawHandler(
+            checkpointStore: nil,
+            initialManifest: nil,
+            shouldCancel: { false },
+            thermalLevelProvider: { levelBox.withLock { $0 } },
+            lowPowerProvider: { lpmBox.withLock { $0 } },
+            onCommandBufferOverlapChanged: { allow in
+                observed.withLock { $0.append(allow) }
+            }
+        )
+
+        func invokeTile(_ completed: Int) -> TileBoundaryAction {
+            let snap = unsafe TileBoundaryRawSnapshot(
+                completedTiles: completed,
+                totalTiles: 4,
+                emittedRows: 0,
+                newlyEmittedStartRow: 0,
+                newlyEmittedRowCount: 0,
+                newlyEmittedRGBBytes: nil,
+                ringBufferBytes: nil,
+                activeRingRowStart: 0,
+                activeRingRowCount: 0,
+                ringRowStrideBytes: 0,
+                tileGpuMilliseconds: 2900.0
+            )
+            return unsafe handler(snap)
+        }
+
+        // Tile 1: nominal, normal power -> overlap true
+        #expect(invokeTile(1) == .continueRunning)
+        // Tile 2: nominal + Low Power Mode -> overlap false
+        lpmBox.withLock { $0 = true }
+        #expect(invokeTile(2) == .continueRunning)
+        // Tile 3: serious (after healthy baseline, 0 ms cooldown on first serious tile) -> overlap false
+        lpmBox.withLock { $0 = false }
+        levelBox.withLock { $0 = .serious }
+        #expect(invokeTile(3) == .continueRunning)
+        // Tile 4: recovered to fair -> overlap true
+        levelBox.withLock { $0 = .fair }
+        #expect(invokeTile(4) == .continueRunning)
+
+        #expect(observed.withLock { $0 } == [true, false, false, true])
+    }
 }
