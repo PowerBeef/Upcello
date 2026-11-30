@@ -17,9 +17,16 @@ using namespace mpp::tensor_ops;
 //      constants for bit-exact zero-clipping on all 4 borders; C stays dynamic_extent!
 //   3. All GroupNorm(32, eps=1e-6) stats use deterministic two-stage parallel Chan's
 //      algorithm (count, mean, M2) in FP32 — bit-exact between full-res and strip-tiled!
-//   4. Mid-block Attention (H=1, D=512, S=16384) uses single-SIMD-group FlashAttention
-//      with rank-1 reduce_rows (`midx[0]`), Bk=64 direct MTLTensor slices, and 8 KiB tgP staging — zero 512 MiB score matrix!
+//   4. Mid-block Attention (H=1, D=512, S=16384) uses 8-SG cooperative D-Split FlashAttention
+//      with rank-1 reduce_rows (`midx[0]`), Bk=128 direct MTLTensor slices, and L2-pinned Split-KV — zero 512 MiB score matrix!
 //   5. STRICTLY IGNORE vae.config.shift_factor (0.1159); ONLY scaling_factor = 0.3611!
+
+struct GNPartial {
+    float count;
+    float mean;
+    float m2;
+    float pad;
+};
 
 struct VaeSmallConvParams {
     uint32_t W;
@@ -31,16 +38,18 @@ struct VaeSmallConvParams {
 };
 
 // ----------------------------------------------------------------------------
-// V2b (Phase 1 V4): Fused RGB NCHW FP32 [0,1] -> NHWC BF16 [-1,1] + encoder.conv_in (3 -> 128)
-//     16x16 pixel tile with 18x18x3 (1.9 KiB) TG halo + 6.9 KiB TG weight cache (9.15 KiB total)
+// V2b (Phase 1 V4 + Phase 2 V3b): Fused RGB NCHW FP32 [0,1] -> NHWC BF16 [-1,1] + encoder.conv_in (3 -> 128)
+//     + Fused exact deterministic Chan's GN1 stats for down_blocks.0.resnets.0.norm1!
+//     16x16 pixel tile with 18x18x3 (1.9 KiB) TG halo + 6.9 KiB TG weight cache + 3 KiB GN merge
 //     Grid: threadgroups = (W/16, H/16, 1), threadsPerThreadgroup = (256, 1, 1) (8 SGs)
 // ----------------------------------------------------------------------------
 kernel void vae_rgb_nchw_to_conv_in3(
-    device const float*          rgb_nchw [[buffer(0)]], // [3, H, W] FP32 in [0, 1]
-    device const bfloat4*        w_hwio4  [[buffer(1)]], // [3, 3, 3, 128] as 27 * 32 bfloat4
-    device const bfloat*         bias     [[buffer(2)]], // [128]
-    device bfloat4*              out4     [[buffer(3)]], // [H, W, 128] as H*W*32 bfloat4
-    constant VaeSmallConvParams& P        [[buffer(4)]],
+    device const float*          rgb_nchw   [[buffer(0)]], // [3, H, W] FP32 in [0, 1]
+    device const bfloat4*        w_hwio4    [[buffer(1)]], // [3, 3, 3, 128] as 27 * 32 bfloat4
+    device const bfloat*         bias       [[buffer(2)]], // [128]
+    device bfloat4*              out4       [[buffer(3)]], // [H, W, 128] as H*W*32 bfloat4
+    constant VaeSmallConvParams& P          [[buffer(4)]],
+    device GNPartial*            gnPartials [[buffer(5)]], // [(W/16)*(H/16)*32] exact Chan's GN partials
     uint2 tgid [[threadgroup_position_in_grid]],
     uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
@@ -49,6 +58,9 @@ kernel void vae_rgb_nchw_to_conv_in3(
     threadgroup bfloat  tgRgb[18 * 18 * 3];
     threadgroup bfloat4 tgW4[27 * 32];
     threadgroup float   tgBias[128];
+    threadgroup float   tgGnCnt[256];
+    threadgroup float   tgGnMean[256];
+    threadgroup float   tgGnM2[256];
 
     const uint hw = P.W * P.H;
     const int tileX0 = int(tgid.x * 16u);
@@ -82,6 +94,10 @@ kernel void vae_rgb_nchw_to_conv_in3(
     const uint oBase = lane * 4u;
     const float4 b4 = float4(tgBias[oBase + 0u], tgBias[oBase + 1u], tgBias[oBase + 2u], tgBias[oBase + 3u]);
 
+    // Lane `g = lane` owns all 4 channels of group `g` across 2 rows x 16 cols!
+    float gnCnt = 0.0f, gnS1 = 0.0f, gnS2 = 0.0f, gnAnchor = 0.0f;
+    bool hasAnchor = false;
+
     // Each of the 8 SGs computes 2 rows x 16 cols (in 4 blocks of 4 pixels for 4x weight reuse)
     for (uint r = 0u; r < 2u; ++r) {
         const uint yLocal = sg * 2u + r;
@@ -113,11 +129,56 @@ kernel void vae_rgb_nchw_to_conv_in3(
             }
 
             const uint gx0 = uint(tileX0) + xBase;
-            if (gx0 + 0u < P.W) out4[(gy * P.W + gx0 + 0u) * 32u + lane] = bfloat4(acc0);
-            if (gx0 + 1u < P.W) out4[(gy * P.W + gx0 + 1u) * 32u + lane] = bfloat4(acc1);
-            if (gx0 + 2u < P.W) out4[(gy * P.W + gx0 + 2u) * 32u + lane] = bfloat4(acc2);
-            if (gx0 + 3u < P.W) out4[(gy * P.W + gx0 + 3u) * 32u + lane] = bfloat4(acc3);
+            const bfloat4 bfArr[4] = {bfloat4(acc0), bfloat4(acc1), bfloat4(acc2), bfloat4(acc3)};
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) {
+                if (gx0 + k < P.W) {
+                    const bfloat4 v4 = bfArr[k];
+                    out4[(gy * P.W + gx0 + k) * 32u + lane] = v4;
+                    if (!hasAnchor) {
+                        gnAnchor = float(v4.x);
+                        hasAnchor = true;
+                    }
+                    const float d0 = float(v4.x) - gnAnchor;
+                    const float d1 = float(v4.y) - gnAnchor;
+                    const float d2 = float(v4.z) - gnAnchor;
+                    const float d3 = float(v4.w) - gnAnchor;
+                    gnS1 += (d0 + d1) + (d2 + d3);
+                    gnS2 += fma(d0, d0, fma(d1, d1, fma(d2, d2, d3 * d3)));
+                    gnCnt += 4.0f;
+                }
+            }
         }
+    }
+
+    const float invCnt = (gnCnt > 0.0f) ? (1.0f / gnCnt) : 0.0f;
+    tgGnCnt[sg * 32u + lane]  = gnCnt;
+    tgGnMean[sg * 32u + lane] = (gnCnt > 0.0f) ? (gnAnchor + gnS1 * invCnt) : 0.0f;
+    tgGnM2[sg * 32u + lane]   = (gnCnt > 0.0f) ? max(gnS2 - gnS1 * gnS1 * invCnt, 0.0f) : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float gCnt = 0.0f, gMean = 0.0f, gM2 = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint s = 0u; s < 8u; ++s) {
+            const uint idx = s * 32u + lane;
+            const float oCnt = tgGnCnt[idx];
+            if (oCnt > 0.0f) {
+                const float oMean = tgGnMean[idx];
+                const float oM2   = tgGnM2[idx];
+                const float newCnt = gCnt + oCnt;
+                const float delta  = oMean - gMean;
+                const float ratio  = oCnt / newCnt;
+                gMean = (gCnt == 0.0f) ? oMean : (gMean + delta * ratio);
+                gM2   = gM2 + oM2 + delta * delta * gCnt * ratio;
+                gCnt  = newCnt;
+            }
+        }
+        const uint blkIdx = tgid.y * (P.W / 16u) + tgid.x;
+        const uint outIdx = blkIdx * 32u + lane;
+        gnPartials[outIdx].count = gCnt;
+        gnPartials[outIdx].mean  = gMean;
+        gnPartials[outIdx].m2    = gM2;
     }
 }
 
@@ -286,12 +347,7 @@ kernel void vae_decoder_gn_conv_out_rgb(
 //       using exact Chan's parallel variance formula -> `mean[32], invStd[32]`.
 //     Stage 3 (`vae_gn_apply`): normalizes (in-place or out-of-place) + optional SiLU.
 // ----------------------------------------------------------------------------
-struct GNPartial {
-    float count;
-    float mean;
-    float m2;
-    float pad;
-};
+// GNPartial declared at top of file (shared with vae_rgb_nchw_to_conv_in3 & vae_conv3x3 fused GN_stats)
 
 struct GNParams {
     uint32_t W;
@@ -425,6 +481,81 @@ kernel void vae_gn_stats_finalize(
     }
 }
 
+// Phase 2 V3b: 256-thread (8-SG) Chan's GroupNorm finalize for up to 8,192 fused conv-tile partials
+// Grid: threadgroups = (32, 1, 1), threadsPerThreadgroup = (256, 1, 1)
+kernel void vae_gn_stats_finalize_256(
+    device const GNPartial* partials   [[buffer(0)]],
+    device float*           outMean    [[buffer(1)]], // [32]
+    device float*           outInvStd  [[buffer(2)]], // [32]
+    constant GNParams&      P          [[buffer(3)]],
+    uint g    [[threadgroup_position_in_grid]], // 0..31
+    uint tid  [[thread_index_in_threadgroup]],  // 0..255
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tgCnt[8];
+    threadgroup float tgMean[8];
+    threadgroup float tgM2[8];
+
+    float cnt = 0.0f, mean = 0.0f, m2 = 0.0f;
+    for (uint b = tid; b < P.totalBlocks; b += 256u) {
+        GNPartial p = partials[b * 32u + g];
+        if (p.count > 0.0f) {
+            float newCnt = cnt + p.count;
+            float delta = p.mean - mean;
+            float ratio = p.count / newCnt;
+            mean = (cnt == 0.0f) ? p.mean : (mean + delta * ratio);
+            m2 = m2 + p.m2 + delta * delta * cnt * ratio;
+            cnt = newCnt;
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (ushort offset = 16; offset >= 1; offset >>= 1) {
+        float oCnt  = simd_shuffle_down(cnt, offset);
+        float oMean = simd_shuffle_down(mean, offset);
+        float oM2   = simd_shuffle_down(m2, offset);
+        if ((lane + uint(offset) < 32u) && (oCnt > 0.0f)) {
+            float newCnt = cnt + oCnt;
+            float delta = oMean - mean;
+            float ratio = oCnt / newCnt;
+            mean = (cnt == 0.0f) ? oMean : (mean + delta * ratio);
+            m2 = m2 + oM2 + delta * delta * cnt * ratio;
+            cnt = newCnt;
+        }
+    }
+    if (lane == 0u) {
+        tgCnt[sg]  = cnt;
+        tgMean[sg] = mean;
+        tgM2[sg]   = m2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float c2 = (lane < 8u) ? tgCnt[lane]  : 0.0f;
+        float m_ = (lane < 8u) ? tgMean[lane] : 0.0f;
+        float v2 = (lane < 8u) ? tgM2[lane]   : 0.0f;
+        #pragma clang loop unroll(full)
+        for (ushort offset = 4; offset >= 1; offset >>= 1) {
+            float oCnt  = simd_shuffle_down(c2, offset);
+            float oMean = simd_shuffle_down(m_, offset);
+            float oM2   = simd_shuffle_down(v2, offset);
+            if ((lane + uint(offset) < 8u) && (oCnt > 0.0f)) {
+                float newCnt = c2 + oCnt;
+                float delta = oMean - m_;
+                float ratio = oCnt / newCnt;
+                m_ = (c2 == 0.0f) ? oMean : (m_ + delta * ratio);
+                v2 = v2 + oM2 + delta * delta * c2 * ratio;
+                c2 = newCnt;
+            }
+        }
+        if (lane == 0u) {
+            float var = (c2 > 0.0f) ? max(v2 / c2, 0.0f) : 0.0f;
+            outMean[g]   = m_;
+            outInvStd[g] = rsqrt(var + 1e-6f);
+        }
+    }
+}
+
 kernel void vae_gn_apply(
     device const bfloat* in_nhwc  [[buffer(0)]],
     device bfloat*       out_nhwc [[buffer(1)]], // May alias in_nhwc when srcRowOffset == dstRowOffset!
@@ -474,73 +605,190 @@ kernel void vae_gn_apply(
 }
 
 // ----------------------------------------------------------------------------
-// V6: Native Metal 4.1 MPPTensorOpsConvolution2d (19.34 TFLOPS BF16 on Apple M6!)
+// V6 (Phase 2 V3): Native Metal 4.1 MPPTensorOpsConvolution2d ((128,16,8) 8-SG + Specialized Epilogues + Fused GN_stats!)
 //     Compile-time (SRC_W, SRC_H) ensures bit-exact zero-clipping on ALL 4 borders
-//     while keeping C completely dynamic (10 instantiations cover full + fixed strips!).
-//     Epilogue modes:
-//       0 = Bias + Store BF16 into D[dstYOffset + y, x, o]
-//       1 = Bias + In-Place Residual Add into D[dstYOffset + y, x, o]
-//       2 = Bias + Out-Of-Place Residual Add: D[...] = R[resYOffset + y, x, o] + conv
+//     while keeping C completely dynamic (AGENTS.md §4 #5).
+//     Function-constant specialized epilogue modes (`MTL4SpecializedFunctionDescriptor`):
+//       kVaeConvEpilogueMode: 0 = Bias+Store, 1 = Bias+InPlaceRes, 2 = Bias+OutOfPlaceRes
+//       kVaeConvEmitGNStats:  true = also emit per-TG Chan's GNPartial to buffer(6)
 // ----------------------------------------------------------------------------
+constant uint32_t kVaeConvEpilogueMode [[function_constant(0)]];
+constant bool     kVaeConvEmitGNStats  [[function_constant(1)]];
+
+constant constexpr int kVaeConvOTile   = 128;
+constant constexpr int kVaeConvWTile   = 16;
+constant constexpr int kVaeConvHTile   = 8;
+constant constexpr int kVaeConvNSG     = 8;
+
+constant constexpr int kVaeUpConvOTile = 64;
+constant constexpr int kVaeUpConvWTile = 16;
+constant constexpr int kVaeUpConvHTile = 8;
+constant constexpr int kVaeUpConvNSG   = 8;
+
 struct VaeConvParams {
     int32_t  offX;        // 0 for S1(pad=1), +1 for S2(asym pad 0,1,0,1)
     int32_t  offY;        // 0 for S1(pad=1), +1 for S2, or (outStartY - srcStartY) for strips!
     int32_t  W_out;
     int32_t  H_out;
     int32_t  O_total;
-    int32_t  dstYOffset;  // Starting destination row in D
-    int32_t  resYOffset;  // Starting residual row in R (mode 2)
+    int32_t  dstYOffset;  // Starting destination row in D_ten
+    int32_t  resYOffset;  // Starting residual row in R_ten (mode 2)
     uint32_t epilogueMode;
+    uint32_t gnBlockOffset; // Starting spatial-TG block index in gnPartials
+    uint32_t gnNumXTiles;   // W_out / kVaeConvWTile
+    uint32_t reserved0;
+    uint32_t reserved1;
 };
 
 template <int SRC_W, int SRC_H, int STRIDE>
 static inline void vae_conv3x3_impl(
     tensor<device bfloat, dextents<int32_t, 4>> A,
     tensor<device bfloat, dextents<int32_t, 4>> W,
-    device bfloat*                              D,
+    tensor<device bfloat, dextents<int32_t, 4>> D_ten,
     device const bfloat*                        B,
-    device const bfloat*                        R,
+    tensor<device bfloat, dextents<int32_t, 4>> R_ten,
     constant VaeConvParams&                     P,
-    uint3 tgid)
+    device GNPartial*                           gnPartials,
+    device const bfloat4*                       D_raw4,
+    uint3 tgid,
+    uint  sg,
+    uint  lane)
 {
-    constexpr auto desc = convolution2d_descriptor(
-        int4(32, 8, 8, 1),
-        int4(static_cast<int>(dynamic_extent), SRC_W, SRC_H, 1),
-        int2(3, 3),
-        convolution2d_activation_layout::nhwc,
-        convolution2d_weights_layout::hwio,
-        int2(STRIDE, STRIDE), int2(1, 1), 1, false,
-        convolution2d_descriptor::mode::multiply
-    );
-    convolution2d<desc, execution_simdgroups<4>> op;
+    const int32_t o0 = int32_t(tgid.x) * kVaeConvOTile;
+    const int32_t x0 = int32_t(tgid.y) * kVaeConvWTile;
+    const int32_t y0 = int32_t(tgid.z) * kVaeConvHTile;
 
-    const int32_t o0 = int32_t(tgid.x) * 32;
-    const int32_t x0 = int32_t(tgid.y) * 8;
-    const int32_t y0 = int32_t(tgid.z) * 8;
+    // Scope MMA + cooperative epilogue so all cooperative tensor registers are dead before GN_stats.
+    {
+        constexpr auto desc = convolution2d_descriptor(
+            int4(kVaeConvOTile, kVaeConvWTile, kVaeConvHTile, 1),
+            int4(static_cast<int>(dynamic_extent), SRC_W, SRC_H, 1),
+            int2(3, 3),
+            convolution2d_activation_layout::nhwc,
+            convolution2d_weights_layout::hwio,
+            int2(STRIDE, STRIDE), int2(1, 1), 1, false,
+            convolution2d_descriptor::mode::multiply
+        );
+        convolution2d<desc, execution_simdgroups<kVaeConvNSG>> op;
 
-    op.set_offsets(int2(x0 * STRIDE + P.offX, y0 * STRIDE + P.offY));
-    auto wSlice = W.slice<32, dynamic_extent, 3, 3>(o0, 0, 0, 0);
-    auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(wSlice), float>();
-    op.run(A, wSlice, cT);
+        op.set_offsets(int2(x0 * STRIDE + P.offX, y0 * STRIDE + P.offY));
+        auto wSlice = W.slice<kVaeConvOTile, dynamic_extent, 3, 3>(o0, 0, 0, 0);
+        auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(wSlice), float>();
+        op.run(A, wSlice, cT);
 
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            int32_t o = o0 + idx[0];
-            int32_t x = x0 + idx[1];
-            int32_t y = y0 + idx[2];
-            if (o < P.O_total && x < P.W_out && y < P.H_out) {
-                bfloat cv = bfloat(cT[i] + float(B[o]));
-                uint32_t dIdx = uint32_t((P.dstYOffset + y) * P.W_out + x) * uint32_t(P.O_total) + uint32_t(o);
-                if (P.epilogueMode == 0u) {
-                    D[dIdx] = cv;
-                } else if (P.epilogueMode == 1u) {
-                    D[dIdx] = bfloat(float(D[dIdx]) + float(cv));
-                } else {
-                    uint32_t rIdx = uint32_t((P.resYOffset + y) * P.W_out + x) * uint32_t(P.O_total) + uint32_t(o);
-                    D[dIdx] = bfloat(float(R[rIdx]) + float(cv));
+        auto cBf = op.template get_destination_cooperative_tensor<decltype(A), decltype(wSlice), bfloat>();
+        auto dSlice = D_ten.template slice<kVaeConvOTile, kVaeConvWTile, kVaeConvHTile, 1>(o0, x0, P.dstYOffset + y0, 0);
+
+        if (kVaeConvEpilogueMode == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    cBf[i] = bfloat(cT[i] + float(B[o0 + idx[0]]));
                 }
+            }
+            cBf.store(dSlice);
+        } else if (kVaeConvEpilogueMode == 1u) {
+            cBf.load(dSlice);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const bfloat cv = bfloat(cT[i] + float(B[o0 + idx[0]]));
+                    cBf[i] = bfloat(float(cBf[i]) + float(cv));
+                }
+            }
+            cBf.store(dSlice);
+        } else {
+            auto rSlice = R_ten.template slice<kVaeConvOTile, kVaeConvWTile, kVaeConvHTile, 1>(o0, x0, P.resYOffset + y0, 0);
+            cBf.load(rSlice);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    const bfloat cv = bfloat(cT[i] + float(B[o0 + idx[0]]));
+                    cBf[i] = bfloat(float(cBf[i]) + float(cv));
+                }
+            }
+            cBf.store(dSlice);
+        }
+    }
+
+    // Zero-TG-memory (avoids Apple M6 2 KiB TG occupancy cliff!), zero-atomic, L1-resident
+    // deterministic shifted-mean Chan's GN_stats with 8-way float4 vector FMA ILP!
+    if (kVaeConvEmitGNStats) {
+        threadgroup_barrier(mem_flags::mem_device);
+        if (sg == 0u) {
+            const uint32_t vecStride = uint32_t(P.O_total) >> 2;
+            const uint32_t oVec      = (uint32_t(o0) >> 2) + lane;
+            const uint32_t wOut      = uint32_t(P.W_out);
+            const uint32_t yStart    = uint32_t(P.dstYOffset + y0);
+            const uint32_t base0     = (yStart * wOut + uint32_t(x0)) * vecStride + oVec;
+            const float4 anchor4     = float4(D_raw4[base0]);
+            float4 s1a = float4(0.0f), s1b = float4(0.0f);
+            float4 s2a = float4(0.0f), s2b = float4(0.0f);
+            for (uint32_t ly = 0u; ly < uint32_t(kVaeConvHTile); ++ly) {
+                const uint32_t rowBase = ((yStart + ly) * wOut + uint32_t(x0)) * vecStride + oVec;
+                #pragma clang loop unroll(full)
+                for (uint32_t lx = 0u; lx < uint32_t(kVaeConvWTile); lx += 2u) {
+                    const float4 v0 = float4(D_raw4[rowBase + (lx + 0u) * vecStride]) - anchor4;
+                    const float4 v1 = float4(D_raw4[rowBase + (lx + 1u) * vecStride]) - anchor4;
+                    s1a += v0;
+                    s1b += v1;
+                    s2a = fma(v0, v0, s2a);
+                    s2b = fma(v1, v1, s2b);
+                }
+            }
+            // Merge the 4 per-channel shifted stats into exact 4-channel Chan's partial!
+            // Each channel c in 0..3 has N_ch = 128 samples with shift anchor4[c].
+            const float4 chS1   = s1a + s1b;
+            const float4 chS2   = s2a + s2b;
+            constexpr float kChCnt    = float(kVaeConvWTile * kVaeConvHTile); // 128.0f (exact power of 2!)
+            constexpr float kInvChCnt = 1.0f / kChCnt;
+            const float4 chMean = anchor4 + chS1 * kInvChCnt;
+            const float4 chM2   = max(chS2 - chS1 * chS1 * kInvChCnt, float4(0.0f));
+
+            // Binary-tree Chan's merge of (ch0, ch1) and (ch2, ch3), then (01, 23):
+            const float d01 = chMean.y - chMean.x;
+            const float m01 = chMean.x + d01 * 0.5f;
+            const float v01 = chM2.x + chM2.y + d01 * d01 * (kChCnt * 0.5f);
+
+            const float d23 = chMean.w - chMean.z;
+            const float m23 = chMean.z + d23 * 0.5f;
+            const float v23 = chM2.z + chM2.w + d23 * d23 * (kChCnt * 0.5f);
+
+            const float d0123 = m23 - m01;
+            float gCnt  = kChCnt * 4.0f; // 512.0f
+            float gMean = m01 + d0123 * 0.5f;
+            float gM2   = v01 + v23 + d0123 * d0123 * kChCnt;
+
+            if (P.O_total >= 256) {
+                const float oMean = simd_shuffle_xor(gMean, 1u);
+                const float oM2   = simd_shuffle_xor(gM2,   1u);
+                const float delta = oMean - gMean;
+                gMean = gMean + delta * 0.5f;
+                gM2   = gM2 + oM2 + delta * delta * (gCnt * 0.5f);
+                gCnt  = gCnt * 2.0f;
+            }
+            if (P.O_total == 512) {
+                const float oMean = simd_shuffle_xor(gMean, 2u);
+                const float oM2   = simd_shuffle_xor(gM2,   2u);
+                const float delta = oMean - gMean;
+                gMean = gMean + delta * 0.5f;
+                gM2   = gM2 + oM2 + delta * delta * (gCnt * 0.5f);
+                gCnt  = gCnt * 2.0f;
+            }
+
+            const uint32_t chShift = (P.O_total == 128) ? 2u : ((P.O_total == 256) ? 3u : 4u);
+            const uint32_t lpg     = uint32_t(1u) << (chShift - 2u);
+            if ((lane & (lpg - 1u)) == 0u) {
+                const uint32_t localG = lane >> (chShift - 2u);
+                const uint32_t gBase  = uint32_t(o0) >> chShift;
+                const uint32_t blkIdx = P.gnBlockOffset + tgid.z * P.gnNumXTiles + tgid.y;
+                const uint32_t outIdx = blkIdx * 32u + (gBase + localG);
+                gnPartials[outIdx].count = gCnt;
+                gnPartials[outIdx].mean  = gMean;
+                gnPartials[outIdx].m2    = gM2;
             }
         }
     }
@@ -548,20 +796,25 @@ static inline void vae_conv3x3_impl(
 
 #define DEFINE_VAE_CONV3X3(NAME, SRC_W, SRC_H, STRIDE)                               \
 kernel void NAME(                                                                    \
-    tensor<device bfloat, dextents<int32_t, 4>> A [[buffer(0)]],                     \
-    tensor<device bfloat, dextents<int32_t, 4>> W [[buffer(1)]],                     \
-    device bfloat*                              D [[buffer(2)]],                     \
-    device const bfloat*                        B [[buffer(3)]],                     \
-    device const bfloat*                        R [[buffer(4)]],                     \
-    constant VaeConvParams&                     P [[buffer(5)]],                     \
-    uint3 tgid [[threadgroup_position_in_grid]])                                     \
+    tensor<device bfloat, dextents<int32_t, 4>> A          [[buffer(0)]],            \
+    tensor<device bfloat, dextents<int32_t, 4>> W          [[buffer(1)]],            \
+    tensor<device bfloat, dextents<int32_t, 4>> D_ten      [[buffer(2)]],            \
+    device const bfloat*                        B          [[buffer(3)]],            \
+    tensor<device bfloat, dextents<int32_t, 4>> R_ten      [[buffer(4)]],            \
+    constant VaeConvParams&                     P          [[buffer(5)]],            \
+    device GNPartial*                           gnPartials [[buffer(6)]],            \
+    device const bfloat4*                       D_raw4     [[buffer(7)]],            \
+    uint3 tgid [[threadgroup_position_in_grid]],                                     \
+    uint  sg   [[simdgroup_index_in_threadgroup]],                                   \
+    uint  lane [[thread_index_in_simdgroup]])                                        \
 {                                                                                    \
-    vae_conv3x3_impl<SRC_W, SRC_H, STRIDE>(A, W, D, B, R, P, tgid);                  \
+    vae_conv3x3_impl<SRC_W, SRC_H, STRIDE>(A, W, D_ten, B, R_ten, P, gnPartials, D_raw4, tgid, sg, lane); \
 }
 
 DEFINE_VAE_CONV3X3(vae_conv3x3_s1_128x128,   128,  128,  1)
 DEFINE_VAE_CONV3X3(vae_conv3x3_s1_256x256,   256,  256,  1)
 DEFINE_VAE_CONV3X3(vae_conv3x3_s1_512x512,   512,  512,  1)
+DEFINE_VAE_CONV3X3(vae_conv3x3_s1_512x34,    512,  34,   1)
 DEFINE_VAE_CONV3X3(vae_conv3x3_s1_1024x1024, 1024, 1024, 1)
 
 DEFINE_VAE_CONV3X3(vae_conv3x3_s1_1024x68,   1024, 68,   1)
@@ -575,8 +828,7 @@ DEFINE_VAE_CONV3X3(vae_conv3x3_s2_512x512,   512,  512,  2)
 DEFINE_VAE_CONV3X3(vae_conv3x3_s2_1024x1024, 1024, 1024, 2)
 
 // ----------------------------------------------------------------------------
-// V6b (Phase 1 V2): Algebraically Folded 2x2 Decoder Upsamplers (4 phases in 1 TG)
-//     Eliminates vae_upsample_nearest_2x + 5/9 of MACs (1,546.2 GF saved!).
+// V6b (Phase 2 V3): Algebraically Folded 2x2 Decoder Upsamplers ((64,16,8) 8-SG + TG bfloat4 + Fused GN_stats!)
 //     Compile-time (SRC_W, SRC_H) preserves hardware zero-clipping on all 4 borders!
 // ----------------------------------------------------------------------------
 struct VaeUpConv2x2Params {
@@ -585,7 +837,9 @@ struct VaeUpConv2x2Params {
     int32_t  srcHOut;
     int32_t  dstYOffset;
     int32_t  O_total;
-    int32_t  reserved;
+    uint32_t gnBlockOffset;
+    uint32_t gnNumXTiles;
+    uint32_t reserved;
 };
 
 template <int SRC_W, int SRC_H>
@@ -595,14 +849,21 @@ static inline void vae_upconv2x2_phase(
     device bfloat*                              D,
     device const bfloat*                        B,
     constant VaeUpConv2x2Params&                P,
+    threadgroup bfloat*                         tgOut,
     int32_t o0,
     int32_t x0,
     int32_t y0,
     int32_t py,
-    int32_t px)
+    int32_t px,
+    uint    tid,
+    thread float& gnCnt,
+    thread float& gnS1,
+    thread float& gnS2,
+    thread float& gnAnchor,
+    thread bool&  hasAnchor)
 {
     constexpr auto desc = convolution2d_descriptor(
-        int4(32, 8, 8, 1),
+        int4(kVaeUpConvOTile, kVaeUpConvWTile, kVaeUpConvHTile, 1),
         int4(static_cast<int>(dynamic_extent), SRC_W, SRC_H, 1),
         int2(2, 2),
         convolution2d_activation_layout::nhwc,
@@ -610,49 +871,134 @@ static inline void vae_upconv2x2_phase(
         int2(1, 1), int2(1, 1), 1, false,
         convolution2d_descriptor::mode::multiply
     );
-    convolution2d<desc, execution_simdgroups<4>> op;
+    convolution2d<desc, execution_simdgroups<kVaeUpConvNSG>> op;
 
     op.set_offsets(int2(x0 + P.baseOff + px, (P.srcYStart + y0) + P.baseOff + py));
-    auto wSlice = Wp.slice<32, dynamic_extent, 2, 2>(o0, 0, 0, 0);
+    auto wSlice = Wp.slice<kVaeUpConvOTile, dynamic_extent, 2, 2>(o0, 0, 0, 0);
     auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(wSlice), float>();
     op.run(A, wSlice, cT);
 
+    auto cBf = op.template get_destination_cooperative_tensor<decltype(A), decltype(wSlice), bfloat>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
             auto idx = cT.get_multidimensional_index(i);
-            int32_t o = o0 + idx[0];
-            int32_t sx = x0 + idx[1];
-            int32_t syLocal = y0 + idx[2];
-            if (o < P.O_total && sx < SRC_W && syLocal < P.srcHOut) {
-                int32_t dstX = sx * 2 + px;
-                int32_t dstY = P.dstYOffset + syLocal * 2 + py;
-                uint32_t dIdx = uint32_t(dstY * (SRC_W * 2) + dstX) * uint32_t(P.O_total) + uint32_t(o);
-                D[dIdx] = bfloat(cT[i] + float(B[o]));
+            cBf[i] = bfloat(cT[i] + float(B[o0 + idx[0]]));
+        }
+    }
+    auto tOutTg = tensor<threadgroup bfloat, extents<int32_t, kVaeUpConvOTile, kVaeUpConvWTile, kVaeUpConvHTile, 1>, tensor_inline>(
+        tgOut, extents<int32_t, kVaeUpConvOTile, kVaeUpConvWTile, kVaeUpConvHTile, 1>());
+    cBf.store(tOutTg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Coalesced 64-bit bfloat4 store: 16 consecutive threads write 128 B (1 cache line!) per output pixel
+    constexpr uint32_t kVecsPerPix = uint32_t(kVaeUpConvOTile / 4); // 16
+    constexpr uint32_t kTotalPix   = uint32_t(kVaeUpConvWTile * kVaeUpConvHTile); // 128
+    constexpr uint32_t kNumThreads = uint32_t(kVaeUpConvNSG * 32); // 256
+    constexpr uint32_t kPixPerStep = kNumThreads / kVecsPerPix; // 16
+    const uint32_t v    = tid & (kVecsPerPix - 1u);
+    const uint32_t pOff = tid / kVecsPerPix;
+    const uint32_t dstVecStride = uint32_t(P.O_total) >> 2;
+    const uint32_t oVecBase     = uint32_t(o0) >> 2;
+    threadgroup const bfloat4* tg4 = reinterpret_cast<threadgroup const bfloat4*>(tgOut);
+    device bfloat4* d4             = reinterpret_cast<device bfloat4*>(D);
+
+    #pragma clang loop unroll(full)
+    for (uint32_t p = pOff; p < kTotalPix; p += kPixPerStep) {
+        const int32_t ly = int32_t(p / uint32_t(kVaeUpConvWTile));
+        const int32_t lx = int32_t(p % uint32_t(kVaeUpConvWTile));
+        const int32_t sx = x0 + lx;
+        const int32_t syLocal = y0 + ly;
+        if (sx < SRC_W && syLocal < P.srcHOut) {
+            const int32_t dstX = sx * 2 + px;
+            const int32_t dstY = P.dstYOffset + syLocal * 2 + py;
+            const uint32_t dVec = uint32_t(dstY * (SRC_W * 2) + dstX) * dstVecStride + oVecBase + v;
+            const bfloat4 v4 = tg4[p * kVecsPerPix + v];
+            d4[dVec] = v4;
+            if (kVaeConvEmitGNStats) {
+                if (!hasAnchor) {
+                    gnAnchor = float(v4.x);
+                    hasAnchor = true;
+                }
+                const float d0 = float(v4.x) - gnAnchor;
+                const float d1 = float(v4.y) - gnAnchor;
+                const float d2 = float(v4.z) - gnAnchor;
+                const float d3 = float(v4.w) - gnAnchor;
+                gnS1 += (d0 + d1) + (d2 + d3);
+                gnS2 += fma(d0, d0, fma(d1, d1, fma(d2, d2, d3 * d3)));
+                gnCnt += 4.0f;
             }
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 #define DEFINE_VAE_UPCONV2X2(NAME, SRC_W, SRC_H)                                     \
 kernel void NAME(                                                                    \
-    tensor<device bfloat, dextents<int32_t, 4>> A   [[buffer(0)]],                   \
-    tensor<device bfloat, dextents<int32_t, 4>> W00 [[buffer(1)]],                   \
-    tensor<device bfloat, dextents<int32_t, 4>> W01 [[buffer(2)]],                   \
-    tensor<device bfloat, dextents<int32_t, 4>> W10 [[buffer(3)]],                   \
-    tensor<device bfloat, dextents<int32_t, 4>> W11 [[buffer(4)]],                   \
-    device bfloat*                              D   [[buffer(5)]],                   \
-    device const bfloat*                        B   [[buffer(6)]],                   \
-    constant VaeUpConv2x2Params&                P   [[buffer(7)]],                   \
-    uint3 tgid [[threadgroup_position_in_grid]])                                     \
+    tensor<device bfloat, dextents<int32_t, 4>> A          [[buffer(0)]],            \
+    tensor<device bfloat, dextents<int32_t, 4>> W00        [[buffer(1)]],            \
+    tensor<device bfloat, dextents<int32_t, 4>> W01        [[buffer(2)]],            \
+    tensor<device bfloat, dextents<int32_t, 4>> W10        [[buffer(3)]],            \
+    tensor<device bfloat, dextents<int32_t, 4>> W11        [[buffer(4)]],            \
+    device bfloat*                              D          [[buffer(5)]],            \
+    device const bfloat*                        B          [[buffer(6)]],            \
+    constant VaeUpConv2x2Params&                P          [[buffer(7)]],            \
+    device GNPartial*                           gnPartials [[buffer(8)]],            \
+    uint3 tgid [[threadgroup_position_in_grid]],                                     \
+    uint  tid  [[thread_index_in_threadgroup]],                                      \
+    uint  sg   [[simdgroup_index_in_threadgroup]],                                   \
+    uint  lane [[thread_index_in_simdgroup]])                                        \
 {                                                                                    \
-    const int32_t o0 = int32_t(tgid.x) * 32;                                         \
-    const int32_t x0 = int32_t(tgid.y) * 8;                                          \
-    const int32_t y0 = int32_t(tgid.z) * 8;                                          \
-    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W00, D, B, P, o0, x0, y0, 0, 0);            \
-    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W01, D, B, P, o0, x0, y0, 0, 1);            \
-    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W10, D, B, P, o0, x0, y0, 1, 0);            \
-    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W11, D, B, P, o0, x0, y0, 1, 1);            \
+    threadgroup bfloat tgOut[kVaeUpConvHTile * kVaeUpConvWTile * kVaeUpConvOTile];   \
+    const int32_t o0 = int32_t(tgid.x) * kVaeUpConvOTile;                            \
+    const int32_t x0 = int32_t(tgid.y) * kVaeUpConvWTile;                            \
+    const int32_t y0 = int32_t(tgid.z) * kVaeUpConvHTile;                            \
+    float gnCnt = 0.0f, gnS1 = 0.0f, gnS2 = 0.0f, gnAnchor = 0.0f;                   \
+    bool hasAnchor = false;                                                          \
+    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W00, D, B, P, tgOut, o0, x0, y0, 0, 0, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
+    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W01, D, B, P, tgOut, o0, x0, y0, 0, 1, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
+    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W10, D, B, P, tgOut, o0, x0, y0, 1, 0, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
+    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W11, D, B, P, tgOut, o0, x0, y0, 1, 1, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
+    if (kVaeConvEmitGNStats) {                                                       \
+        /* Reuse 16 KiB tgOut for 3 KiB exact deterministic Chan's merge across all 256 threads! */ \
+        threadgroup float* tgCnt  = reinterpret_cast<threadgroup float*>(tgOut);     \
+        threadgroup float* tgMean = tgCnt + 256u;                                    \
+        threadgroup float* tgM2   = tgCnt + 512u;                                    \
+        const float invCnt = (gnCnt > 0.0f) ? (1.0f / gnCnt) : 0.0f;                 \
+        tgCnt[tid]  = gnCnt;                                                         \
+        tgMean[tid] = (gnCnt > 0.0f) ? (gnAnchor + gnS1 * invCnt) : 0.0f;            \
+        tgM2[tid]   = (gnCnt > 0.0f) ? max(gnS2 - gnS1 * gnS1 * invCnt, 0.0f) : 0.0f;\
+        threadgroup_barrier(mem_flags::mem_threadgroup);                             \
+        const uint32_t chShift   = (P.O_total == 128) ? 2u : ((P.O_total == 256) ? 3u : 4u); \
+        const uint32_t vecPerG   = uint32_t(1u) << (chShift - 2u);                   \
+        const uint32_t numLocalG = uint32_t(kVaeUpConvOTile) >> chShift;             \
+        const uint32_t gBase     = uint32_t(o0) >> chShift;                          \
+        if (sg == 0u && lane < numLocalG) {                                          \
+            float gCnt = 0.0f, gMean = 0.0f, gM2 = 0.0f;                             \
+            for (uint32_t p = 0u; p < 16u; ++p) {                                    \
+                const uint32_t base = p * 16u + lane * vecPerG;                      \
+                for (uint32_t k = 0u; k < vecPerG; ++k) {                            \
+                    const uint32_t t = base + k;                                     \
+                    const float oCnt = tgCnt[t];                                     \
+                    if (oCnt > 0.0f) {                                               \
+                        const float oMean = tgMean[t];                               \
+                        const float oM2   = tgM2[t];                                 \
+                        const float newCnt = gCnt + oCnt;                            \
+                        const float delta  = oMean - gMean;                          \
+                        const float ratio  = oCnt / newCnt;                          \
+                        gMean = (gCnt == 0.0f) ? oMean : (gMean + delta * ratio);    \
+                        gM2   = gM2 + oM2 + delta * delta * gCnt * ratio;            \
+                        gCnt  = newCnt;                                              \
+                    }                                                                \
+                }                                                                    \
+            }                                                                        \
+            const uint32_t blkIdx = P.gnBlockOffset + tgid.z * P.gnNumXTiles + tgid.y;\
+            const uint32_t outIdx = blkIdx * 32u + (gBase + lane);                   \
+            gnPartials[outIdx].count = gCnt;                                         \
+            gnPartials[outIdx].mean  = gMean;                                        \
+            gnPartials[outIdx].m2    = gM2;                                          \
+        }                                                                            \
+    }                                                                                \
 }
 
 DEFINE_VAE_UPCONV2X2(vae_upconv2x2_128x128, 128, 128)
