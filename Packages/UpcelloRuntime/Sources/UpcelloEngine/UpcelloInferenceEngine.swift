@@ -283,7 +283,7 @@ public enum UpcelloTensorIO {
 }
 
 @safe
-private final class EngineHandleBox: @unchecked Sendable {
+internal final class EngineHandleBox: @unchecked Sendable {
     let raw: UpcelloEngineRef
     init(_ raw: UpcelloEngineRef) { unsafe self.raw = unsafe raw }
     deinit { unsafe upcello_engine_destroy(raw) }
@@ -337,7 +337,7 @@ public actor UpcelloInferenceEngine {
         unsafe executorQueue.asUnownedSerialExecutor()
     }
 
-    private var handleBox: EngineHandleBox?
+    internal var handleBox: EngineHandleBox?
     private var loadedFingerprint: LoadedModelFingerprint?
     private var loadedArchivePath: String?
     private var desiredProfilingEnabled = false
@@ -1346,34 +1346,34 @@ public actor UpcelloInferenceEngine {
         return Self.decodeProfile(raw)
     }
 
-    private static let profileBucketMeta: [(id: String, stage: String, gflopsPerDispatch: Double?)] = [
-        ("dit.patchify",              "DiT",     0.0042),
-        ("dit.adaln_quant",           "DiT",     nil),
-        ("dit.qkv_linear",            "DiT",     161.061),
-        ("dit.qk_rope_split",         "DiT",     nil),
-        ("dit.flash_attn",            "DiT",     171.799),
-        ("dit.attn_out_quant",        "DiT",     nil),
-        ("dit.attn_out_linear",       "DiT",     53.687),
-        ("dit.ff_in_w8_bf16",         "DiT",     214.748),
-        ("dit.ff_out_quant",          "DiT",     nil),
-        ("dit.ff_out_w8_bf16",        "DiT",     214.748),
-        ("dit.final_out",             "DiT",     0.0042),
-        ("vae_enc.io_rgb",            "VAE Enc", nil),
-        ("vae_enc.conv3x3",           "VAE Enc", nil),
-        ("vae_enc.conv1x1",           "VAE Enc", nil),
-        ("vae_enc.groupnorm_silu",    "VAE Enc", nil),
-        ("vae_enc.mid_flash_attn",    "VAE Enc", 549.756),
-        ("vae_enc.mid_linear",        "VAE Enc", nil),
-        ("vae_dec.io_rgb",            "VAE Dec", nil),
-        ("vae_dec.conv3x3",           "VAE Dec", nil),
-        ("vae_dec.conv1x1",           "VAE Dec", nil),
-        ("vae_dec.groupnorm_silu",    "VAE Dec", nil),
-        ("vae_dec.mid_flash_attn",    "VAE Dec", 549.756),
-        ("vae_dec.mid_linear",        "VAE Dec", nil),
-        ("vae_dec.upsample_strip",    "VAE Dec", nil),
-        ("tiling.bicubic",            "Tiling",  nil),
-        ("tiling.hann_blend",         "Tiling",  nil),
-        ("tiling.row_finalize",       "Tiling",  nil),
+    private static let profileBucketMeta: [(id: String, stage: String, gflops: Double?, perTileFixed: Bool)] = [
+        ("dit.patchify",              "DiT",     0.0042,  false),
+        ("dit.adaln_quant",           "DiT",     nil,     false),
+        ("dit.qkv_linear",            "DiT",     161.061, false),
+        ("dit.qk_rope_split",         "DiT",     nil,     false),
+        ("dit.flash_attn",            "DiT",     171.799, false),
+        ("dit.attn_out_quant",        "DiT",     nil,     false),
+        ("dit.attn_out_linear",       "DiT",     53.687,  false),
+        ("dit.ff_in_w8_bf16",         "DiT",     214.748, false),
+        ("dit.ff_out_quant",          "DiT",     nil,     false),
+        ("dit.ff_out_w8_bf16",        "DiT",     214.748, false),
+        ("dit.final_out",             "DiT",     0.0042,  false),
+        ("vae_enc.io_rgb",            "VAE Enc", nil,     false),
+        ("vae_enc.conv3x3",           "VAE Enc", nil,     false),
+        ("vae_enc.conv1x1",           "VAE Enc", nil,     false),
+        ("vae_enc.groupnorm_silu",    "VAE Enc", nil,     false),
+        ("vae_enc.mid_flash_attn",    "VAE Enc", 549.756, true),
+        ("vae_enc.mid_linear",        "VAE Enc", nil,     false),
+        ("vae_dec.io_rgb",            "VAE Dec", nil,     false),
+        ("vae_dec.conv3x3",           "VAE Dec", nil,     false),
+        ("vae_dec.conv1x1",           "VAE Dec", nil,     false),
+        ("vae_dec.groupnorm_silu",    "VAE Dec", nil,     false),
+        ("vae_dec.mid_flash_attn",    "VAE Dec", 549.756, true),
+        ("vae_dec.mid_linear",        "VAE Dec", nil,     false),
+        ("vae_dec.upsample_strip",    "VAE Dec", nil,     false),
+        ("tiling.bicubic",            "Tiling",  nil,     false),
+        ("tiling.hann_blend",         "Tiling",  nil,     false),
+        ("tiling.row_finalize",       "Tiling",  nil,     false),
     ]
 
     private static func thermalStateName(_ state: ProcessInfo.ThermalState) -> String {
@@ -1406,6 +1406,8 @@ public actor UpcelloInferenceEngine {
         }
 
         let denom = max(1e-6, raw.totalGpuMilliseconds)
+        // `dit.patchify` runs once per tile in full-tile & multi-tile sessions (0 in standalone VAE benchmarks).
+        let tileCount = max(1, counts.isEmpty ? 1 : Int(counts[0]))
         var buckets: [KernelProfileBucket] = []
         buckets.reserveCapacity(count)
         for i in 0..<min(count, profileBucketMeta.count) {
@@ -1413,7 +1415,9 @@ public actor UpcelloInferenceEngine {
             let ms = gpuMs[i]
             guard dispatches > 0 || ms > 0 else { continue }
             let meta = profileBucketMeta[i]
-            let gflops: Double? = meta.gflopsPerDispatch.map { $0 * Double(dispatches) }
+            let gflops: Double? = meta.gflops.map { perUnit in
+                perUnit * Double(meta.perTileFixed ? tileCount : dispatches)
+            }
             let tflops: Double? = (gflops != nil && ms > 1e-4) ? (gflops! / ms) : nil
             buckets.append(KernelProfileBucket(
                 id: meta.id,
