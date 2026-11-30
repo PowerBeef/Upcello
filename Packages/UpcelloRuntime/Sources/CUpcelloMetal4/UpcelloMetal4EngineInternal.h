@@ -613,6 +613,22 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLComputePipelineState> psoBF16FFIn = nil;
     id<MTLComputePipelineState> psoBF16FFOut = nil;
 
+    // === Phase 2 DiT/Attn fields ===
+    struct BlockInvSmoothOffsets {
+        uint64_t qkv = 0;
+        uint64_t attnOut = 0;
+        uint64_t ffIn = 0;
+        uint64_t ffOut = 0;
+    };
+    id<MTLBuffer> bufInvSmoothScales = nil;
+    std::vector<BlockInvSmoothOffsets> invSmoothOffsets;
+    id<MTLTensor> tenHI8_FF_10240 = nil;
+    id<MTLComputePipelineState> psoQuantTokens2560 = nil;
+    id<MTLComputePipelineState> psoW8A8QKVFused = nil;
+    id<MTLComputePipelineState> psoBF16QKVFused = nil;
+    id<MTLComputePipelineState> psoW8A8FFInG256 = nil;
+    id<MTLComputePipelineState> psoW8A8FFOutG256 = nil;
+
     // === Phase 1 VAE fields ===
     // A1: Mid-block Split-KV accumulators (reusing freed vaeMidQKV [32..80 MiB) -> 0 MiB extra heap!)
     id<MTLBuffer> vaeMidOAccFP32 = nil;          // [32 .. 64 MiB) (16384 * 512 * 4 B = 32 MiB)
