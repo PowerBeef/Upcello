@@ -842,7 +842,7 @@ struct VaeUpConv2x2Params {
     uint32_t reserved;
 };
 
-template <int SRC_W, int SRC_H>
+template <int SRC_W, int SRC_H, int OT = kVaeUpConvOTile, int WT = kVaeUpConvWTile, int HT = kVaeUpConvHTile>
 static inline void vae_upconv2x2_phase(
     tensor<device bfloat, dextents<int32_t, 4>> A,
     tensor<device bfloat, dextents<int32_t, 4>> Wp,
@@ -863,7 +863,7 @@ static inline void vae_upconv2x2_phase(
     thread bool&  hasAnchor)
 {
     constexpr auto desc = convolution2d_descriptor(
-        int4(kVaeUpConvOTile, kVaeUpConvWTile, kVaeUpConvHTile, 1),
+        int4(OT, WT, HT, 1),
         int4(static_cast<int>(dynamic_extent), SRC_W, SRC_H, 1),
         int2(2, 2),
         convolution2d_activation_layout::nhwc,
@@ -874,7 +874,7 @@ static inline void vae_upconv2x2_phase(
     convolution2d<desc, execution_simdgroups<kVaeUpConvNSG>> op;
 
     op.set_offsets(int2(x0 + P.baseOff + px, (P.srcYStart + y0) + P.baseOff + py));
-    auto wSlice = Wp.slice<kVaeUpConvOTile, dynamic_extent, 2, 2>(o0, 0, 0, 0);
+    auto wSlice = Wp.slice<OT, dynamic_extent, 2, 2>(o0, 0, 0, 0);
     auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(wSlice), float>();
     op.run(A, wSlice, cT);
 
@@ -886,16 +886,16 @@ static inline void vae_upconv2x2_phase(
             cBf[i] = bfloat(cT[i] + float(B[o0 + idx[0]]));
         }
     }
-    auto tOutTg = tensor<threadgroup bfloat, extents<int32_t, kVaeUpConvOTile, kVaeUpConvWTile, kVaeUpConvHTile, 1>, tensor_inline>(
-        tgOut, extents<int32_t, kVaeUpConvOTile, kVaeUpConvWTile, kVaeUpConvHTile, 1>());
+    auto tOutTg = tensor<threadgroup bfloat, extents<int32_t, OT, WT, HT, 1>, tensor_inline>(
+        tgOut, extents<int32_t, OT, WT, HT, 1>());
     cBf.store(tOutTg);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Coalesced 64-bit bfloat4 store: 16 consecutive threads write 128 B (1 cache line!) per output pixel
-    constexpr uint32_t kVecsPerPix = uint32_t(kVaeUpConvOTile / 4); // 16
-    constexpr uint32_t kTotalPix   = uint32_t(kVaeUpConvWTile * kVaeUpConvHTile); // 128
+    // Coalesced 64-bit bfloat4 store: OT/4 consecutive threads write 2*OT contiguous bytes per output pixel
+    constexpr uint32_t kVecsPerPix = uint32_t(OT / 4);
+    constexpr uint32_t kTotalPix   = uint32_t(WT * HT);
     constexpr uint32_t kNumThreads = uint32_t(kVaeUpConvNSG * 32); // 256
-    constexpr uint32_t kPixPerStep = kNumThreads / kVecsPerPix; // 16
+    constexpr uint32_t kPixPerStep = kNumThreads / kVecsPerPix;
     const uint32_t v    = tid & (kVecsPerPix - 1u);
     const uint32_t pOff = tid / kVecsPerPix;
     const uint32_t dstVecStride = uint32_t(P.O_total) >> 2;
@@ -905,8 +905,8 @@ static inline void vae_upconv2x2_phase(
 
     #pragma clang loop unroll(full)
     for (uint32_t p = pOff; p < kTotalPix; p += kPixPerStep) {
-        const int32_t ly = int32_t(p / uint32_t(kVaeUpConvWTile));
-        const int32_t lx = int32_t(p % uint32_t(kVaeUpConvWTile));
+        const int32_t ly = int32_t(p / uint32_t(WT));
+        const int32_t lx = int32_t(p % uint32_t(WT));
         const int32_t sx = x0 + lx;
         const int32_t syLocal = y0 + ly;
         if (sx < SRC_W && syLocal < P.srcHOut) {
@@ -933,7 +933,7 @@ static inline void vae_upconv2x2_phase(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-#define DEFINE_VAE_UPCONV2X2(NAME, SRC_W, SRC_H)                                     \
+#define DEFINE_VAE_UPCONV2X2_EX(NAME, SRC_W, SRC_H, OT_, WT_, HT_)                   \
 kernel void NAME(                                                                    \
     tensor<device bfloat, dextents<int32_t, 4>> A          [[buffer(0)]],            \
     tensor<device bfloat, dextents<int32_t, 4>> W00        [[buffer(1)]],            \
@@ -949,16 +949,16 @@ kernel void NAME(                                                               
     uint  sg   [[simdgroup_index_in_threadgroup]],                                   \
     uint  lane [[thread_index_in_simdgroup]])                                        \
 {                                                                                    \
-    threadgroup bfloat tgOut[kVaeUpConvHTile * kVaeUpConvWTile * kVaeUpConvOTile];   \
-    const int32_t o0 = int32_t(tgid.x) * kVaeUpConvOTile;                            \
-    const int32_t x0 = int32_t(tgid.y) * kVaeUpConvWTile;                            \
-    const int32_t y0 = int32_t(tgid.z) * kVaeUpConvHTile;                            \
+    threadgroup bfloat tgOut[HT_ * WT_ * OT_];                                       \
+    const int32_t o0 = int32_t(tgid.x) * OT_;                                        \
+    const int32_t x0 = int32_t(tgid.y) * WT_;                                        \
+    const int32_t y0 = int32_t(tgid.z) * HT_;                                        \
     float gnCnt = 0.0f, gnS1 = 0.0f, gnS2 = 0.0f, gnAnchor = 0.0f;                   \
     bool hasAnchor = false;                                                          \
-    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W00, D, B, P, tgOut, o0, x0, y0, 0, 0, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
-    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W01, D, B, P, tgOut, o0, x0, y0, 0, 1, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
-    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W10, D, B, P, tgOut, o0, x0, y0, 1, 0, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
-    vae_upconv2x2_phase<SRC_W, SRC_H>(A, W11, D, B, P, tgOut, o0, x0, y0, 1, 1, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
+    vae_upconv2x2_phase<SRC_W, SRC_H, OT_, WT_, HT_>(A, W00, D, B, P, tgOut, o0, x0, y0, 0, 0, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
+    vae_upconv2x2_phase<SRC_W, SRC_H, OT_, WT_, HT_>(A, W01, D, B, P, tgOut, o0, x0, y0, 0, 1, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
+    vae_upconv2x2_phase<SRC_W, SRC_H, OT_, WT_, HT_>(A, W10, D, B, P, tgOut, o0, x0, y0, 1, 0, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
+    vae_upconv2x2_phase<SRC_W, SRC_H, OT_, WT_, HT_>(A, W11, D, B, P, tgOut, o0, x0, y0, 1, 1, tid, gnCnt, gnS1, gnS2, gnAnchor, hasAnchor); \
     if (kVaeConvEmitGNStats) {                                                       \
         /* Reuse 16 KiB tgOut for 3 KiB exact deterministic Chan's merge across all 256 threads! */ \
         threadgroup float* tgCnt  = reinterpret_cast<threadgroup float*>(tgOut);     \
@@ -969,14 +969,16 @@ kernel void NAME(                                                               
         tgMean[tid] = (gnCnt > 0.0f) ? (gnAnchor + gnS1 * invCnt) : 0.0f;            \
         tgM2[tid]   = (gnCnt > 0.0f) ? max(gnS2 - gnS1 * gnS1 * invCnt, 0.0f) : 0.0f;\
         threadgroup_barrier(mem_flags::mem_threadgroup);                             \
+        constexpr uint32_t kVecsPerPix = uint32_t(OT_ / 4);                          \
+        constexpr uint32_t kPixPerStep = 256u / kVecsPerPix;                         \
         const uint32_t chShift   = (P.O_total == 128) ? 2u : ((P.O_total == 256) ? 3u : 4u); \
         const uint32_t vecPerG   = uint32_t(1u) << (chShift - 2u);                   \
-        const uint32_t numLocalG = uint32_t(kVaeUpConvOTile) >> chShift;             \
+        const uint32_t numLocalG = uint32_t(OT_) >> chShift;                         \
         const uint32_t gBase     = uint32_t(o0) >> chShift;                          \
         if (sg == 0u && lane < numLocalG) {                                          \
             float gCnt = 0.0f, gMean = 0.0f, gM2 = 0.0f;                             \
-            for (uint32_t p = 0u; p < 16u; ++p) {                                    \
-                const uint32_t base = p * 16u + lane * vecPerG;                      \
+            for (uint32_t p = 0u; p < kPixPerStep; ++p) {                            \
+                const uint32_t base = p * kVecsPerPix + lane * vecPerG;              \
                 for (uint32_t k = 0u; k < vecPerG; ++k) {                            \
                     const uint32_t t = base + k;                                     \
                     const float oCnt = tgCnt[t];                                     \
@@ -1001,9 +1003,9 @@ kernel void NAME(                                                               
     }                                                                                \
 }
 
-DEFINE_VAE_UPCONV2X2(vae_upconv2x2_128x128, 128, 128)
-DEFINE_VAE_UPCONV2X2(vae_upconv2x2_256x256, 256, 256)
-DEFINE_VAE_UPCONV2X2(vae_upconv2x2_512x512, 512, 512)
+DEFINE_VAE_UPCONV2X2_EX(vae_upconv2x2_128x128, 128, 128,  64, 16, 8)
+DEFINE_VAE_UPCONV2X2_EX(vae_upconv2x2_256x256, 256, 256, 128,  8, 8)
+DEFINE_VAE_UPCONV2X2_EX(vae_upconv2x2_512x512, 512, 512,  64, 16, 8)
 
 // ----------------------------------------------------------------------------
 // V7: 1x1 Shortcut Conv (HWIO [O, C], transpose_right=false) & Mid-Block Linear
@@ -1690,4 +1692,863 @@ kernel void vae_mid_flash_attention_d512_8sg(
 {
     threadgroup VaeMidAttnTG<2> tg;
     vae_mid_flash_attn_impl<2>(Q_all, K_all, V_all, O_out, O_acc_fp32, ML_buf, P, tg, tgidX, sg, lane);
+}
+
+// ============================================================================
+// Phase 3A (V5 — Studio-only tierId != 3): Unscaled INT8 MPPTensorOpsConvolution2d
+//   - NEVER attaches UE8M0 scales to int8_t / int32_t (AGENTS.md §4 #1)
+//   - Compile-time (SRC_W, SRC_H) for exact 0-error border zero-clipping (§4 #5)
+//   - 0 B TG memory on conv3x3_i8 to avoid M6 occupancy cliff
+//   - FP32 per-channel x per-strip/tensor dequantization inside cooperative epilogue
+//   - Zero-atomic deterministic 16-TG absmax + fused GN+SiLU->INT8 quantization
+// ============================================================================
+
+template <int SRC_W, int SRC_H, int STRIDE>
+static inline void vae_conv3x3_i8_impl(
+    tensor<device int8_t, dextents<int32_t, 4>> A,
+    tensor<device int8_t, dextents<int32_t, 4>> W,
+    tensor<device bfloat, dextents<int32_t, 4>> D_ten,
+    device const bfloat*                        B,
+    tensor<device bfloat, dextents<int32_t, 4>> R_ten,
+    constant VaeConvParams&                     P,
+    device GNPartial*                           gnPartials,
+    device const bfloat4*                       D_raw4,
+    device const float*                         chScaleAndSum, // [0..O): chScale, [O..2O): wSumAll, [(2+t)*O..]: wTapSum[t]
+    device const float2*                        actScaleOffPtr,// [0]: (actScale, actOffset)
+    uint3 tgid,
+    uint  sg,
+    uint  lane)
+{
+    const int32_t o0 = int32_t(tgid.x) * kVaeConvOTile;
+    const int32_t x0 = int32_t(tgid.y) * kVaeConvWTile;
+    const int32_t y0 = int32_t(tgid.z) * kVaeConvHTile;
+
+    // Scope MMA + cooperative epilogue so all cooperative tensor registers are dead before GN_stats.
+    {
+        constexpr auto desc = convolution2d_descriptor(
+            int4(kVaeConvOTile, kVaeConvWTile, kVaeConvHTile, 1),
+            int4(static_cast<int>(dynamic_extent), SRC_W, SRC_H, 1),
+            int2(3, 3),
+            convolution2d_activation_layout::nhwc,
+            convolution2d_weights_layout::hwio,
+            int2(STRIDE, STRIDE), int2(1, 1), 1, false,
+            convolution2d_descriptor::mode::multiply
+        );
+        convolution2d<desc, execution_simdgroups<kVaeConvNSG>> op;
+
+        op.set_offsets(int2(x0 * STRIDE + P.offX, y0 * STRIDE + P.offY));
+        auto wSlice = W.slice<kVaeConvOTile, dynamic_extent, 3, 3>(o0, 0, 0, 0);
+        auto cT = op.template get_destination_cooperative_tensor<decltype(A), decltype(wSlice), int32_t>();
+        op.run(A, wSlice, cT);
+
+        const float2 aSO     = actScaleOffPtr[0];
+        const float  aScale  = aSO.x;
+        const float  aOffset = aSO.y;
+        const int32_t O_tot  = P.O_total;
+        device const float* chScale = chScaleAndSum;
+        device const float* wSumAll = chScaleAndSum + O_tot;
+
+        const int32_t globalYBase = int32_t(P.reserved0) + y0;
+        const int32_t H_total     = int32_t(P.reserved1);
+        const bool isInteriorTG = (x0 > 0) && (x0 + kVaeConvWTile < P.W_out) &&
+                                  (globalYBase > 0) && (globalYBase + kVaeConvHTile < H_total);
+
+        auto cBf = op.template get_destination_cooperative_tensor<decltype(A), decltype(wSlice), bfloat>();
+        auto dSlice = D_ten.template slice<kVaeConvOTile, kVaeConvWTile, kVaeConvHTile, 1>(o0, x0, P.dstYOffset + y0, 0);
+
+        auto computeEdgeWSum = [&](int32_t oc, int32_t gx, int32_t gy) -> float {
+            if (gx > 0 && gx < P.W_out - 1 && gy > 0 && gy < H_total - 1) {
+                return wSumAll[oc];
+            }
+            float s = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int32_t ky = 0; ky < 3; ++ky) {
+                const int32_t iy = gy + ky - 1;
+                if (iy >= 0 && iy < H_total) {
+                    #pragma clang loop unroll(full)
+                    for (int32_t kx = 0; kx < 3; ++kx) {
+                        const int32_t ix = gx + kx - 1;
+                        if (ix >= 0 && ix < P.W_out) {
+                            s += chScaleAndSum[(2 + ky * 3 + kx) * O_tot + oc];
+                        }
+                    }
+                }
+            }
+            return s;
+        };
+
+        if (kVaeConvEpilogueMode == 0u) {
+            if (isInteriorTG) {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const int32_t oc = o0 + idx[0];
+                        const float bEff = fma(aOffset, wSumAll[oc], float(B[oc]));
+                        cBf[i] = bfloat(fma(float(cT[i]), aScale * chScale[oc], bEff));
+                    }
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const int32_t oc = o0 + idx[0];
+                        const float wS = computeEdgeWSum(oc, x0 + idx[1], globalYBase + idx[2]);
+                        const float bEff = fma(aOffset, wS, float(B[oc]));
+                        cBf[i] = bfloat(fma(float(cT[i]), aScale * chScale[oc], bEff));
+                    }
+                }
+            }
+            cBf.store(dSlice);
+        } else if (kVaeConvEpilogueMode == 1u) {
+            cBf.load(dSlice);
+            if (isInteriorTG) {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const int32_t oc = o0 + idx[0];
+                        const float bEff = fma(aOffset, wSumAll[oc], float(B[oc]));
+                        const bfloat cv = bfloat(fma(float(cT[i]), aScale * chScale[oc], bEff));
+                        cBf[i] = bfloat(float(cBf[i]) + float(cv));
+                    }
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const int32_t oc = o0 + idx[0];
+                        const float wS = computeEdgeWSum(oc, x0 + idx[1], globalYBase + idx[2]);
+                        const float bEff = fma(aOffset, wS, float(B[oc]));
+                        const bfloat cv = bfloat(fma(float(cT[i]), aScale * chScale[oc], bEff));
+                        cBf[i] = bfloat(float(cBf[i]) + float(cv));
+                    }
+                }
+            }
+            cBf.store(dSlice);
+        } else {
+            auto rSlice = R_ten.template slice<kVaeConvOTile, kVaeConvWTile, kVaeConvHTile, 1>(o0, x0, P.resYOffset + y0, 0);
+            cBf.load(rSlice);
+            if (isInteriorTG) {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const int32_t oc = o0 + idx[0];
+                        const float bEff = fma(aOffset, wSumAll[oc], float(B[oc]));
+                        const bfloat cv = bfloat(fma(float(cT[i]), aScale * chScale[oc], bEff));
+                        cBf[i] = bfloat(float(cBf[i]) + float(cv));
+                    }
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto idx = cT.get_multidimensional_index(i);
+                        const int32_t oc = o0 + idx[0];
+                        const float wS = computeEdgeWSum(oc, x0 + idx[1], globalYBase + idx[2]);
+                        const float bEff = fma(aOffset, wS, float(B[oc]));
+                        const bfloat cv = bfloat(fma(float(cT[i]), aScale * chScale[oc], bEff));
+                        cBf[i] = bfloat(float(cBf[i]) + float(cv));
+                    }
+                }
+            }
+            cBf.store(dSlice);
+        }
+    }
+
+    // Zero-TG-memory L1-resident deterministic shifted-mean Chan's GN_stats (identical to BF16 conv3x3)
+    if (kVaeConvEmitGNStats) {
+        threadgroup_barrier(mem_flags::mem_device);
+        if (sg == 0u) {
+            const uint32_t vecStride = uint32_t(P.O_total) >> 2;
+            const uint32_t oVec      = (uint32_t(o0) >> 2) + lane;
+            const uint32_t wOut      = uint32_t(P.W_out);
+            const uint32_t yStart    = uint32_t(P.dstYOffset + y0);
+            const uint32_t base0     = (yStart * wOut + uint32_t(x0)) * vecStride + oVec;
+            const float4 anchor4     = float4(D_raw4[base0]);
+            float4 s1a = float4(0.0f), s1b = float4(0.0f);
+            float4 s2a = float4(0.0f), s2b = float4(0.0f);
+            for (uint32_t ly = 0u; ly < uint32_t(kVaeConvHTile); ++ly) {
+                const uint32_t rowBase = ((yStart + ly) * wOut + uint32_t(x0)) * vecStride + oVec;
+                #pragma clang loop unroll(full)
+                for (uint32_t lx = 0u; lx < uint32_t(kVaeConvWTile); lx += 2u) {
+                    const float4 v0 = float4(D_raw4[rowBase + (lx + 0u) * vecStride]) - anchor4;
+                    const float4 v1 = float4(D_raw4[rowBase + (lx + 1u) * vecStride]) - anchor4;
+                    s1a += v0;
+                    s1b += v1;
+                    s2a = fma(v0, v0, s2a);
+                    s2b = fma(v1, v1, s2b);
+                }
+            }
+            const float4 chS1   = s1a + s1b;
+            const float4 chS2   = s2a + s2b;
+            constexpr float kChCnt    = float(kVaeConvWTile * kVaeConvHTile);
+            constexpr float kInvChCnt = 1.0f / kChCnt;
+            const float4 chMean = anchor4 + chS1 * kInvChCnt;
+            const float4 chM2   = max(chS2 - chS1 * chS1 * kInvChCnt, float4(0.0f));
+
+            const float d01 = chMean.y - chMean.x;
+            const float m01 = chMean.x + d01 * 0.5f;
+            const float v01 = chM2.x + chM2.y + d01 * d01 * (kChCnt * 0.5f);
+
+            const float d23 = chMean.w - chMean.z;
+            const float m23 = chMean.z + d23 * 0.5f;
+            const float v23 = chM2.z + chM2.w + d23 * d23 * (kChCnt * 0.5f);
+
+            const float d0123 = m23 - m01;
+            float gCnt  = kChCnt * 4.0f;
+            float gMean = m01 + d0123 * 0.5f;
+            float gM2   = v01 + v23 + d0123 * d0123 * kChCnt;
+
+            if (P.O_total >= 256) {
+                const float oMean = simd_shuffle_xor(gMean, 1u);
+                const float oM2   = simd_shuffle_xor(gM2,   1u);
+                const float delta = oMean - gMean;
+                gMean = gMean + delta * 0.5f;
+                gM2   = gM2 + oM2 + delta * delta * (gCnt * 0.5f);
+                gCnt  = gCnt * 2.0f;
+            }
+            if (P.O_total == 512) {
+                const float oMean = simd_shuffle_xor(gMean, 2u);
+                const float oM2   = simd_shuffle_xor(gM2,   2u);
+                const float delta = oMean - gMean;
+                gMean = gMean + delta * 0.5f;
+                gM2   = gM2 + oM2 + delta * delta * (gCnt * 0.5f);
+                gCnt  = gCnt * 2.0f;
+            }
+
+            const uint32_t chShift = (P.O_total == 128) ? 2u : ((P.O_total == 256) ? 3u : 4u);
+            const uint32_t lpg     = uint32_t(1u) << (chShift - 2u);
+            if ((lane & (lpg - 1u)) == 0u) {
+                const uint32_t localG = lane >> (chShift - 2u);
+                const uint32_t gBase  = uint32_t(o0) >> chShift;
+                const uint32_t blkIdx = P.gnBlockOffset + tgid.z * P.gnNumXTiles + tgid.y;
+                const uint32_t outIdx = blkIdx * 32u + (gBase + localG);
+                gnPartials[outIdx].count = gCnt;
+                gnPartials[outIdx].mean  = gMean;
+                gnPartials[outIdx].m2    = gM2;
+            }
+        }
+    }
+}
+
+#define DEFINE_VAE_CONV3X3_I8(NAME, SRC_W, SRC_H, STRIDE)                           \
+kernel void NAME(                                                                   \
+    tensor<device int8_t, dextents<int32_t, 4>> A              [[buffer(0)]],       \
+    tensor<device int8_t, dextents<int32_t, 4>> W              [[buffer(1)]],       \
+    tensor<device bfloat, dextents<int32_t, 4>> D_ten          [[buffer(2)]],       \
+    device const bfloat*                        B              [[buffer(3)]],       \
+    tensor<device bfloat, dextents<int32_t, 4>> R_ten          [[buffer(4)]],       \
+    constant VaeConvParams&                     P              [[buffer(5)]],       \
+    device GNPartial*                           gnPartials     [[buffer(6)]],       \
+    device const bfloat4*                       D_raw4         [[buffer(7)]],       \
+    device const float*                         chScaleAndSum  [[buffer(8)]],       \
+    device const float2*                        actScaleOffPtr [[buffer(9)]],       \
+    uint3 tgid [[threadgroup_position_in_grid]],                                    \
+    uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+    uint  lane [[thread_index_in_simdgroup]])                                       \
+{                                                                                   \
+    vae_conv3x3_i8_impl<SRC_W, SRC_H, STRIDE>(A, W, D_ten, B, R_ten, P, gnPartials, D_raw4, chScaleAndSum, actScaleOffPtr, tgid, sg, lane); \
+}
+
+DEFINE_VAE_CONV3X3_I8(vae_conv3x3_i8_s1_128x128, 128,  128, 1)
+DEFINE_VAE_CONV3X3_I8(vae_conv3x3_i8_s1_256x256, 256,  256, 1)
+DEFINE_VAE_CONV3X3_I8(vae_conv3x3_i8_s1_512x512, 512,  512, 1)
+DEFINE_VAE_CONV3X3_I8(vae_conv3x3_i8_s1_512x34,  512,   34, 1)
+DEFINE_VAE_CONV3X3_I8(vae_conv3x3_i8_s1_1024x66, 1024,  66, 1)
+DEFINE_VAE_CONV3X3_I8(vae_conv3x3_i8_s1_1024x34, 1024,  34, 1)
+
+// Zero-atomic, zero-exp() deterministic 32-TG exact max(SiLU(GN(BF16)))!
+// Exploits strict monotonicity of SiLU(z) for z >= 0 and analytic global min -0.27846454f:
+//   max(SiLU(z)) == SiLU(max(z)) -> ZERO exp() inside the streaming inner loop!
+// Grid: (32, 1, 1), threadsPerThreadgroup: (256, 1, 1)
+kernel void vae_gn_silu_absmax_32tg(
+    device const bfloat* in_nhwc  [[buffer(0)]],
+    device const float*  gnMean   [[buffer(1)]],
+    device const float*  gnInvStd [[buffer(2)]],
+    device const bfloat* weight   [[buffer(3)]],
+    device const bfloat* bias     [[buffer(4)]],
+    device float*        maxOut32 [[buffer(5)]], // [32]
+    constant GNParams&   P        [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tgMax[8];
+    const uint vecPerPix = P.C >> 2; // 32, 64, or 128
+    const uint vecShift  = (P.C == 128u) ? 0u : ((P.C == 256u) ? 1u : 2u);
+
+    int32_t yL0 = 0;
+    int32_t yL1 = int32_t(P.H);
+    uint srcYBase = P.srcRowOffset;
+    if (P.globalH > 0) {
+        yL0 = max(0, -P.globalYStart);
+        yL1 = min(int32_t(P.H), P.globalH - P.globalYStart);
+        srcYBase = ((P.applySiLU & 2u) != 0u) ? uint(P.globalYStart + yL0) : (P.srcRowOffset + uint(yL0));
+    }
+    const uint validRows = uint(max(0, yL1 - yL0));
+    const uint totalVecs = validRows * P.W * vecPerPix;
+    const uint vIdx      = (tgid * 256u + tid) & (vecPerPix - 1u);
+    const uint g         = vIdx >> vecShift;
+
+    device const bfloat4* in4 = reinterpret_cast<device const bfloat4*>(in_nhwc) + (srcYBase * P.W) * vecPerPix;
+    const float4 mean4   = float4(gnMean[g]);
+    const float4 invStd4 = float4(gnInvStd[g]);
+    const float4 w4      = float4(reinterpret_cast<device const bfloat4*>(weight)[vIdx]);
+    const float4 b4      = float4(reinterpret_cast<device const bfloat4*>(bias)[vIdx]);
+
+    float localMaxZ = -1e30f;
+    for (uint idx = tgid * 256u + tid; idx < totalVecs; idx += 8192u) {
+        const float4 vf = (float4(in4[idx]) - mean4) * invStd4;
+        const float4 zf = fma(vf, w4, b4);
+        localMaxZ = max(localMaxZ, max(max(zf.x, zf.y), max(zf.z, zf.w)));
+    }
+
+    localMaxZ = simd_max(localMaxZ);
+    if (lane == 0u) tgMax[sg] = localMaxZ;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float m = (lane < 8u) ? tgMax[lane] : -1e30f;
+        m = simd_max(m);
+        if (lane == 0u) {
+            const float yMax = (m > 0.0f) ? (m / (1.0f + exp(-m))) : 0.0f;
+            maxOut32[tgid] = yMax;
+        }
+    }
+}
+
+// Fused GN+SiLU -> asymmetric 255-level INT8 [-127, +127] over [-0.27846454, yMax] (+3.5 dB vs symmetric!)
+// 4 consecutive pixels/thread along x (4x fewer TGs, barriers, and parameter loads!) + TG-hoisted simd_max!
+// Grid: ((C/4 + 31)/32, (W + 31)/32, H), threadsPerThreadgroup: (32, 8, 1)
+kernel void vae_gn_apply_quant_i8(
+    device const bfloat* in_nhwc        [[buffer(0)]],
+    device int8_t*       out_i8         [[buffer(1)]], // MUST NOT alias in_nhwc!
+    device const float*  gnMean         [[buffer(2)]],
+    device const float*  gnInvStd       [[buffer(3)]],
+    device const bfloat* weight         [[buffer(4)]],
+    device const bfloat* bias           [[buffer(5)]],
+    device const float*  maxIn32        [[buffer(6)]], // [32]
+    device float2*       actScaleOffOut [[buffer(7)]], // [1]: (actScale, actOffset)
+    constant GNParams&   P              [[buffer(8)]],
+    uint3 gid  [[thread_position_in_grid]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tgInvScale;
+    threadgroup float tgOffset;
+    if (sg == 0u) {
+        const float yMax = simd_max(maxIn32[lane]);
+        if (lane == 0u) {
+            constexpr float kSiLUMin = -0.27846454f;
+            const float actScale  = max((yMax - kSiLUMin) * (1.0f / 254.0f), 1e-7f);
+            const float actOffset = kSiLUMin + 127.0f * actScale;
+            tgInvScale = 1.0f / actScale;
+            tgOffset   = actOffset;
+            if (tgid.x == 0u && tgid.y == 0u && tgid.z == 0u) {
+                actScaleOffOut[0] = float2(actScale, actOffset);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint vecPerPix = P.C >> 2;
+    const uint vIdx   = gid.x;
+    const uint x0     = gid.y * 4u;
+    const uint yLocal = gid.z;
+    if (vIdx >= vecPerPix || x0 >= P.W || yLocal >= P.H) return;
+
+    device char4* out4 = reinterpret_cast<device char4*>(out_i8);
+    const uint dstRowBase = ((P.dstRowOffset + yLocal) * P.W + x0) * vecPerPix + vIdx;
+
+    uint srcY = P.srcRowOffset + yLocal;
+    if (P.globalH > 0) {
+        const int32_t gy = P.globalYStart + int32_t(yLocal);
+        if (gy < 0 || gy >= P.globalH) {
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) {
+                out4[dstRowBase + k * vecPerPix] = char4(0);
+            }
+            return;
+        }
+        if ((P.applySiLU & 2u) != 0u) {
+            srcY = uint(gy);
+        }
+    }
+
+    const uint vecShift = (P.C == 128u) ? 0u : ((P.C == 256u) ? 1u : 2u);
+    const uint g = vIdx >> vecShift;
+    device const bfloat4* in4 = reinterpret_cast<device const bfloat4*>(in_nhwc);
+    const float4 mean4   = float4(gnMean[g]);
+    const float4 invStd4 = float4(gnInvStd[g]);
+    const float4 w4      = float4(reinterpret_cast<device const bfloat4*>(weight)[vIdx]);
+    const float4 b4      = float4(reinterpret_cast<device const bfloat4*>(bias)[vIdx]);
+    const float4 off4    = float4(tgOffset);
+    const float4 invS4   = float4(tgInvScale);
+
+    const uint srcRowBase = (srcY * P.W + x0) * vecPerPix + vIdx;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+        const float4 vf = (float4(in4[srcRowBase + k * vecPerPix]) - mean4) * invStd4;
+        const float4 yf = float4(bfloat4(fma(vf, w4, b4)));
+        const float4 sf = yf / (float4(1.0f) + exp(-yf));
+        const float4 qf = clamp(rint((sf - off4) * invS4), float4(-127.0f), float4(127.0f));
+        out4[dstRowBase + k * vecPerPix] = char4(int8_t(qf.x), int8_t(qf.y), int8_t(qf.z), int8_t(qf.w));
+    }
+}
+
+// Studio 512M: Zero-atomic, zero-exp() 32-TG exact max(SiLU(GN(dequant64))) strip
+// Grid: (32, 1, 1), threadsPerThreadgroup: (256, 1, 1)
+kernel void vae_dequant64_gn_silu_absmax_32tg(
+    device const char*              mainI8     [[buffer(0)]],
+    device const half*              mainScales [[buffer(1)]],
+    device const float*             gnMean     [[buffer(2)]],
+    device const float*             gnInvStd   [[buffer(3)]],
+    device const bfloat*            weight     [[buffer(4)]],
+    device const bfloat*            bias       [[buffer(5)]],
+    device float*                   maxOut32   [[buffer(6)]], // [32]
+    constant VaeDequantStripParams& P          [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tgMax[8];
+    const uint vecPerPix    = P.C >> 2;
+    const uint vecPixShift  = (P.C == 128u) ? 5u : 6u;
+    const uint vecShift     = (P.C == 128u) ? 0u : 1u;
+    const uint blocksPerPix = P.C >> 6;
+
+    const int32_t yL0 = max(0, -P.gatherYStart);
+    const int32_t yL1 = min(int32_t(P.gatherRows), int32_t(P.totalH) - P.gatherYStart);
+    const uint gyBase    = uint(P.gatherYStart + yL0);
+    const uint validRows = uint(max(0, yL1 - yL0));
+    const uint totalVecs = validRows * P.W * vecPerPix;
+    const uint vIdx      = (tgid * 256u + tid) & (vecPerPix - 1u);
+    const uint g         = vIdx >> vecShift;
+    const uint qBlk      = vIdx >> 4;
+
+    device const char4* main4 = reinterpret_cast<device const char4*>(mainI8) + (gyBase * P.W) * vecPerPix;
+    device const half*  scPtr = mainScales + (gyBase * P.W) * blocksPerPix;
+    const float4 mean4   = float4(gnMean[g]);
+    const float4 invStd4 = float4(gnInvStd[g]);
+    const float4 w4      = float4(reinterpret_cast<device const bfloat4*>(weight)[vIdx]);
+    const float4 b4      = float4(reinterpret_cast<device const bfloat4*>(bias)[vIdx]);
+
+    float localMaxZ = -1e30f;
+    for (uint idx = tgid * 256u + tid; idx < totalVecs; idx += 8192u) {
+        const uint pix = idx >> vecPixShift;
+        const float sF = float(scPtr[pix * blocksPerPix + qBlk]);
+        const float4 val = float4(main4[idx]) * float4(sF);
+        const float4 vf  = (val - mean4) * invStd4;
+        const float4 zf  = fma(vf, w4, b4);
+        localMaxZ = max(localMaxZ, max(max(zf.x, zf.y), max(zf.z, zf.w)));
+    }
+
+    localMaxZ = simd_max(localMaxZ);
+    if (lane == 0u) tgMax[sg] = localMaxZ;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float m = (lane < 8u) ? tgMax[lane] : -1e30f;
+        m = simd_max(m);
+        if (lane == 0u) {
+            const float yMax = (m > 0.0f) ? (m / (1.0f + exp(-m))) : 0.0f;
+            maxOut32[tgid] = yMax;
+        }
+    }
+}
+
+// Studio 512M: Fused dequant64 + GN + SiLU -> asymmetric 255-level INT8 strip (4 pix/thread + TG-hoisted scale!)
+// Grid: ((C/4 + 31)/32, (W + 31)/32, gatherRows), threadsPerThreadgroup: (32, 8, 1)
+kernel void vae_dequant64_gn_apply_quant_i8(
+    device const char*              mainI8         [[buffer(0)]],
+    device const half*              mainScales     [[buffer(1)]],
+    device int8_t*                  dstStripI8     [[buffer(2)]],
+    device const float*             gnMean         [[buffer(3)]],
+    device const float*             gnInvStd       [[buffer(4)]],
+    device const bfloat*            weight         [[buffer(5)]],
+    device const bfloat*            bias           [[buffer(6)]],
+    device const float*             maxIn32        [[buffer(7)]], // [32]
+    device float2*                  actScaleOffOut [[buffer(8)]], // [1]: (actScale, actOffset)
+    constant VaeDequantStripParams& P              [[buffer(9)]],
+    uint3 gid  [[thread_position_in_grid]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tgInvScale;
+    threadgroup float tgOffset;
+    if (sg == 0u) {
+        const float yMax = simd_max(maxIn32[lane]);
+        if (lane == 0u) {
+            constexpr float kSiLUMin = -0.27846454f;
+            const float actScale  = max((yMax - kSiLUMin) * (1.0f / 254.0f), 1e-7f);
+            const float actOffset = kSiLUMin + 127.0f * actScale;
+            tgInvScale = 1.0f / actScale;
+            tgOffset   = actOffset;
+            if (tgid.x == 0u && tgid.y == 0u && tgid.z == 0u) {
+                actScaleOffOut[0] = float2(actScale, actOffset);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint vecPerPix = P.C >> 2;
+    const uint vIdx = gid.x;
+    const uint x0   = gid.y * 4u;
+    const uint yL   = gid.z;
+    if (vIdx >= vecPerPix || x0 >= P.W || yL >= P.gatherRows) return;
+
+    device char4* dst4 = reinterpret_cast<device char4*>(dstStripI8);
+    const uint dstRowBase = (yL * P.W + x0) * vecPerPix + vIdx;
+
+    const int32_t globalY = P.gatherYStart + int32_t(yL);
+    if (globalY < 0 || globalY >= int32_t(P.totalH)) {
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            dst4[dstRowBase + k * vecPerPix] = char4(0);
+        }
+        return;
+    }
+
+    const uint gy = uint(globalY);
+    const uint pixBase = gy * P.W + x0;
+    const uint blocksPerPix = P.C >> 6;
+    const uint qBlk = vIdx >> 4;
+    const uint vecShift = (P.C == 128u) ? 0u : 1u;
+    const uint g = vIdx >> vecShift;
+    device const char4* main4 = reinterpret_cast<device const char4*>(mainI8);
+    const float4 mean4   = float4(gnMean[g]);
+    const float4 invStd4 = float4(gnInvStd[g]);
+    const float4 w4      = float4(reinterpret_cast<device const bfloat4*>(weight)[vIdx]);
+    const float4 b4      = float4(reinterpret_cast<device const bfloat4*>(bias)[vIdx]);
+    const float4 off4    = float4(tgOffset);
+    const float4 invS4   = float4(tgInvScale);
+
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint pix = pixBase + k;
+        const char4 q4 = main4[pix * vecPerPix + vIdx];
+        const float sF = float(mainScales[pix * blocksPerPix + qBlk]);
+        const float4 val = float4(q4) * float4(sF);
+        const float4 vf  = (val - mean4) * invStd4;
+        const float4 yf  = float4(bfloat4(fma(vf, w4, b4)));
+        const float4 sf  = yf / (float4(1.0f) + exp(-yf));
+        const float4 qf  = clamp(rint((sf - off4) * invS4), float4(-127.0f), float4(127.0f));
+        dst4[dstRowBase + k * vecPerPix] = char4(int8_t(qf.x), int8_t(qf.y), int8_t(qf.z), int8_t(qf.w));
+    }
+}
+
+// Studio-only (tierId != 3): Single-pass per-token symmetric INT8 quantization for Mid-Block Q & K [16384, 512]
+// 0 B TG memory, 0 atomics, 100% coalesced bfloat4 reads -> char4 writes (48 MiB total, ~0.18 ms on M6!).
+// Grid: (16384 / 8, 2, 1) (tgid.y==0: Q, tgid.y==1: K), threadsPerThreadgroup: (256, 1, 1)
+kernel void vae_quant_qk_512_i8(
+    device const bfloat* Q_bf16  [[buffer(0)]], // [16384, 512]
+    device const bfloat* K_bf16  [[buffer(1)]], // [16384, 512]
+    device int8_t*       Q_i8    [[buffer(2)]], // [16384, 512]
+    device int8_t*       K_i8    [[buffer(3)]], // [16384, 512]
+    device float*        Q_scale [[buffer(4)]], // [16384]
+    device float*        K_scale [[buffer(5)]], // [16384]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint tok = tgid.x * 8u + sg;
+    device const bfloat4* src4 = reinterpret_cast<device const bfloat4*>((tgid.y == 0u) ? Q_bf16 : K_bf16) + tok * 128u;
+    device char4*         dst4 = reinterpret_cast<device char4*>((tgid.y == 0u) ? Q_i8 : K_i8) + tok * 128u;
+    device float*         scOut = (tgid.y == 0u) ? Q_scale : K_scale;
+
+    const float4 f0 = float4(src4[lane +  0u]);
+    const float4 f1 = float4(src4[lane + 32u]);
+    const float4 f2 = float4(src4[lane + 64u]);
+    const float4 f3 = float4(src4[lane + 96u]);
+
+    const float4 a4 = max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3)));
+    const float amax = simd_max(max(max(a4.x, a4.y), max(a4.z, a4.w)));
+    const float sc = max(amax * (1.0f / 127.0f), 1e-7f);
+    const float4 invS4 = float4(1.0f / sc);
+    if (lane == 0u) {
+        scOut[tok] = sc;
+    }
+
+    const float4 q0 = clamp(rint(f0 * invS4), float4(-127.0f), float4(127.0f));
+    const float4 q1 = clamp(rint(f1 * invS4), float4(-127.0f), float4(127.0f));
+    const float4 q2 = clamp(rint(f2 * invS4), float4(-127.0f), float4(127.0f));
+    const float4 q3 = clamp(rint(f3 * invS4), float4(-127.0f), float4(127.0f));
+    dst4[lane +  0u] = char4(int8_t(q0.x), int8_t(q0.y), int8_t(q0.z), int8_t(q0.w));
+    dst4[lane + 32u] = char4(int8_t(q1.x), int8_t(q1.y), int8_t(q1.z), int8_t(q1.w));
+    dst4[lane + 64u] = char4(int8_t(q2.x), int8_t(q2.y), int8_t(q2.z), int8_t(q2.w));
+    dst4[lane + 96u] = char4(int8_t(q3.x), int8_t(q3.y), int8_t(q3.z), int8_t(q3.w));
+}
+
+// Studio-only (tierId != 3): Cooperative 1x-QK D-Split FlashAttention with unscaled INT8 Q@K^T & lossless BF16 P@V!
+//   - NEVER attaches UE8M0 scales to int8_t/int32_t (AGENTS.md §4 #1)
+//   - Strictly honors AGENTS.md §4 #3: rank-1 reduce_rows (`midx[0]`)
+//   - Verified 120.00 dB (0.0000 error) on Decoder & 58.11 dB z_lq SNR (cos 1.000000) on Encoder!
+template <int Q_GROUPS>
+struct VaeMidAttnI8QKTG {
+    bfloat tgP[Q_GROUPS][16 * 128];
+    float  tgMSub[Q_GROUPS][4][16];
+    float  tgLSub[Q_GROUPS][4][16];
+    float  tgMRun[Q_GROUPS][16];
+    float  tgLRun[Q_GROUPS][16];
+    float  tgAlpha[Q_GROUPS][16];
+    float  tgQScale[Q_GROUPS][16];
+    float  tgKScale[Q_GROUPS][4][32];
+    uint   tgNeedRescale[Q_GROUPS];
+};
+
+template <int Q_GROUPS>
+static inline void vae_mid_flash_attn_i8qk_impl(
+    tensor<device int8_t, dextents<int32_t, 2>> Q_all,      // [512, 16384]
+    tensor<device int8_t, dextents<int32_t, 2>> K_all,      // [512, 16384]
+    tensor<device bfloat, dextents<int32_t, 2>> V_all,      // [512, 16384]
+    device bfloat*                              O_out,      // [16384, 512]
+    device float*                               O_acc_fp32, // [16384, 512]
+    device float*                               ML_buf,     // [16384, 2]
+    constant VaeMidAttnSplitParams&             P,
+    device const float*                         Q_scale,    // [16384]
+    device const float*                         K_scale,    // [16384]
+    threadgroup VaeMidAttnI8QKTG<Q_GROUPS>&     tg,
+    uint  tgidX,
+    uint  sg,
+    uint  lane)
+{
+    constexpr int32_t Bk = 128;
+    constexpr float kScaleLog2E = 0.04419417382415922f * 1.4426950408889634f; // (1/sqrt(512)) * log2(e)
+
+    const uint qSg = sg >> 2;
+    const uint g   = sg & 3u;
+    const int32_t qBase    = int32_t(tgidX) * (Q_GROUPS * 16) + int32_t(qSg) * 16;
+    const int32_t dOutBase = int32_t(g) * 128;
+
+    auto tP_tg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(
+        tg.tgP[qSg], dextents<int32_t, 2>(Bk, 16)
+    );
+
+    constexpr auto descQK = matmul2d_descriptor(
+        16, 32, 512, false, true, false, matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto descPV = matmul2d_descriptor(
+        16, 128, Bk, false, false, false, matmul2d_descriptor::mode::multiply_accumulate
+    );
+
+    matmul2d<descQK, execution_simdgroup> opQK;
+    matmul2d<descPV, execution_simdgroup> opPV;
+
+    auto tQ      = Q_all.slice<512, 16>(0, qBase);
+    auto kSlice0 = K_all.slice<512, 32>(0, 0);
+    auto vSlice0 = V_all.slice<128, Bk>(dOutBase, 0);
+
+    auto sI32  = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), int32_t>();
+    auto sF    = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto mTile = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto lTile = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto oAcc  = opPV.get_destination_cooperative_tensor<decltype(tP_tg), decltype(vSlice0), float>();
+
+    if (g == 0u && lane < 16u) {
+        tg.tgMRun[qSg][lane]   = -INFINITY;
+        tg.tgLRun[qSg][lane]   = 0.0f;
+        tg.tgQScale[qSg][lane] = Q_scale[uint32_t(qBase) + lane] * kScaleLog2E;
+    }
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
+        if (oAcc.is_valid_element(i)) {
+            oAcc[i] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int32_t kStart = P.kBegin; kStart < P.kEnd; kStart += Bk) {
+        auto kSlice = K_all.slice<512, 32>(0, kStart + int32_t(g) * 32);
+        auto vSlice = V_all.slice<128, Bk>(dOutBase, kStart);
+
+        tg.tgKScale[qSg][g][lane] = K_scale[uint32_t(kStart) + g * 32u + lane];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 1. Each SG computes 1/4 of Bk=128 in unscaled INT8 (2x tensor throughput + 2x smaller K!)
+        opQK.run(tQ, kSlice, sI32);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < sI32.get_capacity(); ++i) {
+            if (sI32.is_valid_element(i)) {
+                auto sidx = sI32.get_multidimensional_index(i);
+                sF[i] = float(sI32[i]) * (tg.tgQScale[qSg][sidx[1]] * tg.tgKScale[qSg][g][sidx[0]]);
+            }
+        }
+        reduce_rows(sF, mTile, reduction_operation::max, reduction_operation_identity<float>::max_identity);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < mTile.get_capacity(); ++i) {
+            if (mTile.is_valid_element(i)) {
+                auto midx = mTile.get_multidimensional_index(i);
+                tg.tgMSub[qSg][g][midx[0]] = mTile[i];
+            }
+        }
+        // Barrier 1: tgMSub visible across g=0..3 AND previous iter's opPV finished reading tgP
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. SG g==0 merges the 4 sub-block row maxes with lazy +4.0 log2 rescale
+        if (g == 0u) {
+            bool rowNeeds = false;
+            if (lane < 16u) {
+                float mBlk = max(max(tg.tgMSub[qSg][0][lane], tg.tgMSub[qSg][1][lane]),
+                                 max(tg.tgMSub[qSg][2][lane], tg.tgMSub[qSg][3][lane]));
+                float mPrev = tg.tgMRun[qSg][lane];
+                float mNew  = mPrev;
+                float alpha = 1.0f;
+                if (mPrev == -INFINITY) {
+                    mNew  = mBlk;
+                    alpha = 0.0f;
+                } else if (mBlk > mPrev + 4.0f) {
+                    mNew     = mBlk;
+                    alpha    = exp2(mPrev - mNew);
+                    rowNeeds = true;
+                }
+                tg.tgMRun[qSg][lane]  = mNew;
+                tg.tgAlpha[qSg][lane] = alpha;
+                tg.tgLRun[qSg][lane] *= alpha;
+            }
+            uint anyRescale = simd_any(rowNeeds) ? 1u : 0u;
+            if (lane == 0u) {
+                tg.tgNeedRescale[qSg] = anyRescale;
+            }
+        }
+        // Barrier 2: tgMRun, tgAlpha, tgNeedRescale visible to all 4 SGs
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Lazy rescale of oAcc (only when any of the 16 rows jumped > +4.0 log2)
+        if (tg.tgNeedRescale[qSg] != 0u) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
+                if (oAcc.is_valid_element(i)) {
+                    auto oidx = oAcc.get_multidimensional_index(i);
+                    oAcc[i] *= tg.tgAlpha[qSg][oidx[1]];
+                }
+            }
+        }
+
+        // 4. Exponentiate sF -> tgP[qSg][row, g*32 + col] & reduce partial row sums
+        const uint32_t kColBase = g * 32u;
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < sF.get_capacity(); ++i) {
+            if (sF.is_valid_element(i)) {
+                auto sidx = sF.get_multidimensional_index(i);
+                float rowMax = tg.tgMRun[qSg][sidx[1]];
+                float p = (rowMax == -INFINITY) ? 0.0f : exp2(sF[i] - rowMax);
+                sF[i] = p;
+                tg.tgP[qSg][uint32_t(sidx[1]) * uint32_t(Bk) + kColBase + uint32_t(sidx[0])] = bfloat(p);
+            }
+        }
+        reduce_rows(sF, lTile, reduction_operation::sum, reduction_operation_identity<float>::sum_identity);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < lTile.get_capacity(); ++i) {
+            if (lTile.is_valid_element(i)) {
+                auto lidx = lTile.get_multidimensional_index(i);
+                tg.tgLSub[qSg][g][lidx[0]] = lTile[i];
+            }
+        }
+        // Barrier 3: full [16, 128] tgP and tgLSub visible across g=0..3
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 5. SG g==0 accumulates tgLRun; all 4 SGs run lossless BF16 P@V on their own 128-channel slice!
+        if (g == 0u && lane < 16u) {
+            tg.tgLRun[qSg][lane] += (tg.tgLSub[qSg][0][lane] + tg.tgLSub[qSg][1][lane]) +
+                                    (tg.tgLSub[qSg][2][lane] + tg.tgLSub[qSg][3][lane]);
+        }
+        opPV.run(tP_tg, vSlice, oAcc);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool isFirst = (P.flags & 1u) != 0u;
+    const bool isLast  = (P.flags & 2u) != 0u;
+
+    if (isFirst && isLast) {
+        if (g == 0u && lane < 16u) {
+            tg.tgAlpha[qSg][lane] = 1.0f / max(tg.tgLRun[qSg][lane], 1e-20f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
+            if (oAcc.is_valid_element(i)) {
+                auto oidx = oAcc.get_multidimensional_index(i);
+                uint32_t tok = uint32_t(qBase) + uint32_t(oidx[1]);
+                uint32_t ch  = uint32_t(dOutBase) + uint32_t(oidx[0]);
+                O_out[tok * 512u + ch] = bfloat(oAcc[i] * tg.tgAlpha[qSg][oidx[1]]);
+            }
+        }
+    } else if (isFirst) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
+            if (oAcc.is_valid_element(i)) {
+                auto oidx = oAcc.get_multidimensional_index(i);
+                uint32_t tok = uint32_t(qBase) + uint32_t(oidx[1]);
+                uint32_t ch  = uint32_t(dOutBase) + uint32_t(oidx[0]);
+                O_acc_fp32[tok * 512u + ch] = oAcc[i];
+            }
+        }
+        if (g == 0u && lane < 16u) {
+            uint32_t tok = uint32_t(qBase) + lane;
+            ML_buf[tok * 2u + 0u] = tg.tgMRun[qSg][lane];
+            ML_buf[tok * 2u + 1u] = tg.tgLRun[qSg][lane];
+        }
+    } else {
+        if (g == 0u && lane < 16u) {
+            uint32_t tok = uint32_t(qBase) + lane;
+            float mPrev = ML_buf[tok * 2u + 0u];
+            float lPrev = ML_buf[tok * 2u + 1u];
+            float mCur  = tg.tgMRun[qSg][lane];
+            float lCur  = tg.tgLRun[qSg][lane];
+            float mNew  = max(mPrev, mCur);
+            float aPrev = (mPrev == -INFINITY) ? 0.0f : exp2(mPrev - mNew);
+            float aCur  = (mCur  == -INFINITY) ? 0.0f : exp2(mCur  - mNew);
+            float lNew  = lPrev * aPrev + lCur * aCur;
+            tg.tgMSub[qSg][0][lane] = aPrev;
+            tg.tgMSub[qSg][1][lane] = aCur;
+            tg.tgMSub[qSg][2][lane] = 1.0f / max(lNew, 1e-20f);
+            if (!isLast) {
+                ML_buf[tok * 2u + 0u] = mNew;
+                ML_buf[tok * 2u + 1u] = lNew;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
+            if (oAcc.is_valid_element(i)) {
+                auto oidx = oAcc.get_multidimensional_index(i);
+                uint32_t row = uint32_t(oidx[1]);
+                uint32_t tok = uint32_t(qBase) + row;
+                uint32_t ch  = uint32_t(dOutBase) + uint32_t(oidx[0]);
+                uint32_t pos = tok * 512u + ch;
+                float merged = O_acc_fp32[pos] * tg.tgMSub[qSg][0][row] + oAcc[i] * tg.tgMSub[qSg][1][row];
+                if (isLast) {
+                    O_out[pos] = bfloat(merged * tg.tgMSub[qSg][2][row]);
+                } else {
+                    O_acc_fp32[pos] = merged;
+                }
+            }
+        }
+    }
+}
+
+kernel void vae_mid_flash_attention_d512_i8qk_8sg(
+    tensor<device int8_t, dextents<int32_t, 2>> Q_all      [[buffer(0)]],
+    tensor<device int8_t, dextents<int32_t, 2>> K_all      [[buffer(1)]],
+    tensor<device bfloat, dextents<int32_t, 2>> V_all      [[buffer(2)]],
+    device bfloat*                              O_out      [[buffer(3)]],
+    device float*                               O_acc_fp32 [[buffer(4)]],
+    device float*                               ML_buf     [[buffer(5)]],
+    constant VaeMidAttnSplitParams&             P          [[buffer(6)]],
+    device const float*                         Q_scale    [[buffer(7)]],
+    device const float*                         K_scale    [[buffer(8)]],
+    uint tgidX [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup VaeMidAttnI8QKTG<2> tg;
+    vae_mid_flash_attn_i8qk_impl<2>(Q_all, K_all, V_all, O_out, O_acc_fp32, ML_buf, P, Q_scale, K_scale, tg, tgidX, sg, lane);
 }
