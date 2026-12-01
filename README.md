@@ -74,7 +74,7 @@ Upcello treats your photographs like a real darkroom should. The inspection canv
   <img src="docs/readme/performance.svg" width="100%" alt="Upcello 1.0.1 on an Apple M6, 16 GB: 4.5 seconds to upscale a 1024x1024 tile (4.71 s mean on Studio W8A8), 12.9x faster than Python MPS on the same 4.6B model, and 43.9 dB fidelity vs the upstream BF16 oracle.">
 </picture>
 
-Running a 4.6-billion-parameter diffusion transformer alongside the FLUX.1 autoencoder (`4.0B` active parameters after offline AdaLN pre-baking) normally calls for a 24 GB desktop graphics card. On a 16 GB Mac, standard Python pipelines either shuttle weights back and forth from system memory or spill into SSD swap. Because Upcello runs a custom Metal 4.1 engine over zero-copy memory-mapped weights, a full `1024 × 1024` tile finishes in **4.5 to 4.7 seconds** on a **16 GB Apple M6**, using a **5.0 GB** Metal working set (`0.83 GiB` dirty RSS) with zero swap.
+Running a 4.6-billion-parameter diffusion transformer alongside the FLUX.1 autoencoder (`4.0B` active parameters after offline AdaLN pre-baking) normally calls for a 24 GB desktop graphics card. On a 16 GB Mac, standard Python pipelines either shuttle weights back and forth from system memory or spill into SSD swap. Because Upcello runs a custom Metal 4.1 engine over zero-copy memory-mapped weights, the published **`v1.0.1`** release finishes a full `1024 × 1024` tile in **4.5 to 4.7 seconds** on a **16 GB Apple M6**, using a **5.0 GB** Metal working set (`0.83 GiB` dirty RSS) with zero swap (and the in-development `main` branch below pushes the exact same models down to **2.49 s** on M6 and **6.91 s best** on iPhone 17 Pro).
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/same-model-comparison-narrow.svg">
@@ -95,9 +95,23 @@ Compared against other local upscalers on the same 16 GB Mac, Upcello hits a swe
   <img src="docs/readme/tiers-by-model.svg" width="100%" alt="Stage breakdown by Upcello model tier on Apple M6 and iPhone 17 Pro: Mac M6 Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB), and physical iPhone 17 Pro A19 Pro Studio 11.52 s mean / 10.89 s best (43.98 dB, 512 MiB strip).">
 </picture>
 
-On a physical **iPhone 17 Pro (`Apple A19 Pro`, 12 GB, iOS 27.2.1)** running the full **Studio (`4.20 GB`, SmoothQuant `W8A8`)** container over Upcello's bit-exact `512 MiB` strip-tiled placement heap, a `1024 × 1024` tile finishes in **10.89 s best (`11.52 s` 3-run mean)** with just **614 MiB** peak dirty memory (`5.40 GiB` free headroom) and **3.76 ms** warm `MTL4Archive` shader startup. Quality matches upstream PyTorch `BF16` to **43.98 dB PSNR / 0.9973 MS-SSIM (`0.569` ΔE₀₀, `86.2%` below human 1.0 JND)** and desktop Mac M6 Studio to **44.83 dB PSNR (`0.467` ΔE₀₀)** with **0.0 max float error** between `512 MiB` strip and `768 MiB` full-res heaps, while a sustained 25-tile **4K (`4096 × 4096`)** soak completes in **338.6 s** (`nominal` to `fair` thermal, zero timeouts).
+On a physical **iPhone 17 Pro (`Apple A19 Pro`, 12 GB, iOS 27.2.1)** running the published **`v1.0.1`** engine with the full **Studio (`4.20 GB`, SmoothQuant `W8A8`)** container over Upcello's bit-exact `512 MiB` strip-tiled placement heap, a `1024 × 1024` tile finishes in **10.89 s best (`11.52 s` 3-run mean)** with just **614 MiB** peak dirty memory (`5.40 GiB` free headroom) and **3.76 ms** warm `MTL4Archive` shader startup. Quality matches upstream PyTorch `BF16` to **43.98 dB PSNR / 0.9973 MS-SSIM (`0.569` ΔE₀₀, `86.2%` below human 1.0 JND)** and desktop Mac M6 Studio to **44.83 dB PSNR (`0.467` ΔE₀₀)** with **0.0 max float error** between `512 MiB` strip and `768 MiB` full-res heaps, while a sustained 25-tile **4K (`4096 × 4096`)** soak completes in **338.6 s** (`nominal` to `fair` thermal, zero timeouts).
 
-Every SVG chart above is generated deterministically from tracked silicon measurements (`python3 scripts/generate_readme_art.py --check`), and Upcello ships an open-source parity harness (`./scripts/quality_eval.sh`) so anyone can check its output pixel-for-pixel against the upstream PyTorch `BF16` oracle. → [Benchmark history](benchmarks/HISTORY.md) · [Quality report](benchmarks/QUALITY_REPORT.md)
+### In-development performance (`main` branch, upcoming `v1.1`)
+
+> [!IMPORTANT]
+> **In-development build notice:** The numbers in the table below are measured on the **unreleased `main` branch** (build from source, targeting upcoming `v1.1`), **not** the currently published **`v1.0.1`** DMG or TestFlight release shown in the charts above. All optimizations stay **100% compatible with existing `UPCM` v1 `.upcello` model containers** (no model re-download required).
+
+| Device & Tier (`1024 × 1024` Tile) | Published `v1.0.1` (Mean / Best) | In-Dev `main` (Mean / Best) | Speedup vs `v1.0.1` | PSNR vs PyTorch BF16 | MS-SSIM | Mean ΔE₀₀ | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **Apple M6 (16 GB)** · Studio `768 MiB` | `4,714` / `4,528 ms` | **`2,493` / `2,485 ms`** | **`1.89×`** (`-47.1%`) | **`44.26 dB`** (`+0.36 dB`) | `0.9974` | `0.567` | Phase 3 `main`, `22.6` eff. TFLOPS, `1.54 ms` host overhead |
+| **Apple M6 (16 GB)** · Studio `512 MiB` strip | *(new in `main`)* | **`2,512` / `2,509 ms`** | **`1.88×`** | **`44.18 dB`** | `0.9974` | `0.571` | Phase 3 `main`, `+19 ms` vs `768 MiB`, `45.38 dB` vs `768M` |
+| **Apple M6 (16 GB)** · Reference `768 MiB` (`BF16`) | `7,201` / `6,814 ms` | **`3,729` / `3,718 ms`** | **`1.93×`** (`-48.2%`) | **`48.53 dB`** (`+0.38 dB`) | `0.9986` | `0.414` | Phase 3 `main`, 100% lossless BF16 (faster than `v1.0.1` Studio) |
+| **iPhone 17 Pro (`A19 Pro`, 12 GB)** · Studio `512 MiB` | `11,516` / `10,887 ms` | **`7,193` / `6,913 ms`** | **`1.60×`** (`-37.5%`) | **`44.77 dB`** (`+0.79 dB`) | `0.9976` | `0.543` | Phase 2 verified (`645 MiB` dirty RAM, 4K 25-tile soak `223.7 s` GPU / `-115 s`); Phase 3 on-device run pending |
+
+What changed on `main` since `v1.0.1`: static-`K` wide DiT GEMMs, Studio-only Hybrid `INT8` SageAttention (`Q@K^T` `int8 × int8 -> int32`, lossless `BF16` `P@V`, `8.75 KiB` TG with zero inner threadgroup barriers), fused `QKV + RMSNorm + 3D RoPE` and `G=512` FFN, algebraically folded `2×2` VAE upsamplers (`5/9` fewer upsampler MACs), 8-SIMD-group Split-KV VAE FlashAttention, Studio-only asymmetric 255-level SiLU `INT8` `MPPTensorOpsConvolution2d` on `up1..3` (keeping `Reference`, `conv_in`, `conv_out`, and all encoder/upsampler layers 100% lossless `BF16`), 2-slot double-buffered Metal 4.1 command buffers, zero-copy GPU streaming PNG export (`-192 MiB` at 4K / `-768 MiB` at 8K), and active-band async tile checkpoints. Across all 4 oracle scenes (`arch`, `chart`, `road`, `text`), Phase 3 `main` Studio averages **`46.04 dB` PSNR** and **`0.437` mean ΔE₀₀** (`98.75% < 2.0`) against lossless `Reference`.
+
+Every SVG chart above is generated deterministically from tracked `v1.0.1` silicon measurements (`python3 scripts/generate_readme_art.py --check`), and Upcello ships an open-source parity harness (`./scripts/quality_eval.sh`) so anyone can check its output pixel-for-pixel against the upstream PyTorch `BF16` oracle. → [Benchmark history](benchmarks/HISTORY.md) · [Quality report](benchmarks/QUALITY_REPORT.md)
 
 <details>
 <summary><b>Visual &amp; numerical parity proof vs. upstream PyTorch BF16</b></summary>
@@ -170,7 +184,7 @@ One engine serves every host. `EngineHostLease` coordinates exclusive GPU access
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/heap.svg" width="40" height="40" alt=""></td>
-<td><b>Bit-exact <code>512 MiB</code> placement heap for mobile silicon.</b> Decoding a <code>1024²</code> FLUX.1 VAE tile normally peaks at <code>1,280 MiB</code>. Upcello aliases both DiT and VAE buffers inside one <code>512 MiB</code> placement <code>MTLHeap</code> (peaking at <code>496 MiB</code>) using parallel Chan's GroupNorm and <code>16 × 64</code>-row strip-tiled kernels that match the <code>768 MiB</code> desktop heap to <code>0.00000000</code> max float difference.</td>
+<td><b><code>512 MiB</code> placement heap for mobile silicon.</b> Decoding a <code>1024²</code> FLUX.1 VAE tile normally peaks at <code>1,280 MiB</code>. Upcello aliases both DiT and VAE buffers inside one <code>512 MiB</code> placement <code>MTLHeap</code> (peaking at <code>496 MiB</code>) using parallel Chan's GroupNorm and strip-tiled kernels (<code>0.00000000</code> bit-exact vs <code>768 MiB</code> on <code>v1.0.1</code> and lossless <code>Reference</code> BF16; zero-recompute group-64 INT8 strip caching at <code>45.38 - 46.05 dB</code> vs <code>768 MiB</code> on <code>main</code> Studio).</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/tiling.svg" width="40" height="40" alt=""></td>
