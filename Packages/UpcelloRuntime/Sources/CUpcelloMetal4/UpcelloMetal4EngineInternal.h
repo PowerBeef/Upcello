@@ -699,6 +699,14 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLComputePipelineState> psoW8A8FFInG256 = nil;
     id<MTLComputePipelineState> psoW8A8FFOutG256 = nil;
 
+    // === Phase 3 DiT/Attn fields ===
+    id<MTLTensor> tenQ_i8 = nil; // aliases bufQ[0..10M) (0 B extra heap)
+    id<MTLTensor> tenK_i8 = nil; // aliases bufK[0..10M) (0 B extra heap)
+    id<MTLComputePipelineState> psoW8A8QKVFusedA3a = nil;
+    id<MTLComputePipelineState> psoFlashAttnD128A3a = nil;
+    id<MTLComputePipelineState> psoW8A8FFInG512 = nil;
+    id<MTLComputePipelineState> psoW8A8FFOutG512 = nil;
+
     // === Phase 1 VAE fields ===
     // A1: Mid-block Split-KV accumulators (reusing freed vaeMidQKV [32..80 MiB) -> 0 MiB extra heap!)
     id<MTLBuffer> vaeMidOAccFP32 = nil;          // [32 .. 64 MiB) (16384 * 512 * 4 B = 32 MiB)

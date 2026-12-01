@@ -31,7 +31,7 @@ static inline float dit_exact_gelu(float x) {
 constant uint32_t kDitEpilogueMode [[function_constant(0)]]; // 0=store, 1=gelu, 2=res+xattn, 3=res
 constant bool     kDitHasBias      [[function_constant(1)]]; // true for QKV & AttnOut
 constant uint32_t kDitStaticK      [[function_constant(2)]]; // 2560 or 10240 (0=dynamic fallback)
-constant uint32_t kDitSwizzleMode  [[function_constant(3)]]; // 0=2D_lin, 1=1D_Ngrp4
+constant uint32_t kDitSwizzleMode  [[function_constant(3)]]; // 0=2D_lin, 1=1D_Ngrp4, 2=1D_Ngrp2
 
 // ============================================================================
 // K5a: Asymmetric Patchify (pT=1, pH=2, pW=2, C=16) + visual_embeddings.in_layer
@@ -336,8 +336,9 @@ static inline uint2 dit_compute_tile_mn(uint2 tgid, uint32_t N, uint32_t M) {
     if (kDitSwizzleMode == 0u) {
         return tgid;
     }
-    // 1D N-group=4 schedule (grid = (tilesN * tilesM, 1, 1)): keeps 4xNT weight columns hot in L2/SLC
-    constexpr uint32_t kGroupN = 4u;
+    // 1D N-group L2/SLC schedule (grid = (tilesN * tilesM, 1, 1)):
+    // swz1 -> kGroupN=4, swz2 -> kGroupN=2
+    const uint32_t kGroupN = (kDitSwizzleMode == 2u) ? 2u : 4u;
     const uint32_t tilesN = N / NT;
     const uint32_t tilesM = M / MT;
     const uint32_t linear = tgid.x;
@@ -771,15 +772,17 @@ kernel void dit_matmul_bf16_64x256_res_tg(
 }
 
 // ============================================================================
-// Phase 2C (D2): Fused Studio W8A8 ff_in -> exact erf GELU -> G=256 Dynamic INT8
-//                + Grouped G=256 Studio W8A8 ff_out (32x128 4-SG swz1, 0 barriers in loop!)
-//   - ff_in (64x256 8-SG, 2,560 TGs, BM=64 = 2x weight reuse on Apple10 & Apple11!)
-//     writes 40.5 MiB INT8 to bufHBF16[0..40.5M) + 640 KiB actScaleGrp[40,4096] at +44M
-//     -> eliminates 8.0 GB/tile DRAM traffic + 50 K1b dispatches + gains +0.55 dB Studio PSNR!
-//   - ff_out (32x128 4-SG, 2,560 TGs, 6.0 KiB TG, 64 regs/thr, 1D N-group=4 keeps 5 MiB B in SLC!)
-//     uses local non-aliasing tgActAll[40][32] so LLVM hoists per-row scales cleanly!
+// Phase 3B (Target 2): Fused Studio W8A8 ff_in -> exact erf GELU -> G=512 Dynamic INT8
+//                      + Grouped G=512 Studio W8A8 ff_out (64x256 8-SG swz2, 20 groups!)
+//   - ff_in (64x512 = 2x(64x256) 8-SG swz2, 1,280 TGs, 4.5 KiB TG, 64 regs/thr):
+//     2x input A reuse + BM=64 2x weight B reuse; writes 40.5 MiB INT8 to bufHBF16[0..40.5M)
+//     + 320 KiB actScaleGrp[20, 4096] at +44M (0 B extra heap).
+//   - ff_out (64x256 8-SG swz2, 640 TGs = 8 exact waves on 40-core M5 Max, 7.0 KiB TG):
+//     BM=64 BN=256 doubles both weight B and activation A reuse (AI 102.4 vs 51.2 OPS/B
+//     for 62 GB/s A19 Pro!) and halves K-groups from 40 (G=256) to 20 (G=512), beating
+//     Phase 2 32x128 on Apple M6 while keeping isolated Studio PSNR within -0.045 dB!
 // ============================================================================
-kernel void dit_matmul_w8a8_ff_in_g256(
+kernel void dit_matmul_w8a8_ff_in_g512(
     tensor<device int8_t, dextents<int32_t, 2>> A_i8           [[buffer(0)]],
     tensor<device int8_t, dextents<int32_t, 2>> B_i8           [[buffer(1)]],
     device int8_t*                              out_i8         [[buffer(2)]],
@@ -792,13 +795,13 @@ kernel void dit_matmul_w8a8_ff_in_g256(
     uint  tid  [[thread_index_in_threadgroup]])
 {
     threadgroup float tgAct[64];
-    threadgroup float tgCh[256];
-    threadgroup float tgInvSq[256];
+    threadgroup float tgCh[512];
+    threadgroup float tgInvSq[512];
     threadgroup atomic_uint tgRowMaxBits[64];
 
-    const uint2 tm = dit_compute_tile_mn<64u, 256u>(tgid, params.N, params.M);
+    const uint2 tm = dit_compute_tile_mn<64u, 512u>(tgid, params.N, params.M);
     const uint32_t mBase = tm.y * 64u;
-    const uint32_t nBase = tm.x * 256u;
+    const uint32_t nBase = tm.x * 512u;
 
     constexpr auto desc = matmul2d_descriptor(
         64, 256, 2560,
@@ -806,17 +809,22 @@ kernel void dit_matmul_w8a8_ff_in_g256(
     );
     matmul2d<desc, execution_simdgroups<8>> op;
 
-    auto tA = A_i8.slice<2560, 64>(0, static_cast<int32_t>(mBase));
-    auto tB = B_i8.slice<2560, 256>(0, static_cast<int32_t>(nBase));
-    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
-    op.run(tA, tB, cT);
+    auto tA  = A_i8.slice<2560, 64>(0, static_cast<int32_t>(mBase));
+    auto tB0 = B_i8.slice<2560, 256>(0, static_cast<int32_t>(nBase));
+    auto tB1 = B_i8.slice<2560, 256>(0, static_cast<int32_t>(nBase + 256u));
+
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB0), int32_t>();
+    auto c0 = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB0), float>();
+    op.run(tA, tB0, cT);
 
     if (tid < 64u) {
         tgAct[tid] = actScale[mBase + tid];
         atomic_store_explicit(&tgRowMaxBits[tid], 0u, memory_order_relaxed);
     }
     tgCh[tid] = chScale[nBase + tid];
+    tgCh[tid + 256u] = chScale[nBase + 256u + tid];
     tgInvSq[tid] = invSmoothScale[nBase + tid];
+    tgInvSq[tid + 256u] = invSmoothScale[nBase + 256u + tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint32_t lastLm = 0xFFFFFFFFu;
@@ -830,6 +838,36 @@ kernel void dit_matmul_w8a8_ff_in_g256(
             const float v = float(cT[i]) * tgAct[lm] * tgCh[ln];
             const float g = dit_exact_gelu(float(bfloat(v)));
             const float vSmooth = g * tgInvSq[ln];
+            c0[i] = vSmooth;
+            const uint32_t bits = as_type<uint32_t>(fabs(vSmooth));
+            if (lm == lastLm) {
+                curBits = max(curBits, bits);
+            } else {
+                if (lastLm != 0xFFFFFFFFu) {
+                    atomic_fetch_max_explicit(&tgRowMaxBits[lastLm], curBits, memory_order_relaxed);
+                }
+                lastLm = lm;
+                curBits = bits;
+            }
+        }
+    }
+    if (lastLm != 0xFFFFFFFFu) {
+        atomic_fetch_max_explicit(&tgRowMaxBits[lastLm], curBits, memory_order_relaxed);
+    }
+
+    op.run(tA, tB1, cT);
+
+    lastLm = 0xFFFFFFFFu;
+    curBits = 0u;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            const uint32_t ln = uint32_t(idx[0]);
+            const uint32_t lm = uint32_t(idx[1]);
+            const float v = float(cT[i]) * tgAct[lm] * tgCh[256u + ln];
+            const float g = dit_exact_gelu(float(bfloat(v)));
+            const float vSmooth = g * tgInvSq[256u + ln];
             cT[i] = as_type<int32_t>(vSmooth);
             const uint32_t bits = as_type<uint32_t>(fabs(vSmooth));
             if (lm == lastLm) {
@@ -858,19 +896,29 @@ kernel void dit_matmul_w8a8_ff_in_g256(
 
     const uint32_t outStride = params.outStride;
     #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < c0.get_capacity(); ++i) {
+        if (c0.is_valid_element(i)) {
+            auto idx = c0.get_multidimensional_index(i);
+            const uint32_t ln = uint32_t(idx[0]);
+            const uint32_t lm = uint32_t(idx[1]);
+            out_i8[(mBase + lm) * outStride + (nBase + ln)] =
+                int8_t(clamp(rint(c0[i] * tgAct[lm]), -127.0f, 127.0f));
+        }
+    }
+    #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
             auto idx = cT.get_multidimensional_index(i);
             const uint32_t ln = uint32_t(idx[0]);
             const uint32_t lm = uint32_t(idx[1]);
             const float vSmooth = as_type<float>(cT[i]);
-            out_i8[(mBase + lm) * outStride + (nBase + ln)] =
+            out_i8[(mBase + lm) * outStride + (nBase + 256u + ln)] =
                 int8_t(clamp(rint(vSmooth * tgAct[lm]), -127.0f, 127.0f));
         }
     }
 }
 
-kernel void dit_matmul_w8a8_ff_out_g256_32x128(
+kernel void dit_matmul_w8a8_ff_out_g512_64x256_8sg(
     tensor<device int8_t, dextents<int32_t, 2>> A_i8        [[buffer(0)]],
     tensor<device int8_t, dextents<int32_t, 2>> B_i8        [[buffer(1)]],
     device bfloat*                              C_raw       [[buffer(2)]],
@@ -881,17 +929,17 @@ kernel void dit_matmul_w8a8_ff_out_g256_32x128(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint  tid  [[thread_index_in_threadgroup]])
 {
-    threadgroup float tgActAll[40][32]; // 5.0 KiB (non-aliasing 2D array for LLVM hoisting!)
-    threadgroup float tgCh[128];        // 0.5 KiB
-    threadgroup float tgGate[128];      // 0.5 KiB -> 6.0 KiB total TG (3 TGs/core!)
+    threadgroup float tgActAll[20][64]; // 5.0 KiB (local non-aliasing 2D array for LLVM hoisting!)
+    threadgroup float tgCh[256];        // 1.0 KiB
+    threadgroup float tgGate[256];      // 1.0 KiB -> 7.0 KiB total TG!
 
-    const uint2 tm = dit_compute_tile_mn<32u, 128u>(tgid, params.N, params.M);
-    const uint32_t mBase = tm.y * 32u;
-    const uint32_t nBase = tm.x * 128u;
+    const uint2 tm = dit_compute_tile_mn<64u, 256u>(tgid, params.N, params.M);
+    const uint32_t mBase = tm.y * 64u;
+    const uint32_t nBase = tm.x * 256u;
 
-    for (uint32_t idx = tid; idx < 40u * 32u; idx += 128u) {
-        const uint32_t g  = idx >> 5;
-        const uint32_t lm = idx & 31u;
+    for (uint32_t idx = tid; idx < 20u * 64u; idx += 256u) {
+        const uint32_t g  = idx >> 6;
+        const uint32_t lm = idx & 63u;
         tgActAll[g][lm] = actScaleGrp[g * 4096u + (mBase + lm)];
     }
     tgCh[tid] = chScale[nBase + tid];
@@ -899,13 +947,13 @@ kernel void dit_matmul_w8a8_ff_out_g256_32x128(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     constexpr auto desc = matmul2d_descriptor(
-        32, 128, 256,
+        64, 256, 512,
         false, true, false, matmul2d_descriptor::mode::multiply
     );
-    matmul2d<desc, execution_simdgroups<4>> op;
+    matmul2d<desc, execution_simdgroups<8>> op;
 
-    auto tA0 = A_i8.slice<256, 32>(0, static_cast<int32_t>(mBase));
-    auto tB0 = B_i8.slice<256, 128>(0, static_cast<int32_t>(nBase));
+    auto tA0 = A_i8.slice<512, 64>(0, static_cast<int32_t>(mBase));
+    auto tB0 = B_i8.slice<512, 256>(0, static_cast<int32_t>(nBase));
     auto cI32 = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();
     auto cAcc = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
 
@@ -918,9 +966,9 @@ kernel void dit_matmul_w8a8_ff_out_g256_32x128(
         }
     }
 
-    for (uint32_t g = 1u; g < 40u; ++g) {
-        auto tA = A_i8.slice<256, 32>(static_cast<int32_t>(g * 256u), static_cast<int32_t>(mBase));
-        auto tB = B_i8.slice<256, 128>(static_cast<int32_t>(g * 256u), static_cast<int32_t>(nBase));
+    for (uint32_t g = 1u; g < 20u; ++g) {
+        auto tA = A_i8.slice<512, 64>(static_cast<int32_t>(g * 512u), static_cast<int32_t>(mBase));
+        auto tB = B_i8.slice<512, 256>(static_cast<int32_t>(g * 512u), static_cast<int32_t>(nBase));
         op.run(tA, tB, cI32);
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cI32.get_capacity(); ++i) {
@@ -1014,12 +1062,83 @@ static inline void dit_qkv_fused_qk_epilogue_4sg(
     }
 }
 
-kernel void dit_matmul_w8a8_qkv_fused(
+// ============================================================================
+// Phase 3B (A3a): Fused Studio W8A8 QKV + RMSNorm + 3D RoPE + Per-Token INT8 Q/K
+//   - Writes INT8 Q_hm / K_hm [20, 4096, 128] (10 MiB each, halving Q/K DRAM traffic!)
+//     into bufQ[0..10M) / bufK[0..10M) and FP32 qScale/kScale (320 KiB each, with
+//     kScaleLog2E folded into qScale) at bufQ+16M / bufK+16M -> 0 B extra heap!
+//   - V heads (40..59) write lossless BF16 head-major V_hm directly via cooperative cBf.store.
+// ============================================================================
+static inline void dit_qkv_fused_qk_epilogue_a3a_4sg(
+    threadgroup bfloat*  tgHead,
+    device const bfloat* normW,
+    device const float*  ropeCosH,
+    device const float*  ropeSinH,
+    device const float*  ropeCosW,
+    device const float*  ropeSinW,
+    device int8_t*       dstI8,
+    device float*        dstScale,
+    uint32_t head,
+    uint32_t mBase,
+    uint32_t lmLo,
+    bool     isQ,
+    uint     sg,
+    uint     lane)
+{
+    constexpr float kF32Eps = 1.1920928955078125e-7f;
+    constexpr float kScaleLog2E = 0.08838834764831845f * 1.4426950408889634f;
+    constexpr uint32_t kStrideH = 136u;
+
+    const uint32_t d0 = lane * 4u;
+    const float4 w4 = float4(reinterpret_cast<device const bfloat4*>(normW)[lane]);
+
+    #pragma clang loop unroll(full)
+    for (uint32_t rr = 0u; rr < 8u; ++rr) {
+        const uint32_t r = sg * 8u + rr;
+        const uint32_t s = mBase + lmLo + r;
+        const float4 xIn = float4(reinterpret_cast<threadgroup const bfloat4*>(tgHead + r * kStrideH)[lane]);
+        const float inv = rsqrt(simd_sum(dot(xIn, xIn)) * (1.0f / 128.0f) + kF32Eps);
+        // Match PyTorch: RMSNorm rounds to BF16 before FP32 RoPE!
+        float4 v = float4(bfloat4(xIn * inv * w4));
+
+        if (d0 >= 32u && d0 < 80u) {
+            const uint32_t py = s >> 6;
+            const uint32_t pBase = (d0 - 32u) >> 1;
+            const float c0 = ropeCosH[py * 24u + pBase];
+            const float s0 = ropeSinH[py * 24u + pBase];
+            const float c1 = ropeCosH[py * 24u + pBase + 1u];
+            const float s1 = ropeSinH[py * 24u + pBase + 1u];
+            v = float4(v.x * c0 - v.y * s0, v.x * s0 + v.y * c0,
+                       v.z * c1 - v.w * s1, v.z * s1 + v.w * c1);
+        } else if (d0 >= 80u) {
+            const uint32_t px = s & 63u;
+            const uint32_t pBase = (d0 - 80u) >> 1;
+            const float c0 = ropeCosW[px * 24u + pBase];
+            const float s0 = ropeSinW[px * 24u + pBase];
+            const float c1 = ropeCosW[px * 24u + pBase + 1u];
+            const float s1 = ropeSinW[px * 24u + pBase + 1u];
+            v = float4(v.x * c0 - v.y * s0, v.x * s0 + v.y * c0,
+                       v.z * c1 - v.w * s1, v.z * s1 + v.w * c1);
+        }
+
+        const float4 av = fabs(v);
+        const float tokMax = simd_max(max(max(av.x, av.y), max(av.z, av.w)));
+        const float sc = max(tokMax, 1e-8f) * (1.0f / 127.0f);
+        const float invSc = 1.0f / sc;
+        device packed_char4* rowDst4 = reinterpret_cast<device packed_char4*>(dstI8 + (head * 4096u + s) * 128u);
+        rowDst4[lane] = metal::pack<char, rounding_mode::to_nearest_even, saturation_mode::symmetric_saturate>(v * invSc).as_storage_type();
+        if (lane == 0u) {
+            dstScale[head * 4096u + s] = isQ ? (sc * kScaleLog2E) : sc;
+        }
+    }
+}
+
+kernel void dit_matmul_w8a8_qkv_fused_a3a(
     tensor<device int8_t, dextents<int32_t, 2>> A_i8     [[buffer(0)]],
     tensor<device int8_t, dextents<int32_t, 2>> B_i8     [[buffer(1)]],
     tensor<device bfloat, dextents<int32_t, 2>> V_hm_ten [[buffer(2)]],
-    device half*                                Q_hm     [[buffer(3)]],
-    device half*                                K_hm     [[buffer(4)]],
+    device int8_t*                              Q_raw    [[buffer(3)]], // [0..10M) int8 Q_hm, [+16M..) float qScale
+    device int8_t*                              K_raw    [[buffer(4)]], // [0..10M) int8 K_hm, [+16M..) float kScale
     device const float*                         actScale [[buffer(5)]],
     device const float*                         chScale  [[buffer(6)]],
     device const bfloat*                        bias     [[buffer(7)]],
@@ -1033,7 +1152,8 @@ kernel void dit_matmul_w8a8_qkv_fused(
     uint  lane [[thread_index_in_simdgroup]])
 {
     constexpr uint32_t kStrideH = 136u;
-    threadgroup bfloat tgHead[32 * 136]; // 8,704 B (8.5 KiB)
+    constexpr uint64_t kQKScaleByteOff = 16ull * 1024ull * 1024ull;
+    threadgroup bfloat tgHead[32 * 136]; // 8.5 KiB
     threadgroup float  tgAct[64];
     threadgroup float  tgCh[128];
     threadgroup float  tgBias[128];
@@ -1085,7 +1205,8 @@ kernel void dit_matmul_w8a8_qkv_fused(
     const bool isQ = (tgid.x < 20u);
     const uint32_t head = isQ ? tgid.x : (tgid.x - 20u);
     device const bfloat* normW = isQ ? qNormW : kNormW;
-    device half* dstBase = isQ ? Q_hm : K_hm;
+    device int8_t* dstI8 = isQ ? Q_raw : K_raw;
+    device float* dstScale = reinterpret_cast<device float*>(dstI8 + kQKScaleByteOff);
 
     #pragma clang loop unroll(full)
     for (uint32_t hb = 0u; hb < 2u; ++hb) {
@@ -1104,9 +1225,9 @@ kernel void dit_matmul_w8a8_qkv_fused(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        dit_qkv_fused_qk_epilogue_4sg(
+        dit_qkv_fused_qk_epilogue_a3a_4sg(
             tgHead, normW, ropeCosH, ropeSinH, ropeCosW, ropeSinW,
-            dstBase, head, mBase, lmLo, isQ, sg, lane
+            dstI8, dstScale, head, mBase, lmLo, isQ, sg, lane
         );
         if (hb == 0u) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1338,6 +1459,176 @@ kernel void dit_flash_attention_d128(
     for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
         if (oAcc.is_valid_element(i)) {
             oBf[i] = bfloat(oAcc[i] * tgA[oAcc.get_multidimensional_index(i)[1]]);
+        }
+    }
+    oBf.store(tO);
+}
+
+// ============================================================================
+// Phase 3B (A3a): Studio-Only Hybrid INT8 SageAttention (4 x 1-SG 16x64, 0 TG Barriers!)
+//   - Q_i8 @ K_i8^T -> int32_t (2x INT8 Neural Accelerator TOPS, 2x smaller Q/K DRAM)
+//     followed by exact FP32 per-token dequant + in-register rank-1 reduce_rows softmax
+//     + direct bfloat tgP staging + lossless BF16 P @ V -> FP32 O accumulation.
+//   - Strictly 8,960 B (8.75 KiB <= 16 KiB TG occupancy ceiling on Apple10 & Apple11!),
+//     ZERO threadgroup_barriers in the 64-iteration K/V loop (simdgroup_barrier only!),
+//     Grid: (S / 64 = 64, H = 20, 1) = 1,280 TGs, threadsPerThreadgroup = (128, 1, 1).
+// ============================================================================
+kernel void dit_flash_attention_d128_a3a(
+    tensor<device int8_t, dextents<int32_t, 2>> Q_i8   [[buffer(0)]], // [128, H*S] INT8
+    tensor<device int8_t, dextents<int32_t, 2>> K_i8   [[buffer(1)]], // [128, H*S] INT8
+    tensor<device bfloat, dextents<int32_t, 2>> V_bf   [[buffer(2)]], // [128, H*S] BF16
+    tensor<device bfloat, dextents<int32_t, 2>> O_ten  [[buffer(3)]], // [2560, S] token-major BF16
+    device const float*                         qScale [[buffer(4)]], // [H*S] FP32 (pre-multiplied by scale*log2(e))
+    device const float*                         kScale [[buffer(5)]], // [H*S] FP32
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr int32_t S = 4096;
+    constexpr int32_t BqSG = 16;
+    constexpr int32_t Bk = 64;
+    constexpr float kLazyThresh = 2.0f;
+
+    const int32_t head = int32_t(tgid.y);
+    const int32_t qTokBase = int32_t(tgid.x) * 64 + int32_t(sg) * BqSG;
+    const int32_t qBase = head * S + qTokBase;
+    const int32_t kvHeadBase = head * S;
+
+    threadgroup bfloat tgP[4][BqSG * Bk]; // 8,192 B
+    threadgroup float  tgQScale[4][BqSG]; //   256 B
+    threadgroup float  tgM[4][BqSG];      //   256 B
+    threadgroup float  tgA[4][BqSG];      //   256 B -> 8,960 B (8.75 KiB <= 16 KiB!)
+
+    if (lane < uint(BqSG)) {
+        tgQScale[sg][lane] = qScale[qBase + int32_t(lane)];
+    }
+
+    auto tP_sg = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(&tgP[sg][0], dextents<int32_t, 2>(Bk, BqSG));
+
+    constexpr auto descQK = matmul2d_descriptor(
+        BqSG, Bk, 128,
+        /*transpose_left=*/false, /*transpose_right=*/true,
+        /*relaxed_precision=*/false, matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto descPV = matmul2d_descriptor(
+        BqSG, 128, Bk,
+        /*transpose_left=*/false, /*transpose_right=*/false,
+        /*relaxed_precision=*/false, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<descQK, execution_simdgroup> opQK;
+    matmul2d<descPV, execution_simdgroup> opPV;
+
+    auto tQ      = Q_i8.slice<128, BqSG>(0, qBase);
+    auto kSlice0 = K_i8.slice<128, Bk>(0, kvHeadBase);
+    auto vSlice0 = V_bf.slice<128, Bk>(0, kvHeadBase);
+
+    auto sI32  = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), int32_t>();
+    auto sF    = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto mTile = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto lTile = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto mRun  = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto lRun  = opQK.get_row_reduction_destination_cooperative_tensor<decltype(tQ), decltype(kSlice0), float>();
+    auto oAcc  = opPV.get_destination_cooperative_tensor<decltype(tP_sg), decltype(vSlice0), float>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
+        if (oAcc.is_valid_element(i)) {
+            oAcc[i] = 0.0f;
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < mRun.get_capacity(); ++i) {
+        if (mRun.is_valid_element(i)) {
+            mRun[i] = -INFINITY;
+            lRun[i] = 0.0f;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int32_t kStart = 0; kStart < S; kStart += Bk) {
+        auto kSlice = K_i8.slice<128, Bk>(0, kvHeadBase + kStart);
+        auto vSlice = V_bf.slice<128, Bk>(0, kvHeadBase + kStart);
+
+        opQK.run(tQ, kSlice, sI32);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < sI32.get_capacity(); ++i) {
+            if (sI32.is_valid_element(i)) {
+                auto idx = sI32.get_multidimensional_index(i);
+                sF[i] = float(sI32[i]) * tgQScale[sg][uint32_t(idx[1])] * kScale[kvHeadBase + kStart + int32_t(idx[0])];
+            }
+        }
+        reduce_rows(sF, mTile, reduction_operation::max, reduction_operation_identity<float>::max_identity);
+
+        bool anyRescale = false;
+        #pragma clang loop unroll(full)
+        for (uint16_t j = 0; j < mTile.get_capacity(); ++j) {
+            if (mTile.is_valid_element(j)) {
+                // AGENTS.md §4 #3: reduce_rows destination is RANK-1 (midx[0], NEVER midx[1]!)
+                const uint32_t r = uint32_t(mTile.get_multidimensional_index(j)[0]);
+                const float mOld = mRun[j];
+                const float rmax = mTile[j];
+                float mUse = mOld;
+                float alpha = 1.0f;
+                if (kStart == 0 || rmax > mOld + kLazyThresh) {
+                    mUse = max(mOld, rmax);
+                    alpha = (kStart == 0) ? 0.0f : exp2(mOld - mUse);
+                    if (kStart > 0) {
+                        anyRescale = true;
+                    }
+                }
+                mRun[j] = mUse;
+                tgM[sg][r] = mUse;
+                tgA[sg][r] = alpha;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_any(anyRescale)) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
+                if (oAcc.is_valid_element(i)) {
+                    oAcc[i] *= tgA[sg][oAcc.get_multidimensional_index(i)[1]];
+                }
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < sF.get_capacity(); ++i) {
+            if (sF.is_valid_element(i)) {
+                auto idx = sF.get_multidimensional_index(i);
+                const uint32_t ln = uint32_t(idx[0]);
+                const uint32_t lm = uint32_t(idx[1]);
+                const float p = exp2(sF[i] - tgM[sg][lm]);
+                sF[i] = p;
+                tgP[sg][lm * 64u + ln] = bfloat(p);
+            }
+        }
+        reduce_rows(sF, lTile, reduction_operation::sum, reduction_operation_identity<float>::sum_identity);
+        #pragma clang loop unroll(full)
+        for (uint16_t j = 0; j < lTile.get_capacity(); ++j) {
+            if (lTile.is_valid_element(j)) {
+                const uint32_t r = uint32_t(lTile.get_multidimensional_index(j)[0]);
+                lRun[j] = lRun[j] * tgA[sg][r] + lTile[j];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        opPV.run(tP_sg, vSlice, oAcc);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t j = 0; j < lRun.get_capacity(); ++j) {
+        if (lRun.is_valid_element(j)) {
+            tgA[sg][uint32_t(lRun.get_multidimensional_index(j)[0])] = 1.0f / max(lRun[j], 1e-20f);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tO  = O_ten.slice<128, BqSG>(head * 128, qTokBase);
+    auto oBf = opPV.get_destination_cooperative_tensor<decltype(tP_sg), decltype(vSlice0), bfloat>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
+        if (oAcc.is_valid_element(i)) {
+            oBf[i] = bfloat(oAcc[i] * tgA[sg][oAcc.get_multidimensional_index(i)[1]]);
         }
     }
     oBf.store(tO);
