@@ -792,6 +792,35 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLBuffer> vaeBufGNPartials_260 = nil;    // [260 .. 264 MiB) (Enc CB0 rgb_to_conv_in3, 512M & 768M)
     id<MTLBuffer> vaeBufGNPartials_768_292 = nil;// [292 .. 296 MiB) (768M up3.res0.conv2)
     id<MTLBuffer> vaeBufGNPartials_768_548 = nil;// [548 .. 552 MiB) (768M down0 & up3.res1..2)
+
+    // === Phase 3 VAE fields ===
+    // V5 (Studio-only tierId != 3): On-init per-output-channel symmetric INT8 VAE Conv3x3 (asymmetric 255-level SiLU)
+    // + Studio-only per-token INT8 Q@K^T Mid-Block FlashAttention (lossless BF16 P@V, 0 extra heap bytes!)
+    struct VaeInt8WeightEntry {
+        id<MTLTensor> weightTensorI8 = nil;
+        uint64_t chScaleOffset = 0; // byte offset in vaeBufInt8Scales ([chScale, wSumAll, wTapSum[9]])
+    };
+    id<MTLBuffer> vaeBufInt8Weights = nil;        // Shared buffer holding quantized INT8 Conv3x3 weights
+    id<MTLBuffer> vaeBufInt8Scales = nil;         // Shared buffer holding FP32 per-channel scales & tap sums
+    id<MTLBuffer> vaeBufActScales = nil;          // Private 2 KiB aux buffer: 3x maxOut32 (768B) + 2x actScaleOff (512B)
+    id<MTLBuffer> vaeMidQI8 = nil;                // [16 .. 24 MiB) (8 MiB: aliases dead vaeMidNorm after QKV linear)
+    id<MTLBuffer> vaeMidKI8 = nil;                // [24 .. 32 MiB) (8 MiB: aliases dead vaeMidNorm after QKV linear)
+    id<MTLBuffer> vaeMidQKScales = nil;           // [65 .. 66 MiB) (128 KiB used: Q_scale[16384] + K_scale[16384])
+    std::unordered_map<uint64_t, VaeInt8WeightEntry> vaeConvI8Map; // Keyed by VaeConv3x3Binding::weightOffset
+
+    // V5 PSOs: Asymmetric INT8 Conv3x3 [epilogueMode][emitGN], 32-TG quant, and INT8-QK Mid-Block FlashAttention
+    id<MTLComputePipelineState> psoVaeConvI8S1_128_ep[2][2] = {};
+    id<MTLComputePipelineState> psoVaeConvI8S1_256_ep[2][2] = {};
+    id<MTLComputePipelineState> psoVaeConvI8S1_512_ep[3][2] = {};
+    id<MTLComputePipelineState> psoVaeConvI8S1_512x34_ep[3][2] = {};
+    id<MTLComputePipelineState> psoVaeConvI8S1_1024x66_ep[2][2] = {};
+    id<MTLComputePipelineState> psoVaeConvI8S1_1024x34_ep[2][2] = {};
+    id<MTLComputePipelineState> psoVaeGNSiLUAbsMax32 = nil;
+    id<MTLComputePipelineState> psoVaeGNApplyQuantI8 = nil;
+    id<MTLComputePipelineState> psoVaeDequant64GNSiLUAbsMax32 = nil;
+    id<MTLComputePipelineState> psoVaeDequant64GNApplyQuantI8 = nil;
+    id<MTLComputePipelineState> psoVaeQuantQK512I8 = nil;
+    id<MTLComputePipelineState> psoVaeMidFlashAttnI8QK8SG = nil;
 };
 
 namespace upcello {
