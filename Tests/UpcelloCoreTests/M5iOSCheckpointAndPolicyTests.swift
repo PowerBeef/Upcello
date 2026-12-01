@@ -226,6 +226,63 @@ struct M5iOSCheckpointAndPolicyTests {
         #expect(StorageProtectionPolicy.isExcludedFromBackup(at: UpcelloWidgetStatusSnapshot.statusFileURL(root: widgetDir)))
     }
 
+    @Test("UpcelloShareInboxStore.pruneOldFiles preserves >24h payloads referenced by pending manifests and prunes unreferenced orphans")
+    func shareInboxPrunePreservesPendingManifestPayloads() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("upcello-share-prune-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let inboxDir = tmpRoot.appendingPathComponent("Inbox", isDirectory: true)
+        try fm.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+
+        let stagedFile = inboxDir.appendingPathComponent("share_old_photo.png")
+        let orphanOldFile = inboxDir.appendingPathComponent("orphan_old_photo.png")
+        let orphanRecentFile = inboxDir.appendingPathComponent("orphan_recent_photo.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: stagedFile)
+        try Data([0x01, 0x02, 0x03, 0x04]).write(to: orphanOldFile)
+        try Data([0x05, 0x06, 0x07, 0x08]).write(to: orphanRecentFile)
+
+        // Backdate both the manifest-referenced photo and the orphan photo to 48 hours ago.
+        let fortyEightHoursAgo = Date().addingTimeInterval(-48.0 * 3600.0)
+        try fm.setAttributes([.modificationDate: fortyEightHoursAgo], ofItemAtPath: stagedFile.path)
+        try fm.setAttributes([.modificationDate: fortyEightHoursAgo], ofItemAtPath: orphanOldFile.path)
+
+        let batch = UpcelloShareInboxBatch(items: [
+            UpcelloShareInboxItem(
+                originalFilename: "old_vacation.png",
+                relativeFilePath: stagedFile.lastPathComponent,
+                pixelWidth: 384,
+                pixelHeight: 256,
+                byteCount: 4
+            ),
+        ])
+        try UpcelloShareInboxStore.saveBatch(batch, root: inboxDir)
+        let manifestURL = UpcelloShareInboxStore.manifestURL(for: batch.id, root: inboxDir)
+
+        // Prune before consumption: manifest-referenced 48h-old payload must survive, while
+        // unreferenced 48h-old orphan is removed and recent orphan survives.
+        UpcelloShareInboxStore.pruneOldFiles(olderThanHours: 24, root: inboxDir)
+        #expect(fm.fileExists(atPath: manifestURL.path))
+        #expect(fm.fileExists(atPath: stagedFile.path))
+        #expect(!fm.fileExists(atPath: orphanOldFile.path))
+        #expect(fm.fileExists(atPath: orphanRecentFile.path))
+
+        // Consume pending batch, then prune immediately (matching IOSStudioStore.bootstrap() order):
+        // consumed file's mtime is refreshed on consume so async image loading keeps the file alive.
+        let consumed = UpcelloShareInboxStore.consumeAllPendingBatches(root: inboxDir)
+        #expect(consumed.map(\.lastPathComponent) == [stagedFile.lastPathComponent])
+        #expect(!fm.fileExists(atPath: manifestURL.path))
+
+        UpcelloShareInboxStore.pruneOldFiles(olderThanHours: 24, root: inboxDir)
+        #expect(fm.fileExists(atPath: stagedFile.path))
+
+        // Once the consumed file ages past 24h with no pending manifest, prune removes it cleanly.
+        try fm.setAttributes([.modificationDate: fortyEightHoursAgo], ofItemAtPath: stagedFile.path)
+        UpcelloShareInboxStore.pruneOldFiles(olderThanHours: 24, root: inboxDir)
+        #expect(!fm.fileExists(atPath: stagedFile.path))
+    }
+
     // MARK: - 4. Live Apple10+ Metal 4.1 Multi-Tile Bit-Exact Checkpoint Pause & Resume Proof
 
     @Test("Live Metal 4.1 512 MiB strip-tiled multi-tile checkpoint pause -> disk reload -> resume is bit-exact (0.000000 diff)")

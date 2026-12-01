@@ -375,7 +375,6 @@ final class IOSStudioStore {
         _ = try? await ModelStore.shared.ensureProtectedDirectory()
         _ = try? UpcelloTileCheckpointStore.shared.ensureProtectedDirectory()
         UpcelloTileCheckpointStore.shared.pruneStaleCheckpoints(olderThanDays: 7)
-        UpcelloShareInboxStore.pruneOldFiles(olderThanHours: 24)
 
         await refreshModels()
         await UpcelloInferenceEngine.shared.setProfilingEnabled(enableDetailedTelemetry)
@@ -383,6 +382,7 @@ final class IOSStudioStore {
         refreshCheckpoints()
         await refreshHistory()
         consumePendingShareInbox()
+        UpcelloShareInboxStore.pruneOldFiles(olderThanHours: 24)
         publishWidgetSnapshot()
 
         let dismissed = UserDefaults.standard.bool(forKey: PrefKeys.onboardingDismissed)

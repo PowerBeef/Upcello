@@ -738,6 +738,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             try FileManager.default.removeItem(at: destURL)
         }
         try FileManager.default.copyItem(at: sampleURL, to: destURL)
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destURL.path)
         _ = try? StorageProtectionPolicy.excludeFromBackup(at: destURL)
 
         let attrs = try FileManager.default.attributesOfItem(atPath: destURL.path)

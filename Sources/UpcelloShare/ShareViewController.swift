@@ -228,6 +228,7 @@ private struct ShareExtensionRootView: View {
                 let destURL = inboxDir.appendingPathComponent(relName, isDirectory: false)
                 do {
                     try FileManager.default.copyItem(at: tempURL, to: destURL)
+                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destURL.path)
                     _ = try? StorageProtectionPolicy.excludeFromBackup(at: destURL)
                     let dims = UpcelloImageIO.probeDimensions(url: destURL) ?? PixelSize(width: 0, height: 0)
                     let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path)

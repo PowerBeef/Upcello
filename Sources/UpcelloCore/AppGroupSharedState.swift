@@ -111,17 +111,26 @@ public enum UpcelloShareInboxStore {
         _ = try? StorageProtectionPolicy.excludeFromBackup(at: url)
     }
 
+    private static func normalizedPath(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     public static func consumeBatch(id: UUID, root: URL = UpcelloAppGroup.shareInboxDirectory()) -> [URL] {
+        let fm = FileManager.default
         let url = manifestURL(for: id, root: root)
         guard let data = try? Data(contentsOf: url) else { return [] }
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
         guard let batch = try? dec.decode(UpcelloShareInboxBatch.self, from: data) else { return [] }
-        try? FileManager.default.removeItem(at: url)
-        return batch.items.compactMap { item in
+        let now = Date()
+        let resolvedURLs: [URL] = batch.items.compactMap { item in
             let resolved = root.appendingPathComponent(item.relativeFilePath, isDirectory: false)
-            return FileManager.default.fileExists(atPath: resolved.path) ? resolved : nil
+            guard fm.fileExists(atPath: resolved.path) else { return nil }
+            try? fm.setAttributes([.modificationDate: now], ofItemAtPath: resolved.path)
+            return resolved
         }
+        try? fm.removeItem(at: url)
+        return resolvedURLs
     }
 
     public static func consumeAllPendingBatches(root: URL = UpcelloAppGroup.shareInboxDirectory()) -> [URL] {
@@ -134,19 +143,21 @@ public enum UpcelloShareInboxStore {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
+        let now = Date()
         var urls: [URL] = []
         for bf in batchFiles {
             guard let data = try? Data(contentsOf: bf),
                   let batch = try? dec.decode(UpcelloShareInboxBatch.self, from: data) else {
                 continue
             }
-            try? fm.removeItem(at: bf)
             for item in batch.items {
                 let resolved = root.appendingPathComponent(item.relativeFilePath, isDirectory: false)
                 if fm.fileExists(atPath: resolved.path) {
+                    try? fm.setAttributes([.modificationDate: now], ofItemAtPath: resolved.path)
                     urls.append(resolved)
                 }
             }
+            try? fm.removeItem(at: bf)
         }
         return urls
     }
@@ -157,7 +168,27 @@ public enum UpcelloShareInboxStore {
             return
         }
         let cutoff = Date().addingTimeInterval(-Double(max(1, hours)) * 3600.0)
+
+        // Parse any pending `batch-*.json` manifests first so staged payloads referenced by an
+        // unconsumed manifest are never deleted even if their original filesystem mtime is > 24h old.
+        var protectedPaths: Set<String> = []
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        for url in items where url.lastPathComponent.hasPrefix("batch-") && url.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let batch = try? dec.decode(UpcelloShareInboxBatch.self, from: data) else {
+                continue
+            }
+            for item in batch.items {
+                let referenced = root.appendingPathComponent(item.relativeFilePath, isDirectory: false)
+                protectedPaths.insert(normalizedPath(referenced))
+            }
+        }
+
         for url in items {
+            if protectedPaths.contains(normalizedPath(url)) {
+                continue
+            }
             if let mod = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
                mod < cutoff {
                 try? fm.removeItem(at: url)
