@@ -189,9 +189,12 @@ private struct ShareExtensionRootView: View {
         var firstThumb: CGImage?
 
         for provider in providers.prefix(10) {
-            if let staged = await Self.streamProviderToInbox(provider: provider, inboxDir: inboxDir) {
+            if let staged = await ShareAttachmentStager.streamProviderToInbox(provider: provider, inboxDir: inboxDir) {
                 if firstThumb == nil {
-                    firstThumb = Self.makeTinyPreviewThumbnail(at: inboxDir.appendingPathComponent(staged.relativeFilePath))
+                    let thumbURL = inboxDir.appendingPathComponent(staged.relativeFilePath)
+                    firstThumb = await Task.detached(priority: .userInitiated) {
+                        ShareAttachmentStager.makeTinyPreviewThumbnail(at: thumbURL)
+                    }.value
                 }
                 collected.append(staged)
             }
@@ -214,9 +217,13 @@ private struct ShareExtensionRootView: View {
             isStaging = false
         }
     }
+}
 
+/// Non-isolated Share Extension attachment stager so `NSItemProvider.loadFileRepresentation`
+/// callbacks and ImageIO thumbnail decoding never inherit `@MainActor` isolation under Swift 6.
+private enum ShareAttachmentStager {
     /// Streams image bytes straight to disk via `loadFileRepresentation` without loading decoded bitmaps into RAM.
-    private static func streamProviderToInbox(provider: NSItemProvider, inboxDir: URL) async -> UpcelloShareInboxItem? {
+    static func streamProviderToInbox(provider: NSItemProvider, inboxDir: URL) async -> UpcelloShareInboxItem? {
         await withCheckedContinuation { continuation in
             _ = provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { tempURL, _ in
                 guard let tempURL else {
@@ -249,7 +256,7 @@ private struct ShareExtensionRootView: View {
     }
 
     /// Bounded <= 320 px thumbnail via ImageIO (uses < 1 MiB RAM vs full-resolution decode).
-    private static func makeTinyPreviewThumbnail(at url: URL) -> CGImage? {
+    static func makeTinyPreviewThumbnail(at url: URL) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

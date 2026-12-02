@@ -326,7 +326,7 @@ struct IOSRootView: View {
             Button("") { store.viewport.resetView() }
                 .keyboardShortcut("0", modifiers: [.command])
             Button("") {
-                if store.lastInMemoryResult != nil {
+                if store.hasExportableResult {
                     store.showExportSheet = true
                 }
             }
@@ -378,7 +378,7 @@ struct IOSRootView: View {
                 } label: {
                     Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
                 }
-                if store.lastInMemoryResult != nil {
+                if store.hasExportableResult {
                     Divider()
                     Button {
                         store.showExportSheet = true

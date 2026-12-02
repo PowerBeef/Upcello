@@ -239,30 +239,61 @@ struct IOSHistoryView: View {
                 .accessibilityIdentifier("ios_history_emptyState")
             } else {
                 List {
-                    ForEach(store.filteredHistory) { entry in
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(entry.inputFilename)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(UpcelloTheme.Text.primary)
-                                    .lineLimit(1)
-                                Text("\(String(entry.inputWidth))×\(String(entry.inputHeight)) → \(String(entry.outputWidth))×\(String(entry.outputHeight)) · ×\(entry.scale) · C\(entry.creativity)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(UpcelloTheme.Brand.prism)
-                                Text("\((entry.totalGpuMilliseconds / 1000.0).formatted(.number.precision(.fractionLength(1)))) s GPU · \(entry.totalTiles) tiles · \(entry.createdAt.formatted(date: .abbreviated, time: .shortened))")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(UpcelloTheme.Text.tertiary)
+                    ForEach(Array(store.filteredHistory.enumerated()), id: \.element.id) { index, entry in
+                        let hasSavedOutput = !entry.outputPath.isEmpty && FileManager.default.fileExists(atPath: entry.outputPath)
+                        let hasSavedInput = !entry.inputPath.isEmpty && FileManager.default.fileExists(atPath: entry.inputPath)
+                        Button {
+                            store.openHistoryEntry(entry)
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(entry.inputFilename)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(UpcelloTheme.Text.primary)
+                                        .lineLimit(1)
+                                    Text("\(String(entry.inputWidth))×\(String(entry.inputHeight)) → \(String(entry.outputWidth))×\(String(entry.outputHeight)) · ×\(entry.scale) · C\(entry.creativity)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(UpcelloTheme.Brand.prism)
+                                    Text("\((entry.totalGpuMilliseconds / 1000.0).formatted(.number.precision(.fractionLength(1)))) s GPU · \(entry.totalTiles) tiles · \(entry.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(UpcelloTheme.Text.tertiary)
+                                }
+                                Spacer(minLength: 8)
+                                HStack(spacing: 6) {
+                                    if entry.preservedGainMap {
+                                        Text("HDR")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(UpcelloTheme.Brand.gold)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(UpcelloTheme.Brand.gold.opacity(0.15), in: Capsule())
+                                    }
+                                    if hasSavedOutput {
+                                        Text(entry.format.uppercased())
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(UpcelloTheme.Text.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(UpcelloTheme.Surface.card, in: Capsule())
+                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(
+                                            (hasSavedOutput || hasSavedInput)
+                                                ? UpcelloTheme.Text.secondary
+                                                : UpcelloTheme.Text.tertiary.opacity(0.5)
+                                        )
+                                }
                             }
-                            Spacer()
-                            if entry.preservedGainMap {
-                                Text("HDR")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(UpcelloTheme.Brand.gold)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(UpcelloTheme.Brand.gold.opacity(0.15), in: Capsule())
-                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .disabled(store.isProcessing)
+                        .accessibilityLabel(
+                            "Open \(entry.inputFilename), \(entry.inputWidth)×\(entry.inputHeight) → \(entry.outputWidth)×\(entry.outputHeight), \(entry.scale)x"
+                        )
+                        .accessibilityIdentifier("ios_history_row_\(index)")
                         .listRowBackground(UpcelloTheme.Surface.stage)
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button(role: .destructive) {

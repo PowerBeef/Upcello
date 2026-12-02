@@ -128,6 +128,7 @@ final class IOSStudioStore {
     var resultCGImage: CGImage?
     var lastInMemoryResult: UpcelloImagePipeline.InMemoryResult?
     var stagedExportURL: URL?
+    var openedHistoryEntry: UpscaleHistoryEntrySnapshot?
     var isSourceRAW = false
     var isLoadingImage = false
     var isExporting = false
@@ -225,6 +226,8 @@ final class IOSStudioStore {
     private var isRestoringPrefs = false
     private var activeTask: Task<Void, Never>?
     private var downloadTask: Task<Void, Never>?
+    private var backgroundExportTask: Task<URL?, Never>?
+    private var lastRecordedHistoryEntryID: UUID?
     private var historyStore: UpcelloHistoryStore?
     private var thermalObserver: NSObjectProtocol?
     private var memoryWarningObserver: NSObjectProtocol?
@@ -283,15 +286,24 @@ final class IOSStudioStore {
     func handleMemoryWarning() async {
         guard !isProcessing, !isRunningBatch else { return }
         // Reclaim idle cached output/preview buffers and unload the idle Metal engine under Jetsam pressure.
+        backgroundExportTask?.cancel()
+        backgroundExportTask = nil
         resultCGImage = nil
         lastInMemoryResult = nil
         if !isExporting {
             stagedExportURL = nil
+            openedHistoryEntry = nil
         }
         await UpcelloInferenceEngine.shared.unloadModel()
     }
 
     // MARK: - Computed Properties
+
+    var hasExportableResult: Bool {
+        if lastInMemoryResult != nil { return true }
+        if let url = stagedExportURL, FileManager.default.fileExists(atPath: url.path) { return true }
+        return false
+    }
 
     var currentPlan: TileGridPlan? {
         guard let decoded = decodedImage else { return nil }
@@ -576,6 +588,8 @@ final class IOSStudioStore {
 
     func closeCurrentDocument() {
         guard !isProcessing else { return }
+        backgroundExportTask?.cancel()
+        backgroundExportTask = nil
         sourceURL = nil
         sourceFilename = ""
         decodedImage = nil
@@ -583,6 +597,8 @@ final class IOSStudioStore {
         resultCGImage = nil
         lastInMemoryResult = nil
         stagedExportURL = nil
+        openedHistoryEntry = nil
+        lastRecordedHistoryEntryID = nil
         isSourceRAW = false
         savedToPhotosBanner = false
         statusBanner = nil
@@ -590,14 +606,18 @@ final class IOSStudioStore {
         viewport.resetView()
     }
 
-    func loadImage(from url: URL, displayNameOverride: String? = nil) {
+    func loadImage(from url: URL, displayNameOverride: String? = nil, completionBanner: String? = nil) {
         guard !isProcessing else { return }
+        backgroundExportTask?.cancel()
+        backgroundExportTask = nil
         isLoadingImage = true
         errorMessage = nil
         statusBanner = nil
         resultCGImage = nil
         lastInMemoryResult = nil
         stagedExportURL = nil
+        openedHistoryEntry = nil
+        lastRecordedHistoryEntryID = nil
         savedToPhotosBanner = false
         viewport.resetView()
 
@@ -624,6 +644,9 @@ final class IOSStudioStore {
                     self.isSourceRAW = rawExt
                     self.isLoadingImage = false
                     self.isControlDeckExpanded = true
+                    if let completionBanner {
+                        self.statusBanner = completionBanner
+                    }
                 }
             } catch {
                 await MainActor.run { [weak self] in
@@ -644,12 +667,16 @@ final class IOSStudioStore {
             showOnboardingSheet = true
             return
         }
+        backgroundExportTask?.cancel()
+        backgroundExportTask = nil
         errorMessage = nil
         statusBanner = nil
         // Release any previous 4K/8K in-memory result before allocating a new preview buffer.
         lastInMemoryResult = nil
         resultCGImage = nil
         stagedExportURL = nil
+        openedHistoryEntry = nil
+        lastRecordedHistoryEntryID = nil
         savedToPhotosBanner = false
         isProcessing = true
         completedTiles = 0
@@ -725,12 +752,16 @@ final class IOSStudioStore {
             scale: chosenScale.rawValue
         )
 
+        backgroundExportTask?.cancel()
+        backgroundExportTask = nil
         errorMessage = nil
         statusBanner = nil
         // Release any previous 4K/8K in-memory RGB buffer and display CGImage before allocating the next output.
         lastInMemoryResult = nil
         resultCGImage = nil
         stagedExportURL = nil
+        openedHistoryEntry = nil
+        lastRecordedHistoryEntryID = nil
         savedToPhotosBanner = false
         isProcessing = true
         completedTiles = manifest?.completedTiles ?? 0
@@ -831,9 +862,74 @@ final class IOSStudioStore {
                 await self.engineStore.refreshLastKernelProfile()
                 IOSHaptics.success()
 
+                let recordedID: UUID?
                 if let hist = self.historyStore {
-                    _ = try? await hist.record(from: res.summary, modelTierID: tierID, strippedGPS: policy.stripGPS)
+                    recordedID = try? await hist.record(from: res.summary, modelTierID: tierID, strippedGPS: policy.stripGPS)
+                    self.lastRecordedHistoryEntryID = recordedID
                     await self.refreshHistory()
+                } else {
+                    recordedID = nil
+                }
+
+                // Persist the upscaled output in the background to backup-excluded `Exports/` so both
+                // History tap-to-open and Export/Save-to-Photos work instantaneously without re-encoding.
+                let effectiveBits = (fmt == .png || fmt == .tiff) ? bits : 8
+                let exportStem = (displayName as NSString).deletingPathExtension
+                let sourceMeta = decoded.metadata
+                let histRef = self.historyStore
+                self.backgroundExportTask?.cancel()
+                self.backgroundExportTask = Task.detached(priority: .userInitiated) { [weak storeRef = self] in
+                    guard !Task.isCancelled else { return nil }
+                    let outURL = IOSStudioStore.uniqueExportFileURL(
+                        stem: exportStem,
+                        scale: chosenScale.rawValue,
+                        isPreviewCrop: false,
+                        format: fmt
+                    )
+                    do {
+                        try UpcelloImageIO.encode(
+                            rgbHWC: res.rgbHWC,
+                            width: res.width,
+                            height: res.height,
+                            alphaPlane: res.alphaPlane,
+                            metadata: sourceMeta,
+                            to: outURL,
+                            format: fmt,
+                            bitDepth: effectiveBits,
+                            upscaledGainMap: res.gainMap,
+                            metadataPolicy: policy
+                        )
+                        _ = try? StorageProtectionPolicy.excludeFromBackup(at: outURL)
+                        if let recordedID, let histRef {
+                            try? await histRef.updateOutputPath(
+                                id: recordedID,
+                                outputPath: outURL.path,
+                                format: fmt.rawValue,
+                                bitDepth: effectiveBits
+                            )
+                        }
+                        await MainActor.run {
+                            guard let storeRef else { return }
+                            let currentBits = (storeRef.exportFormat == .png || storeRef.exportFormat == .tiff)
+                                ? storeRef.exportBitDepth
+                                : 8
+                            if storeRef.lastRecordedHistoryEntryID == recordedID,
+                               storeRef.stagedExportURL == nil,
+                               storeRef.exportFormat == fmt,
+                               currentBits == effectiveBits,
+                               storeRef.stripGPS == policy.stripGPS,
+                               storeRef.includeIPTCDigitalSourceType == policy.includeIPTCDigitalSourceType {
+                                storeRef.stagedExportURL = outURL
+                            }
+                        }
+                        if let storeRef {
+                            await storeRef.refreshHistory()
+                        }
+                        return outURL
+                    } catch {
+                        try? FileManager.default.removeItem(at: outURL)
+                        return nil
+                    }
                 }
             } catch UpcelloImageIOError.thermalPaused(_, let done, let total) {
                 self.statusBanner = "Paused to cool down (\(done) of \(total) tiles saved). Tap Resume once cooled."
@@ -914,22 +1010,29 @@ final class IOSStudioStore {
         if let existing = stagedExportURL, FileManager.default.fileExists(atPath: existing.path) {
             return existing
         }
+        if let bgTask = backgroundExportTask {
+            isExporting = true
+            _ = await bgTask.value
+            isExporting = false
+            if let existing = stagedExportURL, FileManager.default.fileExists(atPath: existing.path) {
+                return existing
+            }
+        }
         guard let result = lastInMemoryResult, let decoded = decodedImage else { return nil }
         isExporting = true
         defer { isExporting = false }
-
-        let dir = UpcelloAppGroup.exportsStagingDirectory()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        _ = try? StorageProtectionPolicy.excludeFromBackup(at: dir)
-
-        let stem = ((sourceFilename.isEmpty ? "Upcello" : sourceFilename) as NSString).deletingPathExtension
-        let suffix = result.isPreviewCrop ? "preview_\(scale.rawValue)x" : "\(scale.rawValue)x"
-        let outURL = dir.appendingPathComponent("\(stem)_\(suffix).\(exportFormat.rawValue)")
 
         let fmt = exportFormat
         let bits = (fmt == .png || fmt == .tiff) ? exportBitDepth : 8
         let policy = metadataExportPolicy
         let sourceMeta = decoded.metadata
+        let stem = ((sourceFilename.isEmpty ? "Upcello" : sourceFilename) as NSString).deletingPathExtension
+        let outURL = Self.uniqueExportFileURL(
+            stem: stem,
+            scale: result.summary.scale,
+            isPreviewCrop: result.isPreviewCrop,
+            format: fmt
+        )
 
         do {
             try await Task.detached(priority: .userInitiated) {
@@ -948,6 +1051,15 @@ final class IOSStudioStore {
             }.value
             _ = try? StorageProtectionPolicy.excludeFromBackup(at: outURL)
             stagedExportURL = outURL
+            if !result.isPreviewCrop, let entryID = lastRecordedHistoryEntryID, let hist = historyStore {
+                try? await hist.updateOutputPath(
+                    id: entryID,
+                    outputPath: outURL.path,
+                    format: fmt.rawValue,
+                    bitDepth: bits
+                )
+                await refreshHistory()
+            }
             return outURL
         } catch {
             errorMessage = error.localizedDescription
@@ -957,8 +1069,32 @@ final class IOSStudioStore {
     }
 
     func invalidateStagedExport() {
-        stagedExportURL = nil
+        backgroundExportTask?.cancel()
+        backgroundExportTask = nil
+        // Preserve stagedExportURL when viewing a reopened History entry that has no in-memory pixels to re-encode.
+        if lastInMemoryResult != nil {
+            stagedExportURL = nil
+        }
         savedToPhotosBanner = false
+    }
+
+    /// Saves an already-encoded file to Apple Photos outside `@MainActor` isolation.
+    /// PhotoKit invokes `performChanges`'s non-`@Sendable` change block on a private background
+    /// serial queue; running inside `Task.detached` with an explicitly `@Sendable` change block
+    /// prevents Swift 6 from emitting a main-executor assertion (`_dispatch_assert_queue_fail`).
+    nonisolated static func saveFileToPhotoLibrary(_ fileURL: URL) async throws {
+        let url = fileURL
+        let filename = fileURL.lastPathComponent
+        try await Task.detached(priority: .userInitiated) {
+            let changeBlock: @Sendable () -> Void = {
+                let req = PHAssetCreationRequest.forAsset()
+                let opts = PHAssetResourceCreationOptions()
+                opts.originalFilename = filename
+                opts.shouldMoveFile = false
+                req.addResource(with: .photo, fileURL: url, options: opts)
+            }
+            try await PHPhotoLibrary.shared().performChanges(changeBlock)
+        }.value
     }
 
     /// Saves the encoded file directly to Apple Photos using `.addOnly` authorization (preserving
@@ -972,12 +1108,7 @@ final class IOSStudioStore {
             return
         }
         do {
-            try await PHPhotoLibrary.shared().performChanges {
-                let req = PHAssetCreationRequest.forAsset()
-                let opts = PHAssetResourceCreationOptions()
-                opts.originalFilename = fileURL.lastPathComponent
-                req.addResource(with: .photo, fileURL: fileURL, options: opts)
-            }
+            try await Self.saveFileToPhotoLibrary(fileURL)
             savedToPhotosBanner = true
             statusBanner = "Saved \(fileURL.lastPathComponent) to Photos."
             IOSHaptics.success()
@@ -1020,9 +1151,13 @@ final class IOSStudioStore {
         guard !pendingItems.isEmpty else { return }
 
         // Release any stale Studio 4K/8K output buffers before allocating batch inference buffers.
+        backgroundExportTask?.cancel()
+        backgroundExportTask = nil
         lastInMemoryResult = nil
         resultCGImage = nil
         stagedExportURL = nil
+        openedHistoryEntry = nil
+        lastRecordedHistoryEntryID = nil
 
         isRunningBatch = true
         isProcessing = true
@@ -1100,7 +1235,12 @@ final class IOSStudioStore {
 
                             let estimatedTiles = estimatedTilesPerItem[itemIndex]
                             let stem = (item.filename as NSString).deletingPathExtension
-                            let outURL = exportDir.appendingPathComponent("\(stem)_\(chosenScale.rawValue)x.\(fmt.rawValue)")
+                            let outURL = IOSStudioStore.uniqueExportFileURL(
+                                stem: stem,
+                                scale: chosenScale.rawValue,
+                                isPreviewCrop: false,
+                                format: fmt
+                            )
                             await MainActor.run {
                                 guard let storeRef else { return }
                                 if let idx = storeRef.batchItems.firstIndex(where: { $0.id == item.id }) {
@@ -1369,9 +1509,155 @@ final class IOSStudioStore {
         statusBanner = "Cleared \(str) of Metal 4 shader caches."
     }
 
+    func openHistoryEntry(_ entry: UpscaleHistoryEntrySnapshot) {
+        guard !isProcessing else {
+            statusBanner = "Finish or pause the active upscale before opening a History item."
+            return
+        }
+
+        selectedDestination = .studio
+        isDrawerOpen = false
+        if let s = UpscaleFactor(rawValue: entry.scale) {
+            scale = s
+        }
+        if let c = CreativityLevel(rawValue: entry.creativity) {
+            creativity = c
+        }
+        if ModelCatalog.entry(id: entry.modelTierID) != nil {
+            selectedTierID = entry.modelTierID
+        }
+
+        let fm = FileManager.default
+        let outURL: URL? = entry.outputPath.isEmpty ? nil : URL(fileURLWithPath: entry.outputPath)
+        let inURL: URL? = entry.inputPath.isEmpty ? nil : URL(fileURLWithPath: entry.inputPath)
+        let hasOutput = outURL.map { fm.fileExists(atPath: $0.path) } ?? false
+        let hasInput = inURL.map { fm.fileExists(atPath: $0.path) } ?? false
+
+        if hasOutput, let outURL {
+            backgroundExportTask?.cancel()
+            backgroundExportTask = nil
+            isLoadingImage = true
+            errorMessage = nil
+            statusBanner = nil
+            savedToPhotosBanner = false
+            lastInMemoryResult = nil
+            decodedImage = nil
+            viewport.resetView()
+
+            let inputToDecode: URL? = hasInput ? inURL : nil
+            let rawExt = inputToDecode.map {
+                UpcelloImageIO.supportedRAWExtensions.contains($0.pathExtension.lowercased())
+            } ?? false
+
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let afterCG = IOSStudioStore.decodeLightweightDisplayCGImage(at: outURL, maxPixelSize: 4096)
+                let beforeCG = inputToDecode.flatMap {
+                    IOSStudioStore.decodeLightweightDisplayCGImage(at: $0, maxPixelSize: 4096)
+                }
+                await MainActor.run {
+                    guard let self else { return }
+                    guard let afterCG else {
+                        self.isLoadingImage = false
+                        self.errorMessage = "Could not open saved image for \(entry.inputFilename)."
+                        IOSHaptics.error()
+                        return
+                    }
+                    self.sourceURL = (beforeCG != nil) ? inputToDecode : nil
+                    self.sourceFilename = entry.inputFilename
+                    self.decodedImage = nil
+                    self.sourceCGImage = beforeCG ?? afterCG
+                    self.resultCGImage = (beforeCG != nil) ? afterCG : nil
+                    self.lastInMemoryResult = nil
+                    self.stagedExportURL = outURL
+                    self.openedHistoryEntry = entry
+                    self.lastRecordedHistoryEntryID = entry.id
+                    self.isSourceRAW = rawExt
+                    self.completedTiles = entry.totalTiles
+                    self.totalTiles = entry.totalTiles
+                    self.activeTileMs = nil
+                    self.isLoadingImage = false
+                    self.isControlDeckExpanded = true
+                    self.viewport.resetView()
+                    self.statusBanner = "Opened \(entry.inputFilename) from History."
+                    IOSHaptics.selection()
+                }
+            }
+            return
+        }
+
+        if hasInput, let inURL {
+            loadImage(
+                from: inURL,
+                displayNameOverride: entry.inputFilename,
+                completionBanner: "Loaded original \(entry.inputFilename). Tap Upscale to regenerate."
+            )
+            return
+        }
+
+        errorMessage = "Saved image for \(entry.inputFilename) is no longer on this device."
+        statusBanner = nil
+        IOSHaptics.warning()
+    }
+
     func deleteHistoryEntry(_ entry: UpscaleHistoryEntrySnapshot) async {
         try? await historyStore?.delete(id: entry.id)
+        Self.removeManagedExportIfOwned(path: entry.outputPath)
+        if stagedExportURL?.path == entry.outputPath {
+            stagedExportURL = nil
+        }
+        if openedHistoryEntry?.id == entry.id {
+            openedHistoryEntry = nil
+        }
+        if lastRecordedHistoryEntryID == entry.id {
+            lastRecordedHistoryEntryID = nil
+        }
         await refreshHistory()
+    }
+
+    private nonisolated static func uniqueExportFileURL(
+        stem: String,
+        scale: Int,
+        isPreviewCrop: Bool,
+        format: UpcelloImageFormat
+    ) -> URL {
+        let dir = UpcelloAppGroup.exportsStagingDirectory()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        _ = try? StorageProtectionPolicy.excludeFromBackup(at: dir)
+        let cleanStem = stem.isEmpty ? "Upcello" : stem
+        let suffix = isPreviewCrop ? "preview_\(scale)x" : "\(scale)x"
+        let token = String(UUID().uuidString.prefix(8)).lowercased()
+        let ext = (format == .jpeg) ? "jpg" : format.rawValue
+        return dir.appendingPathComponent("\(cleanStem)_\(suffix)_\(token).\(ext)", isDirectory: false)
+    }
+
+    private nonisolated static func removeManagedExportIfOwned(path: String) {
+        guard !path.isEmpty else { return }
+        let exportsRoot = UpcelloAppGroup.exportsStagingDirectory()
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let targetURL = URL(fileURLWithPath: path)
+        let resolvedTarget = targetURL
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let prefix = exportsRoot.hasSuffix("/") ? exportsRoot : exportsRoot + "/"
+        guard resolvedTarget.hasPrefix(prefix) else { return }
+        try? FileManager.default.removeItem(at: targetURL)
+    }
+
+    private nonisolated static func decodeLightweightDisplayCGImage(at url: URL, maxPixelSize: Int = 4096) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            return thumb
+        }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
 
     // MARK: - Widget Snapshot Sync

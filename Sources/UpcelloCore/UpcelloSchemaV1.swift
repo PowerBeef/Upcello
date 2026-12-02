@@ -203,6 +203,18 @@ public actor UpcelloHistoryStore {
         }
     }
 
+    public func updateOutputPath(id: UUID, outputPath: String, format: String, bitDepth: Int) throws {
+        let ctx = ModelContext(container)
+        let pred = #Predicate<UpcelloSchemaV1.UpscaleHistoryRecord> { $0.id == id }
+        var desc = FetchDescriptor<UpcelloSchemaV1.UpscaleHistoryRecord>(predicate: pred)
+        desc.fetchLimit = 1
+        guard let record = try ctx.fetch(desc).first else { return }
+        record.outputPath = outputPath
+        record.format = format
+        record.bitDepth = bitDepth
+        try ctx.save()
+    }
+
     public func delete(id: UUID) throws {
         let ctx = ModelContext(container)
         let pred = #Predicate<UpcelloSchemaV1.UpscaleHistoryRecord> { $0.id == id }

@@ -88,7 +88,7 @@ struct IOSStudioCanvasView: View {
                 completedTiles: store.completedTiles,
                 totalTiles: store.totalTiles,
                 activeTileMs: store.activeTileMs,
-                scaleFactor: store.scale.rawValue
+                scaleFactor: (store.resultCGImage == nil && store.openedHistoryEntry != nil) ? 1 : store.scale.rawValue
             )
             .onContinuousHover { phase in
                 switch phase {
@@ -236,6 +236,20 @@ struct IOSStudioCanvasView: View {
                                 compact: false
                             )
                         }
+                    } else if let history = store.openedHistoryEntry {
+                        HStack(spacing: 8) {
+                            Text("\(String(history.inputWidth))×\(String(history.inputHeight)) → \(String(history.outputWidth))×\(String(history.outputHeight)) · ×\(history.scale) · C\(history.creativity)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(UpcelloTheme.Brand.prism)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text("\(history.format.uppercased()) \(history.bitDepth)-bit")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(UpcelloTheme.Text.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(UpcelloTheme.Surface.card, in: Capsule(style: .continuous))
+                        }
                     }
 
                     actionButtonsRow
@@ -261,7 +275,7 @@ struct IOSStudioCanvasView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("ios_studio_expandDeckButton")
 
-                    if store.lastInMemoryResult != nil && !store.isProcessing {
+                    if store.hasExportableResult && !store.isProcessing {
                         Button {
                             store.showExportSheet = true
                         } label: {
@@ -317,6 +331,31 @@ struct IOSStudioCanvasView: View {
                 }
                 .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Status.guarded, prominence: .subtle))
                 .accessibilityIdentifier("ios_studio_pauseButton")
+            } else if store.decodedImage == nil && store.hasExportableResult {
+                if let srcURL = store.sourceURL {
+                    Button {
+                        store.loadImage(from: srcURL, displayNameOverride: store.sourceFilename)
+                    } label: {
+                        Label("Re-Upscale", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 46)
+                    }
+                    .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.gold, prominence: .subtle))
+                    .accessibilityIdentifier("ios_studio_reupscaleButton")
+                }
+
+                Button {
+                    store.showExportSheet = true
+                } label: {
+                    Label("Export / Save", systemImage: "square.and.arrow.up")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 46)
+                }
+                .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.prism, prominence: .primary))
+                .accessibilityLabel("Export upscaled image")
+                .accessibilityIdentifier("ios_studio_exportButton")
             } else {
                 Button {
                     store.runPreviewCrop()
@@ -340,7 +379,7 @@ struct IOSStudioCanvasView: View {
                 .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.prism, prominence: .primary))
                 .accessibilityIdentifier("ios_studio_upscaleButton")
 
-                if store.lastInMemoryResult != nil {
+                if store.hasExportableResult {
                     Button {
                         store.showExportSheet = true
                     } label: {
@@ -467,58 +506,122 @@ struct IOSBottomEdgeExportSheet: View {
                             }
                             .padding(14)
                             .background(UpcelloTheme.Surface.card, in: RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous))
+                        } else if let hist = store.openedHistoryEntry {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(hist.inputFilename)
+                                        .font(.headline)
+                                        .foregroundStyle(UpcelloTheme.Text.primary)
+                                        .lineLimit(1)
+                                    Text("\(String(hist.outputWidth))×\(String(hist.outputHeight)) · \(hist.scale)× · Creativity \(hist.creativity)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(UpcelloTheme.Text.secondary)
+                                }
+                                Spacer()
+                                HStack(spacing: 6) {
+                                    Text("\(hist.format.uppercased()) \(hist.bitDepth)-bit")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(UpcelloTheme.Brand.prism)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(UpcelloTheme.Brand.prism.opacity(0.16), in: Capsule(style: .continuous))
+                                    if hist.preservedGainMap {
+                                        Text("HDR")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(UpcelloTheme.Brand.gold)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(UpcelloTheme.Brand.gold.opacity(0.16), in: Capsule(style: .continuous))
+                                    }
+                                }
+                            }
+                            .padding(14)
+                            .background(UpcelloTheme.Surface.card, in: RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous))
                         }
 
-                        // Format & Metadata Controls
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("FORMAT & METADATA")
-                                .font(.caption2.weight(.semibold))
-                                .tracking(0.85)
-                                .foregroundStyle(UpcelloTheme.Text.tertiary)
+                        if store.lastInMemoryResult != nil {
+                            // Format & Metadata Controls (available when live in-memory pixels can be re-encoded)
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("FORMAT & METADATA")
+                                    .font(.caption2.weight(.semibold))
+                                    .tracking(0.85)
+                                    .foregroundStyle(UpcelloTheme.Text.tertiary)
 
-                            Picker("Format", selection: $store.exportFormat) {
-                                Text("HEIC").tag(UpcelloImageFormat.heic)
-                                Text("PNG").tag(UpcelloImageFormat.png)
-                                Text("JPEG").tag(UpcelloImageFormat.jpeg)
-                                Text("TIFF").tag(UpcelloImageFormat.tiff)
-                            }
-                            .pickerStyle(.segmented)
-                            .accessibilityIdentifier("ios_export_formatPicker")
-                            .onChange(of: store.exportFormat) { _, _ in
-                                store.invalidateStagedExport()
-                                readyShareURL = nil
-                            }
-
-                            if store.exportFormat == .png || store.exportFormat == .tiff {
-                                Picker("Bit Depth", selection: $store.exportBitDepth) {
-                                    Text("8-bit").tag(8)
-                                    Text("16-bit").tag(16)
+                                Picker("Format", selection: $store.exportFormat) {
+                                    Text("HEIC").tag(UpcelloImageFormat.heic)
+                                    Text("PNG").tag(UpcelloImageFormat.png)
+                                    Text("JPEG").tag(UpcelloImageFormat.jpeg)
+                                    Text("TIFF").tag(UpcelloImageFormat.tiff)
                                 }
                                 .pickerStyle(.segmented)
-                                .onChange(of: store.exportBitDepth) { _, _ in
+                                .accessibilityIdentifier("ios_export_formatPicker")
+                                .onChange(of: store.exportFormat) { _, _ in
                                     store.invalidateStagedExport()
                                     readyShareURL = nil
                                 }
+
+                                if store.exportFormat == .png || store.exportFormat == .tiff {
+                                    Picker("Bit Depth", selection: $store.exportBitDepth) {
+                                        Text("8-bit").tag(8)
+                                        Text("16-bit").tag(16)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .onChange(of: store.exportBitDepth) { _, _ in
+                                        store.invalidateStagedExport()
+                                        readyShareURL = nil
+                                    }
+                                }
+
+                                Toggle("Strip GPS Location", isOn: $store.stripGPS)
+                                    .tint(UpcelloTheme.Brand.prism)
+                                    .foregroundStyle(UpcelloTheme.Text.primary)
+                                    .onChange(of: store.stripGPS) { _, _ in
+                                        store.invalidateStagedExport()
+                                        readyShareURL = nil
+                                    }
+
+                                Toggle("Include IPTC AI Provenance Tag", isOn: $store.includeIPTCDigitalSourceType)
+                                    .tint(UpcelloTheme.Brand.prism)
+                                    .foregroundStyle(UpcelloTheme.Text.primary)
+                                    .onChange(of: store.includeIPTCDigitalSourceType) { _, _ in
+                                        store.invalidateStagedExport()
+                                        readyShareURL = nil
+                                    }
                             }
-
-                            Toggle("Strip GPS Location", isOn: $store.stripGPS)
-                                .tint(UpcelloTheme.Brand.prism)
-                                .foregroundStyle(UpcelloTheme.Text.primary)
-                                .onChange(of: store.stripGPS) { _, _ in
-                                    store.invalidateStagedExport()
-                                    readyShareURL = nil
-                                }
-
-                            Toggle("Include IPTC AI Provenance Tag", isOn: $store.includeIPTCDigitalSourceType)
-                                .tint(UpcelloTheme.Brand.prism)
-                                .foregroundStyle(UpcelloTheme.Text.primary)
-                                .onChange(of: store.includeIPTCDigitalSourceType) { _, _ in
-                                    store.invalidateStagedExport()
-                                    readyShareURL = nil
-                                }
+                            .padding(14)
+                            .background(UpcelloTheme.Surface.stage, in: RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous))
+                        } else if let staged = readyShareURL ?? store.stagedExportURL {
+                            let savedFmt = UpcelloImageFormat.infer(from: staged).rawValue.uppercased()
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("SAVED OUTPUT")
+                                    .font(.caption2.weight(.semibold))
+                                    .tracking(0.85)
+                                    .foregroundStyle(UpcelloTheme.Text.tertiary)
+                                Text("Saved as \(savedFmt). Save directly to Photos, Files, or Share without re-encoding.")
+                                    .font(.caption)
+                                    .foregroundStyle(UpcelloTheme.Text.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(UpcelloTheme.Surface.stage, in: RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous))
                         }
-                        .padding(14)
-                        .background(UpcelloTheme.Surface.stage, in: RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous))
+
+                        if let err = store.errorMessage {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(UpcelloTheme.Status.critical)
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(UpcelloTheme.Text.primary)
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(UpcelloTheme.Surface.stage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(UpcelloTheme.Status.critical.opacity(0.45), lineWidth: 0.85)
+                            )
+                        }
 
                         // Destination Actions (iPhone + iPad safe: zero raw unanchored UIKit popovers!)
                         VStack(spacing: 10) {
@@ -602,7 +705,7 @@ struct IOSBottomEdgeExportSheet: View {
             .fileExporter(
                 isPresented: $store.showFileExporter,
                 document: readyShareURL.map(ExportedImageFileDocument.init(fileURL:)),
-                contentType: store.exportFormat.utType,
+                contentType: (readyShareURL.map(UpcelloImageFormat.infer(from:)) ?? store.exportFormat).utType,
                 defaultFilename: readyShareURL?.lastPathComponent ?? "Upcello_Upscaled.\(store.exportFormat.rawValue)"
             ) { result in
                 if case .success = result {

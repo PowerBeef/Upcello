@@ -152,50 +152,62 @@ struct HistoryView: View {
         let tierShort = ModelCatalog.entry(id: entry.modelTierID)?.displayName ?? entry.modelTierID
 
         return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Text(entry.inputFilename)
-                        .upcelloType(.rowTitle)
-                        .foregroundStyle(UpcelloTheme.Text.primary)
-                        .lineLimit(1)
-
-                    pill("×\(entry.scale)", tint: UpcelloTheme.Brand.prism)
-                    pill("C\(entry.creativity)", tint: UpcelloTheme.Brand.accent(forCreativity: entry.creativity))
-                    pill(tierShort, tint: UpcelloTheme.Brand.silver)
-                    if entry.preservedGainMap {
-                        pill("HDR", tint: UpcelloTheme.Brand.gold)
-                    }
-                    if entry.strippedGPS {
-                        pill("GPS Stripped", tint: UpcelloTheme.Brand.rose)
-                    }
+            Button {
+                if outExists {
+                    store.loadImage(from: outURL)
                 }
+            } label: {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 7) {
+                            Text(entry.inputFilename)
+                                .upcelloType(.rowTitle)
+                                .foregroundStyle(UpcelloTheme.Text.primary)
+                                .lineLimit(1)
 
-                HStack(spacing: 8) {
-                    Text("\(entry.inputWidth)×\(entry.inputHeight) → \(entry.outputWidth)×\(entry.outputHeight)")
-                        .font(UpcelloTheme.Typography.monoMetric)
-                        .foregroundStyle(UpcelloTheme.Text.secondary)
-                        .lineLimit(1)
-                    Text("·")
-                        .foregroundStyle(UpcelloTheme.Text.tertiary)
-                    Text("\(entry.format.uppercased()) \(entry.bitDepth)-bit")
-                        .upcelloType(.rowMeta)
-                        .foregroundStyle(UpcelloTheme.Text.secondary)
-                        .lineLimit(1)
-                    Text("·")
-                        .foregroundStyle(UpcelloTheme.Text.tertiary)
-                    Text("\((entry.totalGpuMilliseconds / 1000.0).formatted(.number.precision(.fractionLength(2)))) s GPU")
+                            pill("×\(entry.scale)", tint: UpcelloTheme.Brand.prism)
+                            pill("C\(entry.creativity)", tint: UpcelloTheme.Brand.accent(forCreativity: entry.creativity))
+                            pill(tierShort, tint: UpcelloTheme.Brand.silver)
+                            if entry.preservedGainMap {
+                                pill("HDR", tint: UpcelloTheme.Brand.gold)
+                            }
+                            if entry.strippedGPS {
+                                pill("GPS Stripped", tint: UpcelloTheme.Brand.rose)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("\(entry.inputWidth)×\(entry.inputHeight) → \(entry.outputWidth)×\(entry.outputHeight)")
+                                .font(UpcelloTheme.Typography.monoMetric)
+                                .foregroundStyle(UpcelloTheme.Text.secondary)
+                                .lineLimit(1)
+                            Text("·")
+                                .foregroundStyle(UpcelloTheme.Text.tertiary)
+                            Text("\(entry.format.uppercased()) \(entry.bitDepth)-bit")
+                                .upcelloType(.rowMeta)
+                                .foregroundStyle(UpcelloTheme.Text.secondary)
+                                .lineLimit(1)
+                            Text("·")
+                                .foregroundStyle(UpcelloTheme.Text.tertiary)
+                            Text("\((entry.totalGpuMilliseconds / 1000.0).formatted(.number.precision(.fractionLength(2)))) s GPU")
+                                .upcelloType(.counter)
+                                .foregroundStyle(UpcelloTheme.Text.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Text(entry.createdAt, format: .dateTime.month(.abbreviated).day().hour().minute())
                         .upcelloType(.counter)
                         .foregroundStyle(UpcelloTheme.Text.tertiary)
                         .lineLimit(1)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-
-            Spacer(minLength: 8)
-
-            Text(entry.createdAt, format: .dateTime.month(.abbreviated).day().hour().minute())
-                .upcelloType(.counter)
-                .foregroundStyle(UpcelloTheme.Text.tertiary)
-                .lineLimit(1)
+            .buttonStyle(.plain)
+            .disabled(!outExists)
 
             if outExists {
                 Button {

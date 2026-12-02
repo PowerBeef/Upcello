@@ -293,7 +293,10 @@ final class UpcelloiOSUITests: XCTestCase {
         let historyList = app.descendants(matching: .any)["ios_history_list"].firstMatch
         XCTAssertTrue(historyList.waitForExistence(timeout: 8), "History list must record completed upscale")
         XCTAssertTrue(
-            app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "1536×1024")).firstMatch.waitForExistence(timeout: 6),
+            app.descendants(matching: .any)
+                .matching(NSPredicate(format: "label CONTAINS[c] %@", "1536×1024"))
+                .firstMatch
+                .waitForExistence(timeout: 6),
             "History entry must show 1536×1024 upscaled dimensions"
         )
         attachScreenshot(named: "ios-13-history-recorded")

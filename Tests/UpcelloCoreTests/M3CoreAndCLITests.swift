@@ -1,4 +1,5 @@
 import CoreGraphics
+import Dispatch
 import Foundation
 import ImageIO
 import Testing
@@ -385,10 +386,26 @@ struct M3CoreAndCLITests {
         #expect(fetched[1].preservedGainMap)
         #expect(fetched[1].strippedGPS)
 
+        try await store.updateOutputPath(id: id1, outputPath: "/tmp/a_4x_updated.heic", format: "heic", bitDepth: 8)
+        let afterUpdate = try await store.fetchRecent()
+        let updated1 = try #require(afterUpdate.first(where: { $0.id == id1 }))
+        #expect(updated1.outputPath == "/tmp/a_4x_updated.heic")
+        #expect(updated1.format == "heic")
+        #expect(updated1.bitDepth == 8)
+        let untouched2 = try #require(afterUpdate.first(where: { $0.id == id2 }))
+        #expect(untouched2.outputPath == "/tmp/b_2x.heic")
+
         try await store.delete(id: id1)
         let remaining = try await store.fetchRecent()
         #expect(remaining.count == 1)
         #expect(remaining[0].id == id2)
+    }
+
+    @Test("Non-isolated detached change block runs safely on background serial queue under Swift 6")
+    func nonisolatedBackgroundChangeBlockSafety() async {
+        let sample = URL(fileURLWithPath: "/tmp/upcello_test_4x.heic")
+        let result = await MockMainActorBackgroundDispatchHelper.invokeFromMainActor(url: sample)
+        #expect(result == "upcello_test_4x.heic|/tmp/upcello_test_4x.heic")
     }
 
     @Test("EngineHostLease enforces exclusive cross-process flock lease and clean release")
@@ -570,5 +587,25 @@ struct M3CoreAndCLITests {
         let deniedJSON = try #require(try JSONSerialization.jsonObject(with: deniedRespData) as? [String: Any])
         let deniedResult = try #require(deniedJSON["result"] as? [String: Any])
         #expect(deniedResult["isError"] as? Bool == true)
+    }
+}
+
+@MainActor
+private enum MockMainActorBackgroundDispatchHelper {
+    static func invokeFromMainActor(url: URL) async -> String {
+        await runNonisolatedChangeBlock(fileURL: url)
+    }
+
+    nonisolated static func runNonisolatedChangeBlock(fileURL: URL) async -> String {
+        let capturedURL = fileURL
+        let capturedName = fileURL.lastPathComponent
+        return await Task.detached(priority: .userInitiated) {
+            await withCheckedContinuation { continuation in
+                let block: @Sendable () -> Void = {
+                    continuation.resume(returning: "\(capturedName)|\(capturedURL.path)")
+                }
+                DispatchQueue(label: "com.patricedery.upcello.test.bg-serial").async(execute: block)
+            }
+        }.value
     }
 }
