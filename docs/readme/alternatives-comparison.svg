@@ -13,10 +13,10 @@
 <rect x="36" y="154" width="808" height="1" fill="#2D3140"/>
 <rect x="28" y="164" width="824" height="50" rx="12" fill="#5BB8AC" fill-opacity="0.08" stroke="#5BB8AC" stroke-opacity="0.28"/>
 <circle cx="44" cy="183" r="4.8" fill="#5BB8AC"/>
-<text x="57" y="187" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.2" font-weight="600" fill="#F2F0EB">Upcello 1.0.1 · Studio</text>
-<text x="57" y="204" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="400" fill="#9E998C">4.6B 1-step Flow DiT · Metal 4.1 · 5.0 GB</text>
-<path d="M286 177 h46.52 a4.5 4.5 0 0 1 4.5 4.5 v7 a4.5 4.5 0 0 1 -4.5 4.5 h-46.52 z" fill="#5BB8AC"/>
-<text x="345.02" y="189.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#F2F0EB">4.71 s</text>
+<text x="57" y="187" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.2" font-weight="600" fill="#F2F0EB">Upcello 1.1.0 · Studio</text>
+<text x="57" y="204" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="400" fill="#9E998C">4.6B 1-step Flow DiT · Metal 4.1 · 4.8 GB</text>
+<path d="M286 177 h22.48 a4.5 4.5 0 0 1 4.5 4.5 v7 a4.5 4.5 0 0 1 -4.5 4.5 h-22.48 z" fill="#5BB8AC"/>
+<text x="320.98" y="189.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#F2F0EB">2.49 s</text>
 <path d="M516 177 h62.98 a4.5 4.5 0 0 1 4.5 4.5 v7 a4.5 4.5 0 0 1 -4.5 4.5 h-62.98 z" fill="#5BB8AC" fill-opacity="0.95"/>
 <text x="591.48" y="189.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" font-weight="600" fill="#F2F0EB">0.886</text>
 <text x="516" y="206" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#9E998C">25.9 dB PSNR · 3.44 ΔE₀₀</text>
@@ -24,15 +24,15 @@
 <text x="700" y="205" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#9E998C">Best generative fidelity &amp; color</text>
 <rect x="28" y="218" width="824" height="50" rx="12" fill="#987EC8" fill-opacity="0.08" stroke="#987EC8" stroke-opacity="0.28"/>
 <circle cx="44" cy="237" r="4.8" fill="#987EC8"/>
-<text x="57" y="241" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.2" font-weight="600" fill="#F2F0EB">Upcello 1.0.1 · Reference</text>
+<text x="57" y="241" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.2" font-weight="600" fill="#F2F0EB">Upcello 1.1.0 · Reference</text>
 <text x="57" y="258" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" font-weight="400" fill="#9E998C">4.6B BF16 Flow DiT · Metal 4.1 · 9.0 GB</text>
-<path d="M286 231 h73.5 a4.5 4.5 0 0 1 4.5 4.5 v7 a4.5 4.5 0 0 1 -4.5 4.5 h-73.5 z" fill="#987EC8"/>
-<text x="372" y="243.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#F2F0EB">7.20 s</text>
+<path d="M286 231 h35.91 a4.5 4.5 0 0 1 4.5 4.5 v7 a4.5 4.5 0 0 1 -4.5 4.5 h-35.91 z" fill="#987EC8"/>
+<text x="334.41" y="243.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#F2F0EB">3.73 s</text>
 <path d="M516 231 h63.76 a4.5 4.5 0 0 1 4.5 4.5 v7 a4.5 4.5 0 0 1 -4.5 4.5 h-63.76 z" fill="#5BB8AC" fill-opacity="0.95"/>
 <text x="592.26" y="243.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" font-weight="600" fill="#F2F0EB">0.887</text>
 <text x="516" y="260" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#9E998C">26.0 dB PSNR · 3.43 ΔE₀₀</text>
 <text x="700" y="243" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#7AC4BA">Lossless BF16 ceiling</text>
-<text x="700" y="259" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#9E998C">48.2 dB parity vs PyTorch</text>
+<text x="700" y="259" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#9E998C">48.5 dB parity vs PyTorch</text>
 <rect x="36" y="272" width="808" height="1" fill="#2D3140" fill-opacity="0.55"/>
 <circle cx="44" cy="291" r="4.8" fill="#D97A54"/>
 <text x="57" y="295" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.2" font-weight="500" fill="#F2F0EB">Stable Diffusion ×4</text>
@@ -42,7 +42,7 @@
 <path d="M516 285 h34.73 a4.5 4.5 0 0 1 4.5 4.5 v7 a4.5 4.5 0 0 1 -4.5 4.5 h-34.73 z" fill="#6B9EC0" fill-opacity="0.68"/>
 <text x="563.23" y="297.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.2" font-weight="600" fill="#C7C2B8">0.850</text>
 <text x="516" y="314" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#9E998C">24.5 dB PSNR · 4.14 ΔE₀₀</text>
-<text x="700" y="297" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#C7C2B8">2.4× slower, color drift</text>
+<text x="700" y="297" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#C7C2B8">4.5× slower, color drift</text>
 <text x="700" y="313" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#9E998C">OOMs at 16 GiB without slicing</text>
 <rect x="36" y="326" width="808" height="1" fill="#2D3140" fill-opacity="0.55"/>
 <circle cx="44" cy="345" r="4.8" fill="#C99A3B"/>

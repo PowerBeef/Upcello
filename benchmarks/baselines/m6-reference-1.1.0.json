@@ -1,0 +1,38 @@
+{
+  "appVersion": "1.1.0 (110)",
+  "deviceName": "Apple M6",
+  "osVersion": "macOS 27.2.1",
+  "xcodeVersion": "Xcode 27.2",
+  "commit": "99eb979",
+  "psoArchiveVersion": "upcello-mtl4archive-v3",
+  "modelPath": "Models/packed/kandinsky-sr2-reference.upcello",
+  "tierID": 3,
+  "heapMiB": 768,
+  "strip512Mode": false,
+  "commandBufferCount": 13,
+  "runs": 3,
+  "warmupRuns": 1,
+  "meanTotalMs": 3729.27,
+  "bestTotalMs": 3718.44,
+  "cvPercent": 0.34,
+  "meanVaeEncMs": 325.45,
+  "meanDitMs": 2850.65,
+  "meanVaeDecMs": 553.18,
+  "effectiveTFLOPSMean": 15.09,
+  "hostOverheadMs": 1.89,
+  "peakFootprintMiB": 887.9,
+  "psoLoad": {
+    "coldCompileMs768": 123.7,
+    "warmArchiveLoadMs768": 6.2
+  },
+  "parityVsPyTorchBF16": {
+    "psnrRgbDb": 48.525,
+    "msSsim": 0.99863,
+    "deltaE2000Mean": 0.4139,
+    "deltaE2000Below1Pct": 94.76,
+    "deltaE2000Below2Pct": 99.44,
+    "sharpnessRatio": 0.9977,
+    "meanSeamRatio": 0.942,
+    "maxSeamRatio": 0.980
+  }
+}

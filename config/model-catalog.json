@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogVersion": "2026.11.29-v1.0.1",
+  "catalogVersion": "2026.12.05-v1.1.0",
   "hostingRepo": "PowerBeef02/Upcello-Models",
   "containerFormat": "UPCM-v1",
   "upstreamModel": {
@@ -31,23 +31,22 @@
         "M5+ iPad Pro (12 GB+)"
       ],
       "verifiedAppleM6": {
-        "meanTileMs": 4713.79,
-        "bestTileMs": 4527.73,
-        "e2ePsnrDb": 43.90,
-        "e2eSsim": 0.99296,
-        "e2eMsSsim": 0.99732,
-        "meanDeltaE2000": 0.566
+        "meanTileMs": 2492.96,
+        "bestTileMs": 2484.57,
+        "e2ePsnrDb": 44.26,
+        "e2eMsSsim": 0.99737,
+        "meanDeltaE2000": 0.567
       },
       "verifiedIPhone17Pro": {
-        "meanTileMs": 11515.66,
-        "bestTileMs": 10886.88,
+        "meanTileMs": 6828.15,
+        "bestTileMs": 6548.58,
         "heapMiB": 512,
-        "peakDirtyMiB": 613.71,
-        "e2ePsnrDb": 43.98,
-        "e2eSsim": 0.99286,
-        "e2eMsSsim": 0.99728,
-        "meanDeltaE2000": 0.569,
-        "stripSeamMaxDiff": 0.0
+        "peakDirtyMiB": 670.7,
+        "e2ePsnrDb": 44.63,
+        "e2eSsim": 0.99331,
+        "e2eMsSsim": 0.99750,
+        "meanDeltaE2000": 0.563,
+        "stripVsFullPsnrDb": 46.03
       }
     },
     {
@@ -67,12 +66,11 @@
         "M5+ iPad Pro (16 GB+)"
       ],
       "verifiedAppleM6": {
-        "meanTileMs": 7201.43,
-        "bestTileMs": 6814.42,
-        "e2ePsnrDb": 48.15,
-        "e2eSsim": 0.99597,
-        "e2eMsSsim": 0.99857,
-        "meanDeltaE2000": 0.424
+        "meanTileMs": 3729.27,
+        "bestTileMs": 3718.44,
+        "e2ePsnrDb": 48.53,
+        "e2eMsSsim": 0.99863,
+        "meanDeltaE2000": 0.414
       }
     }
   ]

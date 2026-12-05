@@ -4,6 +4,60 @@ All measurements below were captured directly on live Apple Silicon hardware usi
 
 ---
 
+## v1.1.0 Release - Apple M6 (`macOS 27.2.1`) & Physical iPhone 17 Pro (`Apple A19 Pro`, `iOS 27.2.1`)
+
+- **Date:** 2026-12-05
+- **Key Engine Optimizations (Phase 0-3C, 100% compatible with existing `UPCM` v1 `.upcello` containers):**
+  - **DiT Compute & Attention:** Static-`K` wide DiT GEMMs (`32.00 TOPS` QKV, `30.35 TOPS` FFN-in on M6), Studio-only Hybrid `INT8` SageAttention (`Q@K^T` `int8 × int8 -> int32`, lossless `BF16` `P@V`, `8.75 KiB` TG with zero inner threadgroup barriers), fused `QKV + RMSNorm + 3D RoPE` and `G=512` FFN, plus Apple10/Apple11 hybrid DiT dispatch (`484bc06`).
+  - **FLUX.1 VAE Acceleration:** Algebraically folded `2×2` VAE upsamplers (`5/9` fewer upsampler MACs), 8-SIMD-group Split-KV VAE FlashAttention (`16.98 TF` enc / `16.84 TF` dec on M6), and Studio-only asymmetric 255-level SiLU `INT8` `MPPTensorOpsConvolution2d` on `up1..3` (keeping `Reference`, `conv_in`, `conv_out`, and all encoder/upsampler layers 100% lossless `BF16`).
+  - **Pipeline, Cold Startup & Memory:** Mode-filtered `upcello-mtl4archive-v3` PSO compilation (`219.7 ms` cold / `2.37 ms` warm on iPhone 17 Pro, `55.4×` faster cold compile; `115.5 ms` cold / `7.2 ms` warm on M6 Studio `768M`), 2-slot double-buffered Metal 4.1 command buffers (`1.54 ms` host overhead on M6), zero-copy GPU streaming PNG export, and active-band async tile checkpoints.
+- **Saved Regression Baselines:** [`benchmarks/baselines/m6-studio-1.1.0.json`](baselines/m6-studio-1.1.0.json), [`benchmarks/baselines/m6-reference-1.1.0.json`](baselines/m6-reference-1.1.0.json), [`benchmarks/baselines/iphone17pro-studio-1.1.0.json`](baselines/iphone17pro-studio-1.1.0.json)
+- **Upstream & Cross-Silicon Quality Proof:** [`benchmarks/QUALITY_REPORT.md`](QUALITY_REPORT.md)
+
+### 1. Apple M6 (`16 GiB`, `macOS 27.2.1`) End-to-End `1024 × 1024` Tile Progression (`v1.0.1 -> v1.1.0`)
+
+| Tier & Heap Mode (`1024²` Tile) | v1.0.1 Mean / Best | v1.1.0 Mean / Best (CV) | Stage Split (`Enc + DiT + Dec`) | Cold / Warm PSO (`v3`) | Eff. TFLOPS | Host Overhead / Peak RSS | Speedup vs. v1.0.1 | PSNR vs. BF16 | MS-SSIM | Mean ΔE₀₀ |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| **Studio `768 MiB`** (`13` CBs) | `4,713.8 / 4,527.7 ms` | **`2,492.96 / 2,484.57 ms`** (`0.35%`) | `317.93 + 1,755.95 + 419.07 ms` | `115.5 / 7.2 ms` | **`22.58`** (`22.65` best) | `1.54 ms` / `935.6 MiB` | **`1.89×`** (`-47.1%`) | **`44.26 dB`** | **`0.9974`** | **`0.567`** |
+| **Studio `512 MiB` strip** (`15` CBs) | *(new in v1.1)* | **`2,512.15 / 2,508.92 ms`** (`0.11%`) | `322.75 + 1,747.24 + 442.16 ms` | `36.8 / 3.6 ms` | **`22.40`** | `1.05 ms` / `934.2 MiB` | **`1.88×`** (`+19 ms` vs 768M) | **`44.18 dB`** | **`0.9974`** | **`0.571`** |
+| **Reference `768 MiB` (`BF16`)** (`13` CBs) | `7,201.4 / 6,814.4 ms` | **`3,729.27 / 3,718.44 ms`** (`0.34%`) | `325.45 + 2,850.65 + 553.18 ms` | `123.7 / 6.2 ms` | **`15.09`** | `1.89 ms` / `887.9 MiB` | **`1.93×`** (`-48.2%`) | **`48.53 dB`** | **`0.9986`** | **`0.414`** |
+
+- **Same-Model Speedup on Apple M6 (`16 GiB`):** `Upcello 1.1.0 Studio` (`2.49 s` mean, `4.8 GB` working set) is **`24.3×` faster** than ComfyUI / Diffusers stage-offload (`60.67 s`) and **`13.7×` faster** than Block-Streaming PyTorch MPS (`34.19 s`), while lossless BF16 `Reference` (`3.73 s` mean) is **`16.3×` faster** than stage-offload and nearly a full second faster than `v1.0.1` Studio (`4.71 s`).
+- **4-Scene Studio vs. Reference Mean (`arch`, `chart`, `road`, `text`):** **`46.04 dB` PSNR**, `0.9975` MS-SSIM, `0.437` Mean ΔE₀₀ (`98.75% < 2.0`), sharpness `1.003×` (`text_x4_c4` = `42.95 dB`). Real photo `wildlife` (`1536×1024`, 2 tiles): **`4.96 s`** Studio vs. **`7.47 s`** Reference (`41.66 dB` PSNR, `0.9968` MS-SSIM, `1.002×` sharpness).
+- **Strip-Heap Precision Note:** Lossless `Reference` (`BF16`) maintains `0.00000000` bit-exact equivalence between `512 MiB` strip and `768 MiB` full heaps; `Studio` uses zero-recompute group-64 `INT8` strip caching (`45.38 dB` vs. `768M` on M6; `46.03 dB` vs. `768M` on iPhone 17 Pro).
+
+### 2. Physical iPhone 17 Pro (`Apple A19 Pro`, `12 GB`, `iOS 27.2.1`) Progression (`v1.0.1 -> v1.1.0`)
+
+| Milestone (`Studio 512 MiB` Strip, `15` CBs) | Cold / Warm PSO | VAE Enc (ms) | 50-Blk DiT (ms) | VAE Dec (ms) | Mean Total (ms) | Best Total (ms) | Speedup vs. v1.0.1 | Peak Dirty RAM | PSNR vs. BF16 | MS-SSIM | Mean ΔE₀₀ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **v1.0.1** | `1,854 / 3.76 ms` | `1,901.87` | `5,507.98` | `4,105.81` | `11,515.66` | `10,886.88` | `1.00×` | `613.7 MiB` | `43.98 dB` | `0.99728` | `0.569` |
+| **Phase 1 (`07c9bcb`)** | `— / 1.33 ms` | `1,158.98` | `5,496.24` | `2,257.73` | `8,912.96` | `8,715.55` | `1.29×` | `630.8 MiB` | `44.15 dB` | `0.99730` | `0.570` |
+| **Phase 2 (`ceff5ae`)** | `1,910 / 2.76 ms` | `802.00` | `4,883.69` | `1,507.05` | `7,192.73` | `6,913.41` | `1.60×` | `645.2 MiB` | `44.77 dB` | `0.99758` | `0.543` |
+| **Phase 3 (`3a1d7ad`)** | `12,181 / 5.03 ms` | `834.89` | `5,412.36` | `1,146.16` | `7,393.41` | `7,109.14` | `1.56×` | `673.5 MiB` | `44.29 dB` | `0.99735` | `0.577` |
+| **v1.1.0 Phase 3C (`484bc06`)** | **`219.7 / 2.37 ms`** | **`798.16`** (`776.8` best) | **`4,947.32`** (`4,734.8` best) | **`1,082.67`** (`1,037.0` best) | **`6,828.15`** (`8.24 TF`) | **`6,548.58`** (`8.59 TF`) | **`1.69×` mean / `1.66×` best** | **`670.7 MiB`** (`5.34 GiB` free) | **`44.63 dB`** (`+0.65 dB`) | **`0.9975`** | **`0.563`** |
+
+- **Cross-Silicon & Strip Parity (`484bc06`):** `512M` vs. `768M` = **`46.03 dB` PSNR** (`1.014×` seam); iPhone 17 Pro `512M` vs. M6 `512M` = **`45.33 dB` PSNR** (`0.9980` MS-SSIM, `0.479` ΔE₀₀).
+- **Multi-Tile Checkpoint Resume (`test03`):** **`13.53 s`** PNG (`6.77 s/tile`, `14.52 s` HEIC), **`100%` bit-exact** (`0.0` max abs error, `1.0` SSIM/MS-SSIM, `0.0` ΔE₀₀), GPS stripped, Display P3 + EXIF/XMP/IPTC preserved.
+- **Sustained 4K (`4096 × 4096`, `25` Tiles) Soak (`test04`):** **`242.34 s` GPU / `247.65 s` wall** (`5.31 s` total non-GPU overhead across 25 tiles + 4K PNG encode; **`-96.2 s` / `1.40×`** vs. v1.0.1 `338.56 s`), **`953.2 MiB`** peak dirty RAM (`5.08 GiB` free), thermal `nominal` -> `fair` (zero `.serious`/`.critical`), `1.038×` mean seam across 28 boundaries.
+
+### 3. Ranked `MTL4CounterHeap` Kernel Hotspots (`v1.1.0` Studio)
+
+| Kernel Bucket | Stage | Apple M6 `768 MiB` (`2,500.35 ms` GPU, `13` CBs) | iPhone 17 Pro `512 MiB` (`7,090.01 ms` GPU, `15` CBs) |
+|---|---|---:|---:|
+| `dit.flash_attn` | DiT | `558.10 ms` (`15.39 TF`, `22.3%`) | `1,758.02 ms` (`4.89 TF`, `24.8%`) |
+| `dit.ff_out_w8_bf16` | DiT | `445.72 ms` (`24.09 TF`, `17.8%`) | `1,487.14 ms` (`7.22 TF`, `21.0%`) |
+| `dit.ff_in_w8_bf16` | DiT | `353.73 ms` (`30.35 TF`, `14.2%`) | `895.06 ms` (`12.00 TF`, `12.6%`) |
+| `vae_dec.conv3x3` | VAE Dec | `303.31 ms` (`213×`, `12.1%`) | `833.58 ms` (`324×`, `11.8%`, `3.87×` vs v1.0.1) |
+| `dit.qkv_linear` | DiT | `251.63 ms` (`32.00 TF`, `10.1%`) | `640.01 ms` (`12.58 TF`, `9.0%`) |
+| `vae_enc.conv3x3` | VAE Enc | `235.51 ms` (`143×`, `9.4%`) | `630.33 ms` (`155×`, `8.9%`) |
+| `dit.attn_out_linear` | DiT | `92.62 ms` (`28.98 TF`, `3.7%`) | `285.09 ms` (`9.42 TF`, `4.0%`) |
+| `vae_dec.groupnorm_silu` | VAE Dec | `73.66 ms` | `144.86 ms` (`728×`) |
+| `vae_enc.groupnorm_silu` | VAE Enc | `46.07 ms` | `84.52 ms` (`206×`) |
+| `vae_dec.mid_flash_attn` | VAE Dec | `32.64 ms` (`5×`, `16.84 TF`) | `84.76 ms` (`9×`, `6.49 TF`) |
+| `vae_enc.mid_flash_attn` | VAE Enc | `32.38 ms` (`5×`, `16.98 TF`) | `86.23 ms` (`9×`, `6.38 TF`) |
+
+---
+
 ## v1.0.1 iOS / iPadOS Verification - Physical iPhone 17 Pro (`Apple A19 Pro`, `12 GB`, `iOS 27.2.1`, `Xcode 27.2`)
 
 - **Date:** 2026-11-29

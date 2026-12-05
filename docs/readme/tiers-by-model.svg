@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="392" viewBox="0 0 880 392" role="img" aria-labelledby="title desc">
 <title id="title">Stage breakdown by Upcello model tier on Apple M6 and iPhone 17 Pro</title>
-<desc id="desc">Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency: Apple M6 Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB), and iPhone 17 Pro A19 Pro Studio 11.52 s mean / 10.89 s best (43.98 dB, 512 MiB strip).</desc>
+<desc id="desc">Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency: Apple M6 Studio 2.49 s (44.26 dB), Reference 3.73 s (48.53 dB), and iPhone 17 Pro A19 Pro Studio 6.83 s mean / 6.55 s best (44.63 dB, 512 MiB strip).</desc>
 <defs><linearGradient id="canvas" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1C1E26"/><stop offset="0.52" stop-color="#161823"/><stop offset="1" stop-color="#0A0B0E"/></linearGradient><radialGradient id="glow0" cx="88" cy="0" r="460" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#7AC4BA" stop-opacity="0.1"/><stop offset="1" stop-color="#7AC4BA" stop-opacity="0"/></radialGradient><radialGradient id="glow1" cx="800" cy="392" r="340" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#EDCC8A" stop-opacity="0.08"/><stop offset="1" stop-color="#EDCC8A" stop-opacity="0"/></radialGradient></defs>
 <rect width="880" height="392" rx="24" fill="url(#canvas)"/><rect width="880" height="392" rx="24" fill="url(#glow0)"/><rect width="880" height="392" rx="24" fill="url(#glow1)"/><rect x="0.5" y="0.5" width="879" height="391" rx="23.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08"/>
 <text x="36" y="46" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#9E998C" letter-spacing="1.3">STAGE BREAKDOWN BY MODEL TIER &amp; SILICON</text>
-<text x="36" y="80" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="23.5" font-weight="600" fill="#F2F0EB">4.5 to 7.2 s on Mac M6, 10.9 to 11.5 s on iPhone 17 Pro</text>
+<text x="36" y="80" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="23.5" font-weight="600" fill="#F2F0EB">2.5 to 3.7 s on Mac M6, 6.5 to 6.8 s on iPhone 17 Pro</text>
 <text x="36" y="104" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.8" font-weight="400" fill="#C7C2B8">Mean GPU seconds per 1024 × 1024 tile (Apple M6 16 GB &amp; iPhone 17 Pro 12 GB, lower is faster)</text>
 <rect x="36" y="121" width="11" height="11" rx="3" fill="#6B9EC0"/>
 <text x="52" y="130" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#C7C2B8">VAE Encode</text>
@@ -15,43 +15,43 @@
 <line x1="202" y1="156" x2="202" y2="320" stroke="#2D3140" stroke-width="1" stroke-dasharray="3 4"/>
 <text x="202" y="340" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9E998C" text-anchor="middle">0 s</text>
 <line x1="301.5" y1="156" x2="301.5" y2="320" stroke="#2D3140" stroke-width="1" stroke-dasharray="3 4"/>
-<text x="301.5" y="340" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9E998C" text-anchor="middle">3 s</text>
+<text x="301.5" y="340" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9E998C" text-anchor="middle">2 s</text>
 <line x1="401" y1="156" x2="401" y2="320" stroke="#2D3140" stroke-width="1" stroke-dasharray="3 4"/>
-<text x="401" y="340" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9E998C" text-anchor="middle">6 s</text>
+<text x="401" y="340" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9E998C" text-anchor="middle">4 s</text>
 <line x1="500.5" y1="156" x2="500.5" y2="320" stroke="#2D3140" stroke-width="1" stroke-dasharray="3 4"/>
-<text x="500.5" y="340" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9E998C" text-anchor="middle">9 s</text>
+<text x="500.5" y="340" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9E998C" text-anchor="middle">6 s</text>
 <line x1="600" y1="156" x2="600" y2="320" stroke="#2D3140" stroke-width="1" stroke-dasharray="3 4"/>
-<text x="600" y="340" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9E998C" text-anchor="middle">12 s</text>
+<text x="600" y="340" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9E998C" text-anchor="middle">8 s</text>
 <circle cx="42" cy="175" r="5" fill="#7AC4BA"/>
 <text x="56" y="179.5" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#F2F0EB">Studio</text>
 <text x="56" y="201" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#9E998C">4.20 GB · 768 MiB heap</text>
-<rect x="202" y="164" width="23.74" height="22" fill="#6B9EC0"/>
-<rect x="225.74" y="164" width="76" height="22" fill="#5BB8AC"/>
-<path d="M301.74 164 h52.1 a4.5 4.5 0 0 1 4.5 4.5 v13 a4.5 4.5 0 0 1 -4.5 4.5 h-52.1 z" fill="#C99A3B"/>
-<rect x="224.99" y="164" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
-<rect x="300.99" y="164" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
-<text x="368.34" y="179.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">4.71 s</text>
-<text x="424.34" y="179.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C7C2B8">43.90 dB · 0.997 MS-SSIM</text>
+<rect x="202" y="164" width="15.82" height="22" fill="#6B9EC0"/>
+<rect x="217.82" y="164" width="87.36" height="22" fill="#5BB8AC"/>
+<path d="M305.18 164 h16.35 a4.5 4.5 0 0 1 4.5 4.5 v13 a4.5 4.5 0 0 1 -4.5 4.5 h-16.35 z" fill="#C99A3B"/>
+<rect x="217.07" y="164" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<rect x="304.43" y="164" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<text x="336.02" y="179.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">2.49 s</text>
+<text x="392.02" y="179.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C7C2B8">44.26 dB · 0.997 MS-SSIM</text>
 <circle cx="42" cy="235" r="5" fill="#BFAADC"/>
 <text x="56" y="239.5" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#F2F0EB">Reference</text>
 <text x="56" y="261" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#9E998C">8.13 GB · 768 MiB heap</text>
-<rect x="202" y="224" width="25.63" height="22" fill="#6B9EC0"/>
-<rect x="227.63" y="224" width="160.26" height="22" fill="#5BB8AC"/>
-<path d="M387.88 224 h48.47 a4.5 4.5 0 0 1 4.5 4.5 v13 a4.5 4.5 0 0 1 -4.5 4.5 h-48.47 z" fill="#C99A3B"/>
-<rect x="226.88" y="224" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
-<rect x="387.13" y="224" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
-<text x="450.85" y="239.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">7.20 s</text>
-<text x="506.85" y="239.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C7C2B8">48.15 dB · 0.999 MS-SSIM</text>
+<rect x="202" y="224" width="16.19" height="22" fill="#6B9EC0"/>
+<rect x="218.19" y="224" width="141.82" height="22" fill="#5BB8AC"/>
+<path d="M360.01 224 h23.02 a4.5 4.5 0 0 1 4.5 4.5 v13 a4.5 4.5 0 0 1 -4.5 4.5 h-23.02 z" fill="#C99A3B"/>
+<rect x="217.44" y="224" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<rect x="359.26" y="224" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<text x="397.53" y="239.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">3.73 s</text>
+<text x="453.53" y="239.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C7C2B8">48.53 dB · 0.999 MS-SSIM</text>
 <line x1="36" y1="270" x2="844" y2="270" stroke="#2D3140" stroke-width="1" stroke-dasharray="4 4"/>
 <circle cx="42" cy="295" r="5" fill="#EDCC8A"/>
 <text x="56" y="299.5" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#F2F0EB">iPhone 17 Pro</text>
 <text x="56" y="321" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#9E998C">Studio · 512 MiB strip</text>
-<rect x="202" y="284" width="63.08" height="22" fill="#6B9EC0"/>
-<rect x="265.08" y="284" width="182.68" height="22" fill="#5BB8AC"/>
-<path d="M447.76 284 h131.68 a4.5 4.5 0 0 1 4.5 4.5 v13 a4.5 4.5 0 0 1 -4.5 4.5 h-131.68 z" fill="#C99A3B"/>
-<rect x="264.33" y="284" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
-<rect x="447.01" y="284" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
-<text x="593.94" y="299.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">11.52 s</text>
-<text x="649.94" y="299.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C7C2B8">43.98 dB · 0.997 MS-SSIM</text>
-<text x="844" y="372" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#9E998C" text-anchor="end">Apple M6 (v1.0.0) &amp; iPhone 17 Pro A19 Pro (v1.0.1) · PSNR &amp; MS-SSIM vs PyTorch BF16 · benchmarks/HISTORY.md</text>
+<rect x="202" y="284" width="39.71" height="22" fill="#6B9EC0"/>
+<rect x="241.71" y="284" width="246.13" height="22" fill="#5BB8AC"/>
+<path d="M487.84 284 h49.36 a4.5 4.5 0 0 1 4.5 4.5 v13 a4.5 4.5 0 0 1 -4.5 4.5 h-49.36 z" fill="#C99A3B"/>
+<rect x="240.96" y="284" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<rect x="487.09" y="284" width="1.5" height="22" fill="#0A0B0E" fill-opacity="0.6"/>
+<text x="551.7" y="299.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#F2F0EB">6.83 s</text>
+<text x="607.7" y="299.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#C7C2B8">44.63 dB · 0.998 MS-SSIM</text>
+<text x="844" y="372" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#9E998C" text-anchor="end">Apple M6 &amp; iPhone 17 Pro A19 Pro (v1.1.0) · PSNR &amp; MS-SSIM vs PyTorch BF16 · benchmarks/HISTORY.md</text>
 </svg>

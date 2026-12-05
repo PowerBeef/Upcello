@@ -31,8 +31,8 @@
 <path d="M200 502 L200 516" stroke="#9E998C" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
 <rect x="42" y="518" width="316" height="62" rx="14" fill="#232632" fill-opacity="0.85" stroke="#FFFFFF" stroke-opacity="0.08"/>
 <text x="58" y="545" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#F2F0EB">Strip-Tiled VAE Decode</text>
-<text x="58" y="565" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#9E998C">bit-exact on 512 or 768 MiB</text>
-<text x="42" y="610" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#C7C2B8">Zero-copy UPCM v1 · 2.4 ms warm PSOs</text>
+<text x="58" y="565" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#9E998C">512 or 768 MiB (0.0 diff BF16)</text>
+<text x="42" y="610" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#C7C2B8">Zero-copy UPCM v1 · 2.4 - 7.2 ms warm PSOs</text>
 <path d="M200 622 L200 650" stroke="#9E998C" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
 <text x="212" y="642" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#9E998C">≤ 128 MiB Hann ring</text>
 <rect x="84" y="656" width="232" height="34" rx="17" fill="#232632" fill-opacity="0.75" stroke="#FFFFFF" stroke-opacity="0.08"/>

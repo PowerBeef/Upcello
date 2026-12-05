@@ -133,7 +133,7 @@ Every item below was **empirically verified on live Apple M6 & Apple A19 Pro sil
    - Run entire VAE in **BF16** (never uncalibrated FP16). `encoder.conv_out` logvar channels `[16..31]` are pruned offline in `UPCM` v1.
    - Asymmetric `Downsample2D`: explicit zero-pad `(left=0, right=1, top=0, bottom=1)` + `Conv3x3(stride=2, pad=0)`.
    - Mid-block Attention (`H=1, D=512, S=16,384`): FlashAttention mandatory (never materialize `512 MiB` score matrix).
-   - **iOS Unified Placement Heap = `512 MiB`:** Strip-tiles high-memory `1024²` / upsample stages (`16 × 64`-row 2-pass ResNets on `encoder.down_blocks.0.res0..1` and `decoder.up_blocks.3.res1..2`, `4 × 128`-row upsample on `up_blocks.1.up`, and exact 3-pass `16 × 64`-row strip-tiling on `up_blocks.2.up + up_blocks.3.res0` with a `0.5 MiB` 2-row save buffer), peaking at **`496.0 MiB`** placement heap with **`0.000000` seam error** vs. the `768 MiB` desktop heap.
+   - **iOS Unified Placement Heap = `512 MiB`:** Strip-tiles high-memory `1024²` / upsample stages (`16 × 64`-row 2-pass ResNets on `encoder.down_blocks.0.res0..1` and `decoder.up_blocks.3.res1..2`, `4 × 128`-row upsample on `up_blocks.1.up`, and exact 3-pass `16 × 64`-row strip-tiling on `up_blocks.2.up + up_blocks.3.res0` with a `0.5 MiB` 2-row save buffer), peaking at **`496.0 MiB`** placement heap with **`0.000000` seam error** vs. the `768 MiB` desktop heap on lossless `Reference` (BF16) and `45.38 dB` (M6) / `46.03 dB` (iPhone 17 Pro) via zero-recompute group-64 `INT8` strip caching on `v1.1.0` `Studio`.
 6. **Tiling & Blending:** `1024 × 1024` tiles, `25%` overlap (`stride = 768`; `T_lq = 1024 / 512 / 256` for `×1 / ×2 / ×4`), max output side `8192 px`, Keys Bicubic (`a = -0.75`, `align_corners = false`, replicate-pad inputs `< T_lq`), boundary-aware periodic Hann row-streaming FP32 ring (`<= 128 MiB`).
 
 ---
@@ -142,10 +142,10 @@ Every item below was **empirically verified on live Apple M6 & Apple A19 Pro sil
 
 Never fabricate or extrapolate benchmarks in `README.md`, docs, or `benchmarks/HISTORY.md` - publish only measured real-silicon numbers.
 
-| Tier (`UPCM` v1) | Disk Size | Quantization Scheme | Activation Heap | Verified End-to-End `1024²` Tile (`VAE Enc + 50-Blk DiT + VAE Dec`, vs. Golden BF16) |
+| Tier (`UPCM` v1, `v1.1.0`) | Disk Size | Quantization Scheme | Activation Heap | Verified End-to-End `1024²` Tile (`VAE Enc + 50-Blk DiT + VAE Dec`, vs. Golden BF16) |
 |---|---:|---|---:|---|
-| **`kandinsky-sr2-studio`** *(Universal Default)* | `4.20 GB` | All 50 blocks SmoothQuant `W8A8` (`i8 × i8 -> i32`); BF16 VAE | `512 MiB` (12 GB iOS) / `768 MiB` (16 GB+) | **Mac M6:** `4,714 ms` mean (`4,528 ms` best) · `43.90 dB` PSNR · `0.99732` MS-SSIM · `0.566` ΔE₀₀ · **iPhone 17 Pro (`512 MiB` strip):** `11,516 ms` mean (`10,887 ms` best) · `43.98 dB` PSNR · `0.99728` MS-SSIM · `0.569` ΔE₀₀ · `613.7 MiB` dirty RAM (`0.0` strip diff) |
-| **`kandinsky-sr2-reference`** *(Optional)* | `8.13 GB` | Lossless pre-baked `BF16` (`26` baked timesteps); BF16 VAE | `768 MiB` | **Mac M6:** `7,201 ms` mean (`6,814 ms` best) · `48.15 dB` PSNR · `0.99857` MS-SSIM · `0.424` ΔE₀₀ |
+| **`kandinsky-sr2-studio`** *(Universal Default)* | `4.20 GB` | All 50 blocks SmoothQuant `W8A8` (`i8 × i8 -> i32`) + Hybrid `INT8` SageAttention; asymmetric 255-level `INT8` `up1..3` VAE Dec (rest lossless BF16) | `512 MiB` (12 GB iOS) / `768 MiB` (16 GB+) | **Mac M6 (`768M`):** `2,493 ms` mean (`2,485 ms` best, `22.58` TF) · `44.26 dB` PSNR · `0.9974` MS-SSIM · `0.567` ΔE₀₀ · **Mac M6 (`512M` strip):** `2,512 ms` mean (`2,509 ms` best) · `44.18 dB` (`45.38 dB` vs 768M) · **iPhone 17 Pro (`512M` strip):** `6,828 ms` mean (`6,549 ms` best, `8.59` TF best) · `44.63 dB` PSNR · `0.9975` MS-SSIM · `0.563` ΔE₀₀ · `670.7 MiB` dirty RAM (`46.03 dB` vs 768M, `219.7 ms` cold / `2.37 ms` warm PSO) |
+| **`kandinsky-sr2-reference`** *(Optional)* | `8.13 GB` | Lossless pre-baked `BF16` (`26` baked timesteps); lossless BF16 VAE | `768 MiB` | **Mac M6:** `3,729 ms` mean (`3,718 ms` best, `15.09` TF) · `48.53 dB` PSNR · `0.9986` MS-SSIM · `0.414` ΔE₀₀ (`0.000000` bit-exact `512M` vs `768M`) |
 
 ---
 

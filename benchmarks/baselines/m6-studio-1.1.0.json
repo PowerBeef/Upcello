@@ -1,0 +1,112 @@
+{
+  "appVersion": "1.1.0 (110)",
+  "deviceName": "Apple M6",
+  "osVersion": "macOS 27.2.1",
+  "xcodeVersion": "Xcode 27.2",
+  "commit": "99eb979",
+  "psoArchiveVersion": "upcello-mtl4archive-v3",
+  "modelPath": "Models/packed/kandinsky-sr2-studio.upcello",
+  "tierID": 2,
+  "heapMiB": 768,
+  "strip512Mode": false,
+  "commandBufferCount": 13,
+  "runs": 3,
+  "warmupRuns": 1,
+  "meanTotalMs": 2492.96,
+  "bestTotalMs": 2484.57,
+  "cvPercent": 0.35,
+  "meanVaeEncMs": 317.93,
+  "meanDitMs": 1755.95,
+  "meanVaeDecMs": 419.07,
+  "effectiveTFLOPSMean": 22.58,
+  "effectiveTFLOPSBest": 22.65,
+  "hostOverheadMs": 1.54,
+  "peakFootprintMiB": 935.6,
+  "psoLoad": {
+    "coldCompileMs768": 115.5,
+    "warmArchiveLoadMs768": 7.2,
+    "coldCompileMs512": 36.8,
+    "warmArchiveLoadMs512": 3.6
+  },
+  "strip512OnM6": {
+    "heapMiB": 512,
+    "commandBufferCount": 15,
+    "meanTotalMs": 2512.15,
+    "bestTotalMs": 2508.92,
+    "cvPercent": 0.11,
+    "meanVaeEncMs": 322.75,
+    "meanDitMs": 1747.24,
+    "meanVaeDecMs": 442.16,
+    "effectiveTFLOPSMean": 22.40,
+    "hostOverheadMs": 1.05,
+    "peakFootprintMiB": 934.2,
+    "parityVsPyTorchBF16": {
+      "psnrRgbDb": 44.184,
+      "msSsim": 0.99735,
+      "deltaE2000Mean": 0.5708,
+      "deltaE2000Below1Pct": 86.16,
+      "deltaE2000Below2Pct": 97.57,
+      "sharpnessRatio": 1.0019,
+      "meanSeamRatio": 0.950,
+      "maxSeamRatio": 0.997
+    },
+    "parityVsFull768": {
+      "psnrRgbDb": 45.375,
+      "msSsim": 0.99816,
+      "deltaE2000Mean": 0.4624,
+      "deltaE2000Below1Pct": 90.21,
+      "deltaE2000Below2Pct": 98.40,
+      "sharpnessRatio": 0.9987
+    }
+  },
+  "parityVsPyTorchBF16": {
+    "psnrRgbDb": 44.259,
+    "msSsim": 0.99737,
+    "deltaE2000Mean": 0.5666,
+    "deltaE2000Below1Pct": 86.20,
+    "deltaE2000Below2Pct": 97.60,
+    "sharpnessRatio": 1.0032,
+    "meanSeamRatio": 0.949,
+    "maxSeamRatio": 0.985
+  },
+  "fourSceneStudioVsReference": {
+    "scenes": ["arch_x4_c4", "chart_x4_c6", "road_x2_c4", "text_x4_c4"],
+    "meanPsnrRgbDb": 46.038,
+    "meanMsSsim": 0.99753,
+    "meanDeltaE2000": 0.4372,
+    "meanDeltaE2000Below1Pct": 92.47,
+    "meanDeltaE2000Below2Pct": 98.75,
+    "meanSharpnessRatio": 1.0027,
+    "textX4C4PsnrRgbDb": 42.947
+  },
+  "realPhotoWildlife1536x1024": {
+    "tiles": 2,
+    "studioGpuMs": 4964,
+    "referenceGpuMs": 7471,
+    "psnrRgbDbVsReference": 41.657,
+    "msSsimVsReference": 0.99675,
+    "deltaE2000MeanVsReference": 0.6091,
+    "sharpnessRatioVsReference": 1.0017
+  },
+  "kernelProfile": {
+    "totalGpuMilliseconds": 2500.35,
+    "commandBufferCount": 13,
+    "counterHeapUsed": true,
+    "buckets": [
+      { "id": "dit.flash_attn", "stage": "DiT", "gpuMilliseconds": 558.10, "sharePercent": 22.3, "effectiveTFLOPS": 15.39 },
+      { "id": "dit.ff_out_w8_bf16", "stage": "DiT", "gpuMilliseconds": 445.72, "sharePercent": 17.8, "effectiveTFLOPS": 24.09 },
+      { "id": "dit.ff_in_w8_bf16", "stage": "DiT", "gpuMilliseconds": 353.73, "sharePercent": 14.2, "effectiveTFLOPS": 30.35 },
+      { "id": "vae_dec.conv3x3", "stage": "VAE Dec", "dispatchCount": 213, "gpuMilliseconds": 303.31, "sharePercent": 12.1 },
+      { "id": "dit.qkv_linear", "stage": "DiT", "gpuMilliseconds": 251.63, "sharePercent": 10.1, "effectiveTFLOPS": 32.00 },
+      { "id": "vae_enc.conv3x3", "stage": "VAE Enc", "dispatchCount": 143, "gpuMilliseconds": 235.51, "sharePercent": 9.4 },
+      { "id": "dit.attn_out_linear", "stage": "DiT", "gpuMilliseconds": 92.62, "sharePercent": 3.7, "effectiveTFLOPS": 28.98 },
+      { "id": "vae_dec.groupnorm_silu", "stage": "VAE Dec", "gpuMilliseconds": 73.66 },
+      { "id": "vae_enc.groupnorm_silu", "stage": "VAE Enc", "gpuMilliseconds": 46.07 },
+      { "id": "vae_dec.mid_flash_attn", "stage": "VAE Dec", "dispatchCount": 5, "gpuMilliseconds": 32.64, "effectiveTFLOPS": 16.84 },
+      { "id": "vae_enc.mid_flash_attn", "stage": "VAE Enc", "dispatchCount": 5, "gpuMilliseconds": 32.38, "effectiveTFLOPS": 16.98 },
+      { "id": "dit.adaln_quant", "stage": "DiT", "gpuMilliseconds": 25.11 },
+      { "id": "vae_dec.conv1x1", "stage": "VAE Dec", "gpuMilliseconds": 14.55 },
+      { "id": "dit.attn_out_quant", "stage": "DiT", "gpuMilliseconds": 12.42 }
+    ]
+  }
+}

@@ -781,7 +781,7 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
         body = [
             background,
             text(margin, 42, "SAME 4.6B MODEL · APPLE M6, 16 GB", size=11, fill=MUTED, weight=600, spacing=1.2),
-            text(margin, 72, "12.9× faster than Python MPS", size=22, weight=600, family=DISPLAY),
+            text(margin, 72, f"{measured.speedup_vs_comfy} faster than Python MPS", size=22, weight=600, family=DISPLAY),
             text(margin, 95, "Seconds per 1024² tile on Kandinsky-ImageSR-2.0,", size=13, fill=SECONDARY),
             text(margin, 113, "lower is faster", size=13, fill=MUTED),
         ]
@@ -815,7 +815,7 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
             width,
             height,
             "Kandinsky-ImageSR-2.0 runtime comparison on Apple M6 16 GB",
-            "Seconds per 1024x1024 tile on Apple M6 16 GB: Upcello Studio 4.71 s, Upcello Reference 7.20 s, "
+            "Seconds per 1024x1024 tile on Apple M6 16 GB: Upcello Studio 2.49 s, Upcello Reference 3.73 s, "
             "Block-Streaming PyTorch MPS 34.19 s, ComfyUI/Diffusers stage-offload 60.67 s, and resident Diffusers swap-stalling past 100 s.",
             body,
             defs,
@@ -829,7 +829,7 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
     body = [
         background,
         text(36, 48, "SAME 4.6B MODEL ACROSS RUNTIMES · APPLE M6, 16 GB", size=12, fill=MUTED, weight=600, spacing=1.3),
-        text(36, 84, "12.9× faster than Python MPS, with zero swap", size=26, weight=600, family=DISPLAY),
+        text(36, 84, f"{measured.speedup_vs_comfy} faster than Python MPS, with zero swap", size=26, weight=600, family=DISPLAY),
         text(36, 110, "Mean seconds per 1024 × 1024 tile running Kandinsky-ImageSR-2.0 + FLUX.1 VAE (lower is faster)", size=14.2, fill=SECONDARY),
     ]
 
@@ -887,8 +887,8 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
         width,
         height,
         "Same 4.6B Kandinsky-ImageSR-2.0 model across runtimes on Apple M6 16 GB",
-        "Bar chart comparing seconds per 1024x1024 tile and memory footprint on Apple M6 16 GB: Upcello Studio 4.71 s (5.0 GB), "
-        "Upcello Reference 7.20 s (9.0 GB), Block-Streaming PyTorch MPS 34.19 s, "
+        "Bar chart comparing seconds per 1024x1024 tile and memory footprint on Apple M6 16 GB: Upcello Studio 2.49 s (4.8 GB), "
+        "Upcello Reference 3.73 s (9.0 GB), Block-Streaming PyTorch MPS 34.19 s, "
         "ComfyUI/Diffusers stage-offload 60.67 s, and resident Diffusers stalling in swap past 100 s.",
         body,
         defs,
@@ -1037,7 +1037,7 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
         text(
             margin,
             80,
-            "4.7 s on Mac, 11.5 s on iPhone" if narrow else "4.5 to 7.2 s on Mac M6, 10.9 to 11.5 s on iPhone 17 Pro",
+            "2.5 s on Mac, 6.8 s on iPhone" if narrow else "2.5 to 3.7 s on Mac M6, 6.5 to 6.8 s on iPhone 17 Pro",
             size=20.5 if narrow else 23.5,
             weight=600,
             family=DISPLAY,
@@ -1061,12 +1061,12 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
 
     x0 = margin + (98.0 if narrow else 166.0)
     x1 = width - margin - (74.0 if narrow else 244.0)
-    max_s = 12.0
+    max_s = 8.0
 
     def x_for(sec: float) -> float:
         return x0 + (sec / max_s) * (x1 - x0)
 
-    for tick in (0, 3, 6, 9, 12):
+    for tick in (0, 2, 4, 6, 8):
         tx = x_for(float(tick))
         body.append(
             f'<line x1="{num(tx)}" y1="{num(top - 8)}" x2="{num(tx)}" y2="{num(bottom)}" '
@@ -1124,7 +1124,7 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
     foot = (
         "Mac M6 & iPhone 17 Pro Release · vs PyTorch BF16"
         if narrow
-        else "Apple M6 (v1.0.0) & iPhone 17 Pro A19 Pro (v1.0.1) · PSNR & MS-SSIM vs PyTorch BF16 · benchmarks/HISTORY.md"
+        else f"Apple M6 & iPhone 17 Pro A19 Pro (v{measured.version}) · PSNR & MS-SSIM vs PyTorch BF16 · benchmarks/HISTORY.md"
     )
     body.append(text(width - margin, height - 20, foot, size=11.0, fill=MUTED, anchor="end"))
     return svg(
@@ -1132,8 +1132,8 @@ def tiers_chart(measured: Measured, *, narrow: bool = False) -> str:
         height,
         "Stage breakdown by Upcello model tier on Apple M6 and iPhone 17 Pro",
         "Stacked bar chart of VAE Encode, 50-Block DiT, and VAE Decode GPU latency: "
-        "Apple M6 Studio 4.71 s (43.90 dB), Reference 7.20 s (48.15 dB), "
-        "and iPhone 17 Pro A19 Pro Studio 11.52 s mean / 10.89 s best (43.98 dB, 512 MiB strip).",
+        "Apple M6 Studio 2.49 s (44.26 dB), Reference 3.73 s (48.53 dB), "
+        "and iPhone 17 Pro A19 Pro Studio 6.83 s mean / 6.55 s best (44.63 dB, 512 MiB strip).",
         body,
         defs,
     )
@@ -1181,7 +1181,7 @@ def architecture() -> str:
     stages = (
         ("FLUX.1 VAE Encode", "1024² tile to 128²×16 latent"),
         ("50-Block Kandinsky DiT", "1-step flow, 26 baked steps"),
-        ("Strip-Tiled VAE Decode", "bit-exact on 512 or 768 MiB"),
+        ("Strip-Tiled VAE Decode", "512 or 768 MiB (0.0 diff BF16)"),
     )
     stage_w, stage_gap = 236.0, 32.0
     for idx, (title, line) in enumerate(stages):
@@ -1196,7 +1196,7 @@ def architecture() -> str:
         text(
             56,
             428,
-            "Zero-copy UPCM v1 mmap weights, 2.4 ms warm MTL4Archive shaders, SmoothQuant W8A8 or lossless BF16",
+            "Zero-copy UPCM v1 mmap weights, mode-filtered MTL4Archive v3 (2.4 - 7.2 ms), Hybrid W8A8 or BF16",
             size=12.8,
             fill=SECONDARY,
         )
@@ -1273,7 +1273,7 @@ def architecture_narrow() -> str:
     stages = (
         ("FLUX.1 VAE Encode", "1024² tile to 128²×16 latent"),
         ("50-Block Kandinsky DiT", "1-step flow, 26 baked steps"),
-        ("Strip-Tiled VAE Decode", "bit-exact on 512 or 768 MiB"),
+        ("Strip-Tiled VAE Decode", "512 or 768 MiB (0.0 diff BF16)"),
     )
     body.append(_box(24, 292, width - 48, 330, stroke=PRISM, opacity=0.40, fill=DEEP, fill_opacity=0.62))
     body.append(text(42, 322, "UpcelloInferenceEngine", size=15, weight=600, family=MONO, fill=PRISM))
@@ -1286,7 +1286,7 @@ def architecture_narrow() -> str:
         if idx < len(stages) - 1:
             body.append(_arrow(width / 2, y + 62, width / 2, y + 76))
 
-    body.append(text(42, 610, "Zero-copy UPCM v1 · 2.4 ms warm PSOs", size=12.5, fill=SECONDARY))
+    body.append(text(42, 610, "Zero-copy UPCM v1 · 2.4 - 7.2 ms warm PSOs", size=12.5, fill=SECONDARY))
     body.append(_arrow(width / 2, 622, width / 2, 650))
     body.append(text(width / 2 + 12, 642, "≤ 128 MiB Hann ring", size=12, fill=MUTED))
 
@@ -1326,8 +1326,8 @@ def architecture_narrow() -> str:
 NUMBERS = (
     ("4.6B", "parameters", "50-block DiT + FLUX.1 VAE", PRISM),
     ("56.3T", "FLOPs per 1024² tile", "in a single deterministic step", GOLD),
-    ("512 MiB", "mobile placement heap", "0.000000 strip seam difference", LAVENDER),
-    ("2.4 ms", "warm shader startup", "36 Metal 4.1 kernels cached", PRISM),
+    ("512 MiB", "mobile placement heap", "0.000000 strip diff on Ref BF16", LAVENDER),
+    ("2.4 ms", "iPhone warm shader load", "7.2 ms Mac · MTL4Archive v3", PRISM),
     ("Swift 6", "strict memory safety", "actors own the GPU engine", GOLD),
     ("0", "lines of Python", "at runtime", LAVENDER),
 )
@@ -1364,8 +1364,8 @@ def numbers(columns: int = 3) -> str:
         width,
         height,
         "Upcello by the numbers",
-        "4.6 billion parameters, 56.3 TFLOPs per 1024x1024 tile, 512 MiB mobile placement heap with 0.000000 seam difference, "
-        "2.4 ms warm shader startup (36 Metal 4.1 kernels cached), Swift 6 strict memory safety, and zero lines of Python at runtime.",
+        "4.6 billion parameters, 56.3 TFLOPs per 1024x1024 tile, 512 MiB mobile placement heap with 0.000000 strip diff on Reference BF16, "
+        "2.4 ms iPhone / 7.2 ms Mac warm shader startup (mode-filtered MTL4Archive v3), Swift 6 strict memory safety, and zero lines of Python at runtime.",
         body,
         defs,
     )

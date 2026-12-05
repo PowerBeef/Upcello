@@ -1,0 +1,120 @@
+{
+  "deviceName": "Apple A19 Pro GPU",
+  "deviceModel": "iPhone18,1 (iPhone 17 Pro)",
+  "osVersion": "iOS 27.2.1",
+  "xcodeVersion": "Xcode 27.2",
+  "appVersion": "1.1.0 (110)",
+  "commit": "484bc06",
+  "psoArchiveVersion": "upcello-mtl4archive-v3",
+  "supportsApple10": true,
+  "supportsApple11": false,
+  "supportsMetal4": true,
+  "modelTierID": "kandinsky-sr2-studio",
+  "strip512Mode": true,
+  "heapMiB": 512,
+  "commandBufferCount": 15,
+  "smoke": {
+    "w8a8BenchTOPS": 10.26,
+    "w8a8MaxAbsError": 0.0,
+    "w4a16BenchTFLOPS": 4.55,
+    "w4a16MaxAbsError": 0.0,
+    "erfGeluExact": true
+  },
+  "psoLoad": {
+    "coldCompileMs512": 219.67,
+    "coldTotalInitMs512": 405.7,
+    "warmArchiveLoadMs512": 2.37,
+    "warmTotalInitMs512": 45.0
+  },
+  "oracleTile1024Strip512": {
+    "runs": 3,
+    "heapMiB": 512,
+    "bestTotalGpuMs": 6548.58,
+    "bestVaeEncMs": 776.81,
+    "bestDitMs": 4734.79,
+    "bestVaeDecMs": 1036.97,
+    "meanTotalGpuMs": 6828.15,
+    "meanVaeEncMs": 798.16,
+    "meanDitMs": 4947.32,
+    "meanVaeDecMs": 1082.67,
+    "effectiveTFLOPSMean": 8.24,
+    "effectiveTFLOPSBest": 8.59,
+    "peakFootprintMiB": 670.7,
+    "freeProcMemoryGiB": 5.34,
+    "thermalState": "nominal",
+    "parityVsPyTorchBF16": {
+      "psnrRgbDb": 44.628,
+      "ssim": 0.99331,
+      "msSsim": 0.99750,
+      "deltaE2000Mean": 0.5630,
+      "deltaE2000Below1Pct": 86.57,
+      "deltaE2000Below2Pct": 97.80,
+      "sharpnessRatio": 1.0045,
+      "maxSeamRatio": 0.981
+    },
+    "parityVsFull768": {
+      "psnrRgbDb": 46.030,
+      "mae": 0.002597,
+      "seamRatio": 1.014
+    },
+    "parityVsMacM6Studio512": {
+      "psnrRgbDb": 45.328,
+      "msSsim": 0.99802,
+      "deltaE2000Mean": 0.4794,
+      "deltaE2000Below1Pct": 89.57,
+      "deltaE2000Below2Pct": 98.26
+    }
+  },
+  "kernelProfileRun2": {
+    "totalGpuMilliseconds": 7090.01,
+    "totalWallMilliseconds": 7094.84,
+    "hostOverheadMilliseconds": 4.83,
+    "commandBufferCount": 15,
+    "thermalState": "nominal",
+    "buckets": [
+      { "id": "dit.flash_attn", "stage": "DiT", "gpuMilliseconds": 1758.02, "sharePercent": 24.8, "effectiveTFLOPS": 4.89 },
+      { "id": "dit.ff_out_w8_bf16", "stage": "DiT", "gpuMilliseconds": 1487.14, "sharePercent": 21.0, "effectiveTFLOPS": 7.22 },
+      { "id": "dit.ff_in_w8_bf16", "stage": "DiT", "gpuMilliseconds": 895.06, "sharePercent": 12.6, "effectiveTFLOPS": 12.00 },
+      { "id": "vae_dec.conv3x3", "stage": "VAE Dec", "dispatchCount": 324, "gpuMilliseconds": 833.58, "sharePercent": 11.8 },
+      { "id": "dit.qkv_linear", "stage": "DiT", "gpuMilliseconds": 640.01, "sharePercent": 9.0, "effectiveTFLOPS": 12.58 },
+      { "id": "vae_enc.conv3x3", "stage": "VAE Enc", "dispatchCount": 155, "gpuMilliseconds": 630.33, "sharePercent": 8.9 },
+      { "id": "dit.attn_out_linear", "stage": "DiT", "gpuMilliseconds": 285.09, "sharePercent": 4.0, "effectiveTFLOPS": 9.42 },
+      { "id": "vae_dec.groupnorm_silu", "stage": "VAE Dec", "dispatchCount": 728, "gpuMilliseconds": 144.86 },
+      { "id": "vae_enc.mid_flash_attn", "stage": "VAE Enc", "dispatchCount": 9, "gpuMilliseconds": 86.23, "effectiveTFLOPS": 6.38 },
+      { "id": "vae_dec.mid_flash_attn", "stage": "VAE Dec", "dispatchCount": 9, "gpuMilliseconds": 84.76, "effectiveTFLOPS": 6.49 },
+      { "id": "vae_enc.groupnorm_silu", "stage": "VAE Enc", "dispatchCount": 206, "gpuMilliseconds": 84.52 },
+      { "id": "dit.adaln_quant", "stage": "DiT", "gpuMilliseconds": 38.02 },
+      { "id": "dit.attn_out_quant", "stage": "DiT", "gpuMilliseconds": 21.72 }
+    ]
+  },
+  "multiTileCheckpointResume": {
+    "tiles": 2,
+    "pngTotalGpuMs": 13534.3,
+    "heicTotalGpuMs": 14520.9,
+    "gpsStrippedVerified": true,
+    "displayP3AndMetadataPreserved": true,
+    "resumedVsUninterruptedMaxAbsError": 0.0,
+    "resumedVsUninterruptedSsim": 1.0,
+    "resumedVsUninterruptedMsSsim": 1.0,
+    "resumedVsUninterruptedDeltaE2000": 0.0,
+    "meanSeamRatio": 0.932
+  },
+  "soak4K4096x4096": {
+    "tiles": 25,
+    "heapMiB": 512,
+    "totalGpuSeconds": 242.34,
+    "totalWallSeconds": 247.65,
+    "nonGpuOverheadSeconds": 5.31,
+    "meanTileGpuMs": 9693.3,
+    "tile1GpuMs": 8475.8,
+    "tile25GpuMs": 10269.5,
+    "peakFootprintMiB": 953.15,
+    "minFreeProcMemoryGiB": 5.08,
+    "startThermalState": "nominal",
+    "endThermalState": "fair",
+    "nominalTileCount": 5,
+    "fairTileCount": 20,
+    "seamBoundariesChecked": 28,
+    "meanSeamRatio": 1.038
+  }
+}
