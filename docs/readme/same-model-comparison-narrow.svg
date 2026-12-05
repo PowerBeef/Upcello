@@ -8,7 +8,7 @@
 <text x="24" y="95" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#C7C2B8">Seconds per 1024² tile on Kandinsky-ImageSR-2.0,</text>
 <text x="24" y="113" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#9E998C">lower is faster</text>
 <text x="24" y="162" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#F2F0EB">Upcello 1.1.0 · Studio</text>
-<text x="376" y="162" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#7AC4BA" text-anchor="end">4.8 GB · zero swap</text>
+<text x="376" y="162" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#7AC4BA" text-anchor="end">5.1 GB · zero swap</text>
 <path d="M24 172 h5.77 a4.5 4.5 0 0 1 4.5 4.5 v9 a4.5 4.5 0 0 1 -4.5 4.5 h-5.77 z" fill="#5BB8AC"/>
 <text x="42.27" y="185.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#F2F0EB">2.49 s</text>
 <text x="24" y="206" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#9E998C">Native Metal 4.1 · Hybrid W8A8 &amp; INT8 VAE</text>

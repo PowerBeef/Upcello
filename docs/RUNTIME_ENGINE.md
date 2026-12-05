@@ -127,7 +127,7 @@ See [`benchmarks/HISTORY.md`](../benchmarks/HISTORY.md) for full real-silicon re
 | Tier (`UPCM` v1, `v1.1.0`) | Weights (`mmap`) | Activation Heap | Metal Working Set & Dirty Footprint | **Measured `1024²` Tile (Mean / Best)** | E2E PSNR / MS-SSIM vs. BF16 |
 |---|---:|---:|---:|---:|---:|
 | **`kandinsky-sr2-studio`** *(iPhone 17 Pro 12 GB, Default)* | `3.91 GiB` (`4.20 GB`, clean mmap) | `512 MiB` (Strip) | **`670.7 MiB`** dirty (`5.34 GiB` free) | **`6.83 s`** / **`6.55 s`** (`8.24` / `8.59 TF`) | **`44.63 dB`** · `0.9975` (`0.563` ΔE₀₀) |
-| **`kandinsky-sr2-studio`** *(Mac M6 16 GB, Default)* | `3.91 GiB` (`4.20 GB`, clean mmap) | `768 MiB` (Full) | `4.8 GB` working set · **`935.6 MiB`** dirty RSS | **`2.49 s`** / **`2.48 s`** (`22.58` / `22.65 TF`) | **`44.26 dB`** · `0.9974` (`0.567` ΔE₀₀) |
+| **`kandinsky-sr2-studio`** *(Mac M6 16 GB, Default)* | `3.91 GiB` (`4.20 GB`, clean mmap) | `768 MiB` (Full) | `5.1 GB` working set · **`935.6 MiB`** dirty RSS | **`2.49 s`** / **`2.48 s`** (`22.58` / `22.65 TF`) | **`44.26 dB`** · `0.9974` (`0.567` ΔE₀₀) |
 | **`kandinsky-sr2-studio`** *(Mac M6 16 GB, Strip)* | `3.91 GiB` (`4.20 GB`, clean mmap) | `512 MiB` (Strip) | **`934.2 MiB`** dirty RSS (`+19 ms` vs 768M) | **`2.51 s`** / **`2.51 s`** (`22.40 TF`) | **`44.18 dB`** · `0.9974` (`0.571` ΔE₀₀) |
 | **`kandinsky-sr2-reference`** *(Mac M6 16 GB, Optional)* | `7.57 GiB` (`8.13 GB`, clean mmap) | `768 MiB` (Full) | `9.0 GB` working set · **`887.9 MiB`** dirty RSS | **`3.73 s`** / **`3.72 s`** (`15.09 TF`) | **`48.53 dB`** · `0.9986` (`0.414` ΔE₀₀) |
 

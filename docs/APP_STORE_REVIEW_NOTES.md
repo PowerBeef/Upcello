@@ -2,7 +2,7 @@
 
 Paste ONLY the block inside the fenced section below into **App Store Connect > App Version > App Review Information > Notes**.
 
-- **Hard Limit:** `4,000` UTF-8 bytes (verified `< 3,850` bytes below).
+- **Hard Limit:** `4,000` UTF-8 bytes (verified `< 3,950` bytes below).
 - **Attachment Required:** Upload a real-device physical iPhone 17 Pro (iOS 27.2.1) screen recording (`.mp4`/`.mov`) directly into **App Store Connect > Version > App Review Information > Attachment** showing launch, model download/ready state, photo selection, 1-tile preview, 4x upscale, Split-Curtain inspection, `Save to Photos` permission prompt, Export Sheet, and Settings.
 - **Release Mode:** Choose **Manual Release (`Pending Developer Release`)** for v1.1.0 first submission.
 

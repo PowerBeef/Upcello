@@ -887,7 +887,7 @@ def same_model_comparison(measured: Measured, *, narrow: bool = False) -> str:
         width,
         height,
         "Same 4.6B Kandinsky-ImageSR-2.0 model across runtimes on Apple M6 16 GB",
-        "Bar chart comparing seconds per 1024x1024 tile and memory footprint on Apple M6 16 GB: Upcello Studio 2.49 s (4.8 GB), "
+        "Bar chart comparing seconds per 1024x1024 tile and memory footprint on Apple M6 16 GB: Upcello Studio 2.49 s (5.1 GB), "
         "Upcello Reference 3.73 s (9.0 GB), Block-Streaming PyTorch MPS 34.19 s, "
         "ComfyUI/Diffusers stage-offload 60.67 s, and resident Diffusers stalling in swap past 100 s.",
         body,
