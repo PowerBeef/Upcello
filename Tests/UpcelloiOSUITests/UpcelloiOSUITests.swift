@@ -205,11 +205,19 @@ final class UpcelloiOSUITests: XCTestCase {
         app.launch()
         dismissOnboardingIfShown()
 
-        // If bootstrap() didn't already ingest the staged batch, explicitly deliver the Share Extension URL
+        // If bootstrap() didn't already ingest the staged batch, explicitly deliver the Share Extension URL.
+        // Also handle the case where bootstrap() ingested the batch with a collapsed control deck.
         let upscaleBtn = app.buttons["ios_studio_upscaleButton"].firstMatch
-        if !upscaleBtn.waitForExistence(timeout: 5) {
+        let expandDeckBtn = app.buttons["ios_studio_expandDeckButton"].firstMatch
+        let studioLoadedInitially = waitForCondition(timeout: 8, pollInterval: 0.4) {
+            upscaleBtn.exists || expandDeckBtn.exists
+        }
+        if !studioLoadedInitially {
             let importURL = URL(string: "upcello://import/11111111-2222-3333-4444-555555555555")!
             app.open(importURL)
+        }
+        if !upscaleBtn.exists && expandDeckBtn.waitForExistence(timeout: 3) {
+            expandDeckBtn.tap()
         }
 
         XCTAssertTrue(

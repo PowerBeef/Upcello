@@ -467,8 +467,13 @@ struct UpcelloMetal4EngineOpaque {
     id<MTL4CommandBuffer> cmdBuf = nil;
     id<MTL4ArgumentTable> argTable = nil;
     id<MTL4Compiler> compiler = nil;
+    id<MTLLibrary> vaeLib = nil;
     id<MTL4Archive> loadedArchive = nil;
     MTL4CompilerTaskOptions *lookupTaskOpts = nil;
+    bool supportsApple11 = false;
+    bool initialStrip512 = false;
+    bool vaePSOs768Ready = false;
+    bool vaePSOs512Ready = false;
     bool psoArchiveHit = false;
     bool psoArchiveHadMiss = false;
     double psoCompileMilliseconds = 0.0;
@@ -1512,7 +1517,15 @@ struct PSOBatchItem {
 void collectVAEPSOs(
     UpcelloMetal4EngineOpaque *eng,
     id<MTLLibrary> vaeLib,
+    bool forStrip512,
+    bool includeCommon,
     std::vector<PSOBatchItem> &outBatch
+);
+
+bool ensureVAEPSOsReady(
+    UpcelloMetal4EngineOpaque *eng,
+    bool forStrip512,
+    NSString **outError
 );
 
 bool initVAEWeightsAndHeap(

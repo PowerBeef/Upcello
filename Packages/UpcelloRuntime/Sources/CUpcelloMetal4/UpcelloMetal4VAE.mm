@@ -2030,12 +2030,16 @@ namespace upcello {
 void collectVAEPSOs(
     UpcelloMetal4EngineOpaque *eng,
     id<MTLLibrary> vaeLib,
+    bool forStrip512,
+    bool includeCommon,
     std::vector<PSOBatchItem> &outBatch
 ) {
     auto add = [&](NSString *fnName, NSUInteger reqThreads, __strong id<MTLComputePipelineState> *slot) {
+        if (*slot != nil) return;
         outBatch.push_back(PSOBatchItem{vaeLib, fnName, reqThreads, true, slot});
     };
     auto addConvSpec = [&](NSString *fnName, uint32_t epMode, bool emitGN, __strong id<MTLComputePipelineState> *slot) {
+        if (*slot != nil) return;
         NSString *specName = [NSString stringWithFormat:@"%@_o%u_w%u_h%u_t%u_ep%u_gn%u",
                               fnName, kVaeConvOTileHost, kVaeConvWTileHost, kVaeConvHTileHost, kVaeConvThreadsHost, epMode, emitGN ? 1u : 0u];
         outBatch.push_back(PSOBatchItem{
@@ -2044,6 +2048,7 @@ void collectVAEPSOs(
         });
     };
     auto addUpConvSpec = [&](NSString *fnName, uint32_t oTile, uint32_t wTile, bool emitGN, __strong id<MTLComputePipelineState> *slot) {
+        if (*slot != nil) return;
         NSString *specName = [NSString stringWithFormat:@"%@_o%u_w%u_h%u_t%u_gn%u",
                               fnName, oTile, wTile, kVaeUpConvHTileHost, kVaeUpConvThreadsHost, emitGN ? 1u : 0u];
         outBatch.push_back(PSOBatchItem{
@@ -2051,72 +2056,8 @@ void collectVAEPSOs(
             makeVAEUpConvConstants(emitGN), specName
         });
     };
-
-    // Note: reqThreads > 0 sets requiredThreadsPerThreadgroup = (reqThreads, 1, 1) (1D TGs ONLY!).
-    // 2D TGs such as (32, 8, 1) MUST pass reqThreads = 0!
-    add(@"vae_rgb_nchw_to_conv_in3",          256, &eng->psoVaeRgbToConvIn3);
-    add(@"vae_encoder_conv_out_16",           128, &eng->psoVaeEncConvOut16);
-    add(@"vae_decoder_gn_conv_out_rgb",       256, &eng->psoVaeDecGNConvOutRgb);
-    add(@"vae_gn_stats_partial_v2",           256, &eng->psoVaeGNPartialV2);
-    add(@"vae_gn_stats_finalize",             32,  &eng->psoVaeGNFinalize);
-    add(@"vae_gn_stats_finalize_256",         256, &eng->psoVaeGNFinalize256);
-    add(@"vae_gn_apply",                      0,   &eng->psoVaeGNApply);
-
-    addConvSpec(@"vae_conv3x3_s1_128x128",   0u, false, &eng->psoVaeConvS1_128_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s1_128x128",   0u, true,  &eng->psoVaeConvS1_128_ep[0][1]);
-    addConvSpec(@"vae_conv3x3_s1_128x128",   1u, false, &eng->psoVaeConvS1_128_ep[1][0]);
-    addConvSpec(@"vae_conv3x3_s1_128x128",   1u, true,  &eng->psoVaeConvS1_128_ep[1][1]);
-    addConvSpec(@"vae_conv3x3_s1_256x256",   0u, false, &eng->psoVaeConvS1_256_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s1_256x256",   0u, true,  &eng->psoVaeConvS1_256_ep[0][1]);
-    addConvSpec(@"vae_conv3x3_s1_256x256",   1u, false, &eng->psoVaeConvS1_256_ep[1][0]);
-    addConvSpec(@"vae_conv3x3_s1_256x256",   1u, true,  &eng->psoVaeConvS1_256_ep[1][1]);
-    addConvSpec(@"vae_conv3x3_s1_512x512",   0u, false, &eng->psoVaeConvS1_512_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s1_512x512",   0u, true,  &eng->psoVaeConvS1_512_ep[0][1]);
-    addConvSpec(@"vae_conv3x3_s1_512x512",   1u, false, &eng->psoVaeConvS1_512_ep[1][0]);
-    addConvSpec(@"vae_conv3x3_s1_512x512",   1u, true,  &eng->psoVaeConvS1_512_ep[1][1]);
-    addConvSpec(@"vae_conv3x3_s1_512x512",   2u, false, &eng->psoVaeConvS1_512_ep[2][0]);
-    addConvSpec(@"vae_conv3x3_s1_512x34",    0u, false, &eng->psoVaeConvS1_512x34_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s1_512x34",    0u, true,  &eng->psoVaeConvS1_512x34_ep[0][1]);
-    addConvSpec(@"vae_conv3x3_s1_512x34",    1u, false, &eng->psoVaeConvS1_512x34_ep[1][0]);
-    addConvSpec(@"vae_conv3x3_s1_512x34",    1u, true,  &eng->psoVaeConvS1_512x34_ep[1][1]);
-    addConvSpec(@"vae_conv3x3_s1_512x34",    2u, false, &eng->psoVaeConvS1_512x34_ep[2][0]);
-    addConvSpec(@"vae_conv3x3_s1_1024x1024", 0u, false, &eng->psoVaeConvS1_1024_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s1_1024x1024", 1u, false, &eng->psoVaeConvS1_1024_ep[1][0]);
-    addConvSpec(@"vae_conv3x3_s1_1024x68",   0u, false, &eng->psoVaeConvS1_1024x68_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s1_1024x66",   0u, false, &eng->psoVaeConvS1_1024x66_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s1_1024x66",   0u, true,  &eng->psoVaeConvS1_1024x66_ep[0][1]);
-    addConvSpec(@"vae_conv3x3_s1_1024x66",   1u, false, &eng->psoVaeConvS1_1024x66_ep[1][0]);
-    addConvSpec(@"vae_conv3x3_s1_1024x66",   1u, true,  &eng->psoVaeConvS1_1024x66_ep[1][1]);
-    addConvSpec(@"vae_conv3x3_s1_1024x34",   0u, false, &eng->psoVaeConvS1_1024x34_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s1_1024x34",   1u, false, &eng->psoVaeConvS1_1024x34_ep[1][0]);
-    addConvSpec(@"vae_conv3x3_s1_1024x34",   1u, true,  &eng->psoVaeConvS1_1024x34_ep[1][1]);
-    addConvSpec(@"vae_conv3x3_s1_1024x18",   0u, false, &eng->psoVaeConvS1_1024x18_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s1_1024x960",  1u, false, &eng->psoVaeConvS1_1024x960_ep[1][0]);
-    addConvSpec(@"vae_conv3x3_s2_256x256",   0u, false, &eng->psoVaeConvS2_256_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s2_256x256",   0u, true,  &eng->psoVaeConvS2_256_ep[0][1]);
-    addConvSpec(@"vae_conv3x3_s2_512x512",   0u, false, &eng->psoVaeConvS2_512_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s2_512x512",   0u, true,  &eng->psoVaeConvS2_512_ep[0][1]);
-    addConvSpec(@"vae_conv3x3_s2_1024x1024", 0u, false, &eng->psoVaeConvS2_1024_ep[0][0]);
-    addConvSpec(@"vae_conv3x3_s2_1024x1024", 0u, true,  &eng->psoVaeConvS2_1024_ep[0][1]);
-
-    addUpConvSpec(@"vae_upconv2x2_128x128",  64u, 16u, false, &eng->psoVaeUpConv2x2_128);
-    addUpConvSpec(@"vae_upconv2x2_128x128",  64u, 16u, true,  &eng->psoVaeUpConv2x2_128_gn);
-    addUpConvSpec(@"vae_upconv2x2_256x256", 128u,  8u, false, &eng->psoVaeUpConv2x2_256);
-    addUpConvSpec(@"vae_upconv2x2_256x256", 128u,  8u, true,  &eng->psoVaeUpConv2x2_256_gn);
-    addUpConvSpec(@"vae_upconv2x2_512x512",  64u, 16u, false, &eng->psoVaeUpConv2x2_512);
-    addUpConvSpec(@"vae_upconv2x2_512x512",  64u, 16u, true,  &eng->psoVaeUpConv2x2_512_gn);
-    add(@"vae_conv1x1_hwio_bf16",             128, &eng->psoVaeConv1x1);
-    add(@"vae_linear_bf16",                   128, &eng->psoVaeLinear);
-    add(@"vae_linear_qkv_split_512_bf16",     128, &eng->psoVaeLinearQKVSplit512);
-    add(@"vae_upsample_nearest_2x",           0,   &eng->psoVaeUpsample2x);
-    add(@"vae_gather_strip_with_saved",       0,   &eng->psoVaeGatherStrip);
-    add(@"vae_mid_flash_attention_d512_8sg",  256, &eng->psoVaeMidFlashAttn8SG);
-    add(@"vae_quant64_and_gn_stats",          256, &eng->psoVaeQuant64AndGNStats);
-    add(@"vae_dequant64_gather_strip",        0,   &eng->psoVaeDequant64GatherStrip);
-    add(@"vae_dequant64_gn_apply_strip",      0,   &eng->psoVaeDequant64GNApplyStrip);
-
-    // Phase 3A V5 (Studio-only asymmetric 255-level SiLU INT8 Conv3x3 + 32-TG quant + INT8-QK Mid-Attn)
     auto addConvI8Spec = [&](NSString *fnName, uint32_t epMode, bool emitGN, __strong id<MTLComputePipelineState> *slot) {
+        if (*slot != nil) return;
         NSString *specName = [NSString stringWithFormat:@"%@_asym_o%u_w%u_h%u_t%u_ep%u_gn%u",
                               fnName, kVaeConvOTileHost, kVaeConvWTileHost, kVaeConvHTileHost, kVaeConvThreadsHost, epMode, emitGN ? 1u : 0u];
         outBatch.push_back(PSOBatchItem{
@@ -2124,37 +2065,213 @@ void collectVAEPSOs(
             makeVAEConvConstants(epMode, emitGN), specName
         });
     };
-    addConvI8Spec(@"vae_conv3x3_i8_s1_128x128", 0u, false, &eng->psoVaeConvI8S1_128_ep[0][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_128x128", 0u, true,  &eng->psoVaeConvI8S1_128_ep[0][1]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_128x128", 1u, false, &eng->psoVaeConvI8S1_128_ep[1][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_128x128", 1u, true,  &eng->psoVaeConvI8S1_128_ep[1][1]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_256x256", 0u, false, &eng->psoVaeConvI8S1_256_ep[0][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_256x256", 0u, true,  &eng->psoVaeConvI8S1_256_ep[0][1]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_256x256", 1u, false, &eng->psoVaeConvI8S1_256_ep[1][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_256x256", 1u, true,  &eng->psoVaeConvI8S1_256_ep[1][1]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_512x512", 0u, false, &eng->psoVaeConvI8S1_512_ep[0][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_512x512", 0u, true,  &eng->psoVaeConvI8S1_512_ep[0][1]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_512x512", 1u, false, &eng->psoVaeConvI8S1_512_ep[1][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_512x512", 1u, true,  &eng->psoVaeConvI8S1_512_ep[1][1]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_512x512", 2u, false, &eng->psoVaeConvI8S1_512_ep[2][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_512x34",  0u, false, &eng->psoVaeConvI8S1_512x34_ep[0][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_512x34",  0u, true,  &eng->psoVaeConvI8S1_512x34_ep[0][1]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_512x34",  1u, false, &eng->psoVaeConvI8S1_512x34_ep[1][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_512x34",  1u, true,  &eng->psoVaeConvI8S1_512x34_ep[1][1]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_512x34",  2u, false, &eng->psoVaeConvI8S1_512x34_ep[2][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_1024x66", 0u, false, &eng->psoVaeConvI8S1_1024x66_ep[0][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_1024x66", 0u, true,  &eng->psoVaeConvI8S1_1024x66_ep[0][1]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_1024x66", 1u, false, &eng->psoVaeConvI8S1_1024x66_ep[1][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_1024x66", 1u, true,  &eng->psoVaeConvI8S1_1024x66_ep[1][1]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_1024x34", 0u, false, &eng->psoVaeConvI8S1_1024x34_ep[0][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_1024x34", 1u, false, &eng->psoVaeConvI8S1_1024x34_ep[1][0]);
-    addConvI8Spec(@"vae_conv3x3_i8_s1_1024x34", 1u, true,  &eng->psoVaeConvI8S1_1024x34_ep[1][1]);
-    add(@"vae_gn_silu_absmax_32tg",                 256, &eng->psoVaeGNSiLUAbsMax32);
-    add(@"vae_gn_apply_quant_i8",                   0,   &eng->psoVaeGNApplyQuantI8);
-    add(@"vae_dequant64_gn_silu_absmax_32tg",       256, &eng->psoVaeDequant64GNSiLUAbsMax32);
-    add(@"vae_dequant64_gn_apply_quant_i8",         0,   &eng->psoVaeDequant64GNApplyQuantI8);
-    add(@"vae_quant_qk_512_i8",                     256, &eng->psoVaeQuantQK512I8);
-    add(@"vae_mid_flash_attention_d512_i8qk_8sg",   256, &eng->psoVaeMidFlashAttnI8QK8SG);
+
+    const bool isRef = (eng->tierId == 3u);
+
+    // Note: reqThreads > 0 sets requiredThreadsPerThreadgroup = (reqThreads, 1, 1) (1D TGs ONLY!).
+    // 2D TGs such as (32, 8, 1) MUST pass reqThreads = 0!
+    if (includeCommon) {
+        add(@"vae_rgb_nchw_to_conv_in3",          256, &eng->psoVaeRgbToConvIn3);
+        add(@"vae_encoder_conv_out_16",           128, &eng->psoVaeEncConvOut16);
+        add(@"vae_decoder_gn_conv_out_rgb",       256, &eng->psoVaeDecGNConvOutRgb);
+        add(@"vae_gn_stats_partial_v2",           256, &eng->psoVaeGNPartialV2);
+        add(@"vae_gn_stats_finalize",             32,  &eng->psoVaeGNFinalize);
+        add(@"vae_gn_stats_finalize_256",         256, &eng->psoVaeGNFinalize256);
+        add(@"vae_gn_apply",                      0,   &eng->psoVaeGNApply);
+        add(@"vae_conv1x1_hwio_bf16",             128, &eng->psoVaeConv1x1);
+        add(@"vae_linear_bf16",                   128, &eng->psoVaeLinear);
+        add(@"vae_linear_qkv_split_512_bf16",     128, &eng->psoVaeLinearQKVSplit512);
+
+        addConvSpec(@"vae_conv3x3_s1_128x128",   0u, false, &eng->psoVaeConvS1_128_ep[0][0]);
+        addConvSpec(@"vae_conv3x3_s1_128x128",   0u, true,  &eng->psoVaeConvS1_128_ep[0][1]);
+        addConvSpec(@"vae_conv3x3_s1_128x128",   1u, false, &eng->psoVaeConvS1_128_ep[1][0]);
+        addConvSpec(@"vae_conv3x3_s1_128x128",   1u, true,  &eng->psoVaeConvS1_128_ep[1][1]);
+        addConvSpec(@"vae_conv3x3_s1_256x256",   0u, false, &eng->psoVaeConvS1_256_ep[0][0]);
+        addConvSpec(@"vae_conv3x3_s1_256x256",   1u, false, &eng->psoVaeConvS1_256_ep[1][0]);
+        addConvSpec(@"vae_conv3x3_s1_512x34",    0u, false, &eng->psoVaeConvS1_512x34_ep[0][0]);
+        addConvSpec(@"vae_conv3x3_s1_512x34",    1u, false, &eng->psoVaeConvS1_512x34_ep[1][0]);
+        addConvSpec(@"vae_conv3x3_s2_256x256",   0u, false, &eng->psoVaeConvS2_256_ep[0][0]);
+        addConvSpec(@"vae_conv3x3_s2_512x512",   0u, false, &eng->psoVaeConvS2_512_ep[0][0]);
+        addConvSpec(@"vae_conv3x3_s2_1024x1024", 0u, false, &eng->psoVaeConvS2_1024_ep[0][0]);
+
+        addUpConvSpec(@"vae_upconv2x2_128x128",  64u, 16u, true,  &eng->psoVaeUpConv2x2_128_gn);
+        addUpConvSpec(@"vae_upconv2x2_256x256", 128u,  8u, true,  &eng->psoVaeUpConv2x2_256_gn);
+
+        if (isRef) {
+            // Reference (tierId == 3): 100% BF16 throughout (zero INT8 Conv3x3 / INT8-QK / quant PSOs!)
+            addConvSpec(@"vae_conv3x3_s1_256x256", 0u, true,  &eng->psoVaeConvS1_256_ep[0][1]);
+            addConvSpec(@"vae_conv3x3_s1_256x256", 1u, true,  &eng->psoVaeConvS1_256_ep[1][1]);
+            addConvSpec(@"vae_conv3x3_s1_512x512", 0u, true,  &eng->psoVaeConvS1_512_ep[0][1]);
+            addConvSpec(@"vae_conv3x3_s1_512x34",  0u, true,  &eng->psoVaeConvS1_512x34_ep[0][1]);
+            addConvSpec(@"vae_conv3x3_s1_512x34",  1u, true,  &eng->psoVaeConvS1_512x34_ep[1][1]);
+            addConvSpec(@"vae_conv3x3_s1_512x34",  2u, false, &eng->psoVaeConvS1_512x34_ep[2][0]);
+            add(@"vae_mid_flash_attention_d512_8sg", 256, &eng->psoVaeMidFlashAttn8SG);
+        } else {
+            // Studio (tierId != 3): Phase 3A INT8 Conv3x3 (up1..3) + INT8-QK Mid-Attn (both Apple10 & Apple11!)
+            add(@"vae_quant_qk_512_i8",                   256, &eng->psoVaeQuantQK512I8);
+            add(@"vae_mid_flash_attention_d512_i8qk_8sg", 256, &eng->psoVaeMidFlashAttnI8QK8SG);
+            add(@"vae_gn_silu_absmax_32tg",               256, &eng->psoVaeGNSiLUAbsMax32);
+            add(@"vae_gn_apply_quant_i8",                 0,   &eng->psoVaeGNApplyQuantI8);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_256x256", 0u, false, &eng->psoVaeConvI8S1_256_ep[0][0]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_256x256", 0u, true,  &eng->psoVaeConvI8S1_256_ep[0][1]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_256x256", 1u, false, &eng->psoVaeConvI8S1_256_ep[1][0]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_256x256", 1u, true,  &eng->psoVaeConvI8S1_256_ep[1][1]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_512x512", 0u, true,  &eng->psoVaeConvI8S1_512_ep[0][1]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_512x34",  0u, false, &eng->psoVaeConvI8S1_512x34_ep[0][0]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_512x34",  0u, true,  &eng->psoVaeConvI8S1_512x34_ep[0][1]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_512x34",  1u, false, &eng->psoVaeConvI8S1_512x34_ep[1][0]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_512x34",  1u, true,  &eng->psoVaeConvI8S1_512x34_ep[1][1]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_512x34",  2u, false, &eng->psoVaeConvI8S1_512x34_ep[2][0]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_1024x34", 0u, false, &eng->psoVaeConvI8S1_1024x34_ep[0][0]);
+        }
+    }
+
+    // Heap-mode-specific PSOs (768 MiB full vs 512 MiB strip; alternate mode compiled lazily only if flipped at runtime)
+    if (!forStrip512) {
+        addUpConvSpec(@"vae_upconv2x2_512x512", 64u, 16u, true, &eng->psoVaeUpConv2x2_512_gn);
+        addConvSpec(@"vae_conv3x3_s1_1024x66", 0u, false, &eng->psoVaeConvS1_1024x66_ep[0][0]);
+        addConvSpec(@"vae_conv3x3_s1_1024x66", 1u, false, &eng->psoVaeConvS1_1024x66_ep[1][0]);
+        if (isRef) {
+            addConvSpec(@"vae_conv3x3_s1_1024x66", 0u, true,  &eng->psoVaeConvS1_1024x66_ep[0][1]);
+            addConvSpec(@"vae_conv3x3_s1_1024x66", 1u, true,  &eng->psoVaeConvS1_1024x66_ep[1][1]);
+            addConvSpec(@"vae_conv3x3_s1_1024x34", 0u, false, &eng->psoVaeConvS1_1024x34_ep[0][0]);
+        } else {
+            addConvI8Spec(@"vae_conv3x3_i8_s1_1024x66", 0u, false, &eng->psoVaeConvI8S1_1024x66_ep[0][0]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_1024x66", 0u, true,  &eng->psoVaeConvI8S1_1024x66_ep[0][1]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_1024x66", 1u, false, &eng->psoVaeConvI8S1_1024x66_ep[1][0]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_1024x66", 1u, true,  &eng->psoVaeConvI8S1_1024x66_ep[1][1]);
+        }
+    } else {
+        addConvSpec(@"vae_conv3x3_s1_1024x34",   0u, false, &eng->psoVaeConvS1_1024x34_ep[0][0]);
+        addConvSpec(@"vae_conv3x3_s1_1024x18",   0u, false, &eng->psoVaeConvS1_1024x18_ep[0][0]);
+        addConvSpec(@"vae_conv3x3_s1_1024x960",  1u, false, &eng->psoVaeConvS1_1024x960_ep[1][0]);
+        addConvSpec(@"vae_conv3x3_s1_1024x1024", 1u, false, &eng->psoVaeConvS1_1024_ep[1][0]);
+        if (isRef) {
+            add(@"vae_upsample_nearest_2x",     0, &eng->psoVaeUpsample2x);
+            add(@"vae_gather_strip_with_saved", 0, &eng->psoVaeGatherStrip);
+            addConvSpec(@"vae_conv3x3_s1_1024x68", 0u, false, &eng->psoVaeConvS1_1024x68_ep[0][0]);
+            addConvSpec(@"vae_conv3x3_s1_1024x66", 0u, false, &eng->psoVaeConvS1_1024x66_ep[0][0]);
+            addConvSpec(@"vae_conv3x3_s1_1024x66", 1u, false, &eng->psoVaeConvS1_1024x66_ep[1][0]);
+        } else {
+            addUpConvSpec(@"vae_upconv2x2_512x512", 64u, 16u, false, &eng->psoVaeUpConv2x2_512);
+            add(@"vae_quant64_and_gn_stats",           256, &eng->psoVaeQuant64AndGNStats);
+            add(@"vae_dequant64_gather_strip",         0,   &eng->psoVaeDequant64GatherStrip);
+            add(@"vae_dequant64_gn_silu_absmax_32tg",  256, &eng->psoVaeDequant64GNSiLUAbsMax32);
+            add(@"vae_dequant64_gn_apply_quant_i8",    0,   &eng->psoVaeDequant64GNApplyQuantI8);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_1024x34", 1u, false, &eng->psoVaeConvI8S1_1024x34_ep[1][0]);
+            addConvI8Spec(@"vae_conv3x3_i8_s1_1024x34", 1u, true,  &eng->psoVaeConvI8S1_1024x34_ep[1][1]);
+        }
+    }
+}
+
+bool ensureVAEPSOsReady(
+    UpcelloMetal4EngineOpaque *eng,
+    bool forStrip512,
+    NSString **outError
+) {
+    if (!eng || !eng->hasVAE) return true;
+    if (forStrip512 ? eng->vaePSOs512Ready : eng->vaePSOs768Ready) {
+        return true;
+    }
+    if (eng->vaeLib == nil || eng->compiler == nil) {
+        if (outError) *outError = @"VAE library or compiler unavailable for lazy PSO compilation.";
+        return false;
+    }
+
+    std::vector<PSOBatchItem> lazyBatch;
+    lazyBatch.reserve(16);
+    collectVAEPSOs(eng, eng->vaeLib, forStrip512, /*includeCommon=*/false, lazyBatch);
+    if (lazyBatch.empty()) {
+        if (forStrip512) eng->vaePSOs512Ready = true;
+        else eng->vaePSOs768Ready = true;
+        return true;
+    }
+
+    struct LazyPSOState {
+        std::mutex mtx;
+        NSError *firstErr = nil;
+        bool anyFailed = false;
+    };
+    auto state = std::make_shared<LazyPSOState>();
+    dispatch_group_t grp = dispatch_group_create();
+    NSMutableArray<id<MTL4CompilerTask>> *tasks = [NSMutableArray arrayWithCapacity:lazyBatch.size()];
+    NSMutableArray<MTL4ComputePipelineDescriptor *> *descs = [NSMutableArray arrayWithCapacity:lazyBatch.size()];
+
+    for (const PSOBatchItem &item : lazyBatch) {
+        MTL4LibraryFunctionDescriptor *fn = [[MTL4LibraryFunctionDescriptor alloc] init];
+        fn.library = item.library;
+        fn.name = item.fnName;
+        MTL4ComputePipelineDescriptor *pd = [[MTL4ComputePipelineDescriptor alloc] init];
+        if (item.constantValues != nil) {
+            MTL4SpecializedFunctionDescriptor *specFn = [[MTL4SpecializedFunctionDescriptor alloc] init];
+            specFn.functionDescriptor = fn;
+            specFn.constantValues = item.constantValues;
+            specFn.specializedName = item.specializedName ?: item.fnName;
+            pd.computeFunctionDescriptor = specFn;
+        } else {
+            pd.computeFunctionDescriptor = fn;
+        }
+        pd.threadGroupSizeIsMultipleOfThreadExecutionWidth = item.tgMultipleOf32 ? YES : NO;
+        if (item.reqThreads > 0) {
+            pd.requiredThreadsPerThreadgroup = MTLSizeMake(item.reqThreads, 1, 1);
+        }
+
+        if (eng->loadedArchive != nil) {
+            NSError *archErr = nil;
+            id<MTLComputePipelineState> cached = [eng->loadedArchive newComputePipelineStateWithDescriptor:pd error:&archErr];
+            if (cached != nil) {
+                *(item.targetSlot) = cached;
+                continue;
+            }
+        }
+
+        [descs addObject:pd];
+        __strong id<MTLComputePipelineState> *slot = item.targetSlot;
+        NSString *nameCopy = item.specializedName ?: item.fnName;
+        dispatch_group_enter(grp);
+        id<MTL4CompilerTask> task = [eng->compiler newComputePipelineStateWithDescriptor:pd
+                                                                     compilerTaskOptions:eng->lookupTaskOpts
+                                                                       completionHandler:^(id<MTLComputePipelineState> pso, NSError *err) {
+            {
+                std::lock_guard<std::mutex> lk(state->mtx);
+                if (pso != nil) {
+                    *slot = pso;
+                } else {
+                    state->anyFailed = true;
+                    if (state->firstErr == nil) {
+                        state->firstErr = err ?: [NSError errorWithDomain:@"UpcelloVAE" code:31
+                                                                 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Lazy VAE PSO compile failed for '%@'.", nameCopy]}];
+                    }
+                }
+            }
+            dispatch_group_leave(grp);
+        }];
+        if (task != nil) {
+            [tasks addObject:task];
+        }
+    }
+
+    for (id<MTL4CompilerTask> task in tasks) {
+        [task waitUntilCompleted];
+    }
+    dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+    [tasks removeAllObjects];
+    [descs removeAllObjects];
+
+    if (state->anyFailed) {
+        if (outError) *outError = state->firstErr.localizedDescription ?: @"Lazy VAE PSO compilation failed.";
+        return false;
+    }
+    for (const PSOBatchItem &item : lazyBatch) {
+        if (*(item.targetSlot) == nil) {
+            if (outError) *outError = [NSString stringWithFormat:@"Missing lazily compiled VAE PSO '%@'.", item.specializedName ?: item.fnName];
+            return false;
+        }
+    }
+
+    if (forStrip512) eng->vaePSOs512Ready = true;
+    else eng->vaePSOs768Ready = true;
+    return true;
 }
 
 bool initVAEWeightsAndHeap(
@@ -2688,6 +2805,10 @@ UpcelloEngineRunReport upcello_engine_run_vae_encode_tile(
             engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::VAEEnc)] = 0.0;
         }
         NSString *errText = nil;
+        if (!ensureVAEPSOsReady(engine, useStrip, &errText)) {
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Enc lazy PSO init failed: %@", errText]);
+            return report;
+        }
 
         auto runCB = [&](void (^work)(id<MTL4ComputeCommandEncoder>)) -> bool {
             return submitEngineCB(
@@ -2892,6 +3013,10 @@ UpcelloEngineRunReport upcello_engine_run_vae_decode_tile(
             engine->stageGpuMs[static_cast<size_t>(UpcelloMetal4EngineOpaque::CBStageKind::VAEDec)] = 0.0;
         }
         NSString *errText = nil;
+        if (!ensureVAEPSOsReady(engine, useStrip, &errText)) {
+            copyErr(report.errorMessage, [NSString stringWithFormat:@"VAE Dec lazy PSO init failed: %@", errText]);
+            return report;
+        }
 
         // If caller supplied external zHrInNCHW (standalone decode test), convert to dec_in_nhwc BF16 -> vaeBufDecIn
         if (zHrInNCHW != nullptr) {

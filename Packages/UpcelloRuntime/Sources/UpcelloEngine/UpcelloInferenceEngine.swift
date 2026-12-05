@@ -388,14 +388,37 @@ public actor UpcelloInferenceEngine {
         }
     }
 
-    private static func makePSOArchiveURL(in dir: URL, payloadTag: String, updateHasher: (inout SHA256) -> Void) -> URL {
+    private static func peekUPCMTierID(at url: URL) -> UInt32 {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return 0 }
+        defer { try? fh.close() }
+        guard let hdr = try? fh.read(upToCount: 16), hdr.count >= 16 else { return 0 }
+        let b0 = UInt32(hdr[12])
+        let b1 = UInt32(hdr[13]) << 8
+        let b2 = UInt32(hdr[14]) << 16
+        let b3 = UInt32(hdr[15]) << 24
+        return b0 | b1 | b2 | b3
+    }
+
+    private static func makePSOArchiveURL(
+        in dir: URL,
+        payloadTag: String,
+        tierID: UInt32,
+        initialStrip512: Bool,
+        updateHasher: (inout SHA256) -> Void
+    ) -> URL {
         let hw = HardwareProfile.current()
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         var hasher = SHA256()
-        hasher.update(data: Data("upcello-mtl4archive-v2|".utf8))
+        hasher.update(data: Data("upcello-mtl4archive-v3|".utf8))
         hasher.update(data: Data(payloadTag.utf8))
         hasher.update(data: Data("|".utf8))
         hasher.update(data: Data(hw.deviceName.utf8))
+        hasher.update(data: Data("|a11=".utf8))
+        hasher.update(data: Data((hw.supportsApple11 ? "1" : "0").utf8))
+        hasher.update(data: Data("|tier=".utf8))
+        hasher.update(data: Data(String(tierID).utf8))
+        hasher.update(data: Data("|strip512=".utf8))
+        hasher.update(data: Data((initialStrip512 ? "1" : "0").utf8))
         hasher.update(data: Data("|".utf8))
         hasher.update(data: Data(osVer.utf8))
         hasher.update(data: Data("|".utf8))
@@ -413,22 +436,26 @@ public actor UpcelloInferenceEngine {
 
     private static func computePSOArchiveURL(
         directory: URL?,
+        tierID: UInt32,
+        initialStrip512: Bool,
         metallibData: Data
     ) -> URL? {
         guard let dir = preparePSOArchiveDirectory(directory) else { return nil }
-        return makePSOArchiveURL(in: dir, payloadTag: "metallib") { hasher in
+        return makePSOArchiveURL(in: dir, payloadTag: "metallib", tierID: tierID, initialStrip512: initialStrip512) { hasher in
             hasher.update(data: metallibData)
         }
     }
 
     private static func computePSOArchiveURL(
         directory: URL?,
+        tierID: UInt32,
+        initialStrip512: Bool,
         ditSource: String,
         vaeSource: String,
         tilingSource: String
     ) -> URL? {
         guard let dir = preparePSOArchiveDirectory(directory) else { return nil }
-        return makePSOArchiveURL(in: dir, payloadTag: "source") { hasher in
+        return makePSOArchiveURL(in: dir, payloadTag: "source", tierID: tierID, initialStrip512: initialStrip512) { hasher in
             hasher.update(data: Data(ditSource.utf8))
             hasher.update(data: Data("|".utf8))
             hasher.update(data: Data(vaeSource.utf8))
@@ -479,12 +506,19 @@ public actor UpcelloInferenceEngine {
         var errBuf = [CChar](repeating: 0, count: 512)
         var createdRef: UpcelloEngineRef?
         var usedArchivePath: String?
+        let archiveTierID = Self.peekUPCMTierID(at: url)
+        let archiveInitialStrip512 = Self.normalizedActivationHeapMiB(activationHeapMiB) < 768
 
         // 1. Fast precompiled `.metallib` path (skips reading & reparsing `.metal` UTF-8 strings)
         if let metallibURL = UpcelloKernelLibrary.precompiledMetallibURL(),
            let metallibData = try? Data(contentsOf: metallibURL, options: .mappedIfSafe) {
             let archiveURL = usePSOArchiveCache
-                ? Self.computePSOArchiveURL(directory: psoArchiveDirectory, metallibData: metallibData)
+                ? Self.computePSOArchiveURL(
+                    directory: psoArchiveDirectory,
+                    tierID: archiveTierID,
+                    initialStrip512: archiveInitialStrip512,
+                    metallibData: metallibData
+                )
                 : nil
             let archivePath = archiveURL?.path
             let ref: UpcelloEngineRef? = url.path.withCString { pathC in
@@ -515,6 +549,8 @@ public actor UpcelloInferenceEngine {
             let archiveURL = usePSOArchiveCache
                 ? Self.computePSOArchiveURL(
                     directory: psoArchiveDirectory,
+                    tierID: archiveTierID,
+                    initialStrip512: archiveInitialStrip512,
                     ditSource: ditSource,
                     vaeSource: vaeSource,
                     tilingSource: tilingSource

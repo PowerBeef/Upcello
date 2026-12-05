@@ -723,10 +723,15 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
 
     // MARK: - 5. Stage Real Share Extension Inbox Batch for UpcelloiOSUITests
 
-    func test05_StageShareInboxBatchForUITests() throws {
+    func test05_StageShareInboxBatchForUITests() async throws {
         #if targetEnvironment(simulator)
         throw XCTSkip("Requires physical Apple10+ device.")
         #else
+        // Wait for the hosted UpcelloiOS app's startup `bootstrap()` task to complete its initial
+        // `consumePendingShareInbox()` + `pruneOldFiles(...)` pass before staging the batch so the
+        // host process cannot consume and delete `batch-1111...json` out from under `UpcelloiOSUITests`.
+        try await Task.sleep(for: .seconds(2))
+
         let sampleURL = try resolveOrCreateMultiTileSamplePhoto()
         let inboxDir = UpcelloAppGroup.shareInboxDirectory()
         try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
@@ -734,30 +739,43 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
 
         let stagedFileName = "uitest_wildlife_384x256.png"
         let destURL = inboxDir.appendingPathComponent(stagedFileName)
-        if FileManager.default.fileExists(atPath: destURL.path) {
-            try FileManager.default.removeItem(at: destURL)
+        let manifestURL = UpcelloShareInboxStore.manifestURL(for: Self.uiTestShareBatchID, root: inboxDir)
+
+        func writeStagedBatch() throws {
+            if FileManager.default.fileExists(atPath: destURL.path) {
+                try FileManager.default.removeItem(at: destURL)
+            }
+            try FileManager.default.copyItem(at: sampleURL, to: destURL)
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destURL.path)
+            _ = try? StorageProtectionPolicy.excludeFromBackup(at: destURL)
+
+            let attrs = try FileManager.default.attributesOfItem(atPath: destURL.path)
+            let bytes = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+
+            let batch = UpcelloShareInboxBatch(
+                id: Self.uiTestShareBatchID,
+                items: [
+                    UpcelloShareInboxItem(
+                        originalFilename: "wildlife_384x256.png",
+                        relativeFilePath: stagedFileName,
+                        pixelWidth: 384,
+                        pixelHeight: 256,
+                        byteCount: bytes
+                    )
+                ]
+            )
+            try UpcelloShareInboxStore.saveBatch(batch, root: inboxDir)
         }
-        try FileManager.default.copyItem(at: sampleURL, to: destURL)
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destURL.path)
-        _ = try? StorageProtectionPolicy.excludeFromBackup(at: destURL)
 
-        let attrs = try FileManager.default.attributesOfItem(atPath: destURL.path)
-        let bytes = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        try writeStagedBatch()
 
-        let batch = UpcelloShareInboxBatch(
-            id: Self.uiTestShareBatchID,
-            items: [
-                UpcelloShareInboxItem(
-                    originalFilename: "wildlife_384x256.png",
-                    relativeFilePath: stagedFileName,
-                    pixelWidth: 384,
-                    pixelHeight: 256,
-                    byteCount: bytes
-                )
-            ]
-        )
-        try UpcelloShareInboxStore.saveBatch(batch, root: inboxDir)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: UpcelloShareInboxStore.manifestURL(for: Self.uiTestShareBatchID, root: inboxDir).path))
+        // Confirm the manifest survives a brief settle window (and re-stage once if a slow startup pass consumed it)
+        try await Task.sleep(for: .milliseconds(500))
+        if !FileManager.default.fileExists(atPath: manifestURL.path) || !FileManager.default.fileExists(atPath: destURL.path) {
+            try writeStagedBatch()
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destURL.path), "Staged photo must exist in App Group Share Inbox")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: manifestURL.path), "Staged batch manifest must persist in App Group Share Inbox")
         #endif
     }
 

@@ -489,11 +489,20 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         std::unique_ptr<UpcelloMetal4EngineOpaque> engOwner(new UpcelloMetal4EngineOpaque());
         UpcelloMetal4EngineOpaque *eng = engOwner.get();
         eng->device = device;
+        eng->supportsApple11 = [device supportsFamily:MTLGPUFamilyApple11];
         eng->mmapBuf = mmapBuf;
         eng->fileSize = fileSize;
         eng->pageAlignedSize = pageAlignedSize;
         eng->tierId = header.tierId;
         eng->numBlocks = parsedNumBlocks;
+
+        const uint64_t heapMiB = (activationHeapMiB > 0) ? activationHeapMiB : 768ull;
+        if (heapMiB < 512ull || heapMiB > 4096ull) {
+            copyErr(errorMessageOut, [NSString stringWithFormat:@"Invalid activationHeapMiB %llu (must be 512..4096 MiB).", heapMiB]);
+            return nullptr;
+        }
+        eng->heapSizeBytes = heapMiB * 1024ull * 1024ull;
+        eng->initialStrip512 = (heapMiB < 768ull);
         NSArray<NSNumber *> *tsArr = rawTsArr;
         eng->numBakedTimesteps = static_cast<uint32_t>(tsArr.count);
         eng->bakedTimesteps.reserve(tsArr.count);
@@ -651,56 +660,64 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
             }
         }
 
-        // Assemble unified PSO batch (DiT + VAE + Tiling) — all kernels dispatch exact multiples of 32 threads!
+        // Assemble mode/tier/heap-filtered PSO batch (DiT + active-heap VAE + Tiling) —
+        // all kernels dispatch exact multiples of 32 threads!
+        eng->vaeLib = vaeLib;
+        const bool isReference = (eng->tierId == 3u);
         std::vector<PSOBatchItem> psoBatch;
-        psoBatch.reserve(48);
+        psoBatch.reserve(64);
         psoBatch.push_back(PSOBatchItem{ditLib, @"dit_patchify_in_layer",       0,   true, &eng->psoPatchify});
         psoBatch.push_back(PSOBatchItem{ditLib, @"dit_adaln_quant",             160, true, &eng->psoAdaLNQuant});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_quantize_tokens",         0,   true, &eng->psoQuantTokens});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_quantize_tokens_2560",    160, true, &eng->psoQuantTokens2560});
-        // Phase 2C specialized DiT GEMM PSOs (unified Apple10 + Apple11 winning geometry:
-        // QKV 64x128 4-SG, AttnOut 64x128 4-SG, FFIn 64x256 8-SG G=256, FFOut 32x128 4-SG G=256 swz1)
-        psoBatch.push_back(PSOBatchItem{
-            ditLib, @"dit_matmul_w8a8_64x128_res",    128, true, &eng->psoW8A8AttnOut,
-            makeDiTSpecConstants(2u, true,  kModelDim, 0u), @"dit_w8a8_attn_out"
-        });
-        psoBatch.push_back(PSOBatchItem{
-            ditLib, @"dit_matmul_w8a8_32x256_store",  128, true, &eng->psoW8A8FFIn,
-            makeDiTSpecConstants(1u, false, kModelDim, 1u), @"dit_w8a8_ff_in"
-        });
-        psoBatch.push_back(PSOBatchItem{
-            ditLib, @"dit_matmul_w8a8_32x256_res_tg", 128, true, &eng->psoW8A8FFOut,
-            makeDiTSpecConstants(3u, false, kFFDim,    0u), @"dit_w8a8_ff_out"
-        });
-        // Phase 3B Target 2: Studio G=512 FFN (ff_in 64x512 8-SG swz2 + ff_out 64x256 8-SG swz2)
-        psoBatch.push_back(PSOBatchItem{
-            ditLib, @"dit_matmul_w8a8_ff_in_g512",    256, true, &eng->psoW8A8FFInG512,
-            makeDiTSpecConstants(1u, false, kModelDim, 2u), @"dit_w8a8_ff_in_g512_64x512_swz2"
-        });
-        psoBatch.push_back(PSOBatchItem{
-            ditLib, @"dit_matmul_w8a8_ff_out_g512_64x256_8sg", 256, true, &eng->psoW8A8FFOutG512,
-            makeDiTSpecConstants(3u, false, kFFDim,    2u), @"dit_w8a8_ff_out_g512_64x256_swz2"
-        });
-        psoBatch.push_back(PSOBatchItem{
-            ditLib, @"dit_matmul_bf16_32x256_res",    128, true, &eng->psoBF16AttnOut,
-            makeDiTSpecConstants(2u, true,  kModelDim, 0u), @"dit_bf16_attn_out"
-        });
-        psoBatch.push_back(PSOBatchItem{
-            ditLib, @"dit_matmul_bf16_32x256_store",  128, true, &eng->psoBF16FFIn,
-            makeDiTSpecConstants(1u, false, kModelDim, 0u), @"dit_bf16_ff_in"
-        });
-        psoBatch.push_back(PSOBatchItem{
-            ditLib, @"dit_matmul_bf16_64x256_res_tg", 256, true, &eng->psoBF16FFOut,
-            makeDiTSpecConstants(3u, false, kFFDim,    0u), @"dit_bf16_ff_out"
-        });
-        // Phase 2C/3B: Lossless BF16 QKV + FP16 FlashAttention (Reference) & Studio-only A3a Hybrid INT8 SageAttention
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_matmul_bf16_qkv_fused",     128, true, &eng->psoBF16QKVFused});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_matmul_w8a8_qkv_fused_a3a", 128, true, &eng->psoW8A8QKVFusedA3a});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_flash_attention_d128_a3a",  128, true, &eng->psoFlashAttnD128A3a});
-        psoBatch.push_back(PSOBatchItem{ditLib, @"dit_flash_attention_d128",      128, true, &eng->psoFlashAttnD128});
+        if (isReference) {
+            // Reference (tierId == 3): lossless BF16 DiT ONLY (skip all W8A8/A3a/G256/G512 PSOs)
+            psoBatch.push_back(PSOBatchItem{
+                ditLib, @"dit_matmul_bf16_32x256_res",    128, true, &eng->psoBF16AttnOut,
+                makeDiTSpecConstants(2u, true,  kModelDim, 0u), @"dit_bf16_attn_out"
+            });
+            psoBatch.push_back(PSOBatchItem{
+                ditLib, @"dit_matmul_bf16_32x256_store",  128, true, &eng->psoBF16FFIn,
+                makeDiTSpecConstants(1u, false, kModelDim, 0u), @"dit_bf16_ff_in"
+            });
+            psoBatch.push_back(PSOBatchItem{
+                ditLib, @"dit_matmul_bf16_64x256_res_tg", 256, true, &eng->psoBF16FFOut,
+                makeDiTSpecConstants(3u, false, kFFDim,    0u), @"dit_bf16_ff_out"
+            });
+            psoBatch.push_back(PSOBatchItem{ditLib, @"dit_matmul_bf16_qkv_fused", 128, true, &eng->psoBF16QKVFused});
+            psoBatch.push_back(PSOBatchItem{ditLib, @"dit_flash_attention_d128",  128, true, &eng->psoFlashAttnD128});
+        } else {
+            // Studio (tierId != 3): W8A8 DiT filtered by Apple11 (Phase 3B A3a + G=512) vs Apple10 (Phase 2 FP16 + G=256)
+            psoBatch.push_back(PSOBatchItem{ditLib, @"dit_quantize_tokens_2560", 160, true, &eng->psoQuantTokens2560});
+            psoBatch.push_back(PSOBatchItem{
+                ditLib, @"dit_matmul_w8a8_64x128_res",    128, true, &eng->psoW8A8AttnOut,
+                makeDiTSpecConstants(2u, true,  kModelDim, 0u), @"dit_w8a8_attn_out"
+            });
+            if (eng->supportsApple11) {
+                psoBatch.push_back(PSOBatchItem{
+                    ditLib, @"dit_matmul_w8a8_ff_in_g512",    256, true, &eng->psoW8A8FFInG512,
+                    makeDiTSpecConstants(1u, false, kModelDim, 2u), @"dit_w8a8_ff_in_g512_64x512_swz2"
+                });
+                psoBatch.push_back(PSOBatchItem{
+                    ditLib, @"dit_matmul_w8a8_ff_out_g512_64x256_8sg", 256, true, &eng->psoW8A8FFOutG512,
+                    makeDiTSpecConstants(3u, false, kFFDim,    2u), @"dit_w8a8_ff_out_g512_64x256_swz2"
+                });
+                psoBatch.push_back(PSOBatchItem{ditLib, @"dit_matmul_w8a8_qkv_fused_a3a", 128, true, &eng->psoW8A8QKVFusedA3a});
+                psoBatch.push_back(PSOBatchItem{ditLib, @"dit_flash_attention_d128_a3a",  128, true, &eng->psoFlashAttnD128A3a});
+            } else {
+                psoBatch.push_back(PSOBatchItem{
+                    ditLib, @"dit_matmul_w8a8_ff_in_g256",    256, true, &eng->psoW8A8FFInG256,
+                    makeDiTSpecConstants(1u, false, kModelDim, 1u), @"dit_w8a8_ff_in_g256_64x256"
+                });
+                psoBatch.push_back(PSOBatchItem{
+                    ditLib, @"dit_matmul_w8a8_ff_out_g256_32x128", 128, true, &eng->psoW8A8FFOutG256,
+                    makeDiTSpecConstants(3u, false, kFFDim,    1u), @"dit_w8a8_ff_out_g256_32x128_swz1"
+                });
+                psoBatch.push_back(PSOBatchItem{ditLib, @"dit_matmul_w8a8_qkv_fused", 128, true, &eng->psoW8A8QKVFused});
+                psoBatch.push_back(PSOBatchItem{ditLib, @"dit_flash_attention_d128",  128, true, &eng->psoFlashAttnD128});
+            }
+        }
         psoBatch.push_back(PSOBatchItem{ditLib, @"dit_out_unpatchify_flow",     0,   true, &eng->psoOutUnpatchFlow});
         if (wantVAE) {
-            collectVAEPSOs(eng, vaeLib, psoBatch);
+            collectVAEPSOs(eng, vaeLib, eng->initialStrip512, /*includeCommon=*/true, psoBatch);
         }
         if (wantTiling) {
             collectTilingPSOs(eng, tilingLib, psoBatch);
@@ -936,13 +953,6 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         }
 
         // Allocate Unified Placement MTLHeap (512 MiB strip on 12 GB iOS / 768 MiB full-res default)
-        const uint64_t heapMiB = (activationHeapMiB > 0) ? activationHeapMiB : 768ull;
-        if (heapMiB < 512ull || heapMiB > 4096ull) {
-            copyErr(errorMessageOut, [NSString stringWithFormat:@"Invalid activationHeapMiB %llu (must be 512..4096 MiB).", heapMiB]);
-            return nullptr;
-        }
-        eng->heapSizeBytes = heapMiB * 1024ull * 1024ull;
-
         MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
         hd.type = MTLHeapTypePlacement;
         hd.storageMode = MTLStorageModePrivate;
@@ -1084,6 +1094,10 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
                 copyErr(errorMessageOut, [NSString stringWithFormat:@"Missing compiled Metal 4.1 PSO '%@'.", item.specializedName ?: item.fnName]);
                 return nullptr;
             }
+        }
+        if (wantVAE) {
+            eng->vaePSOs512Ready = eng->initialStrip512;
+            eng->vaePSOs768Ready = !eng->initialStrip512;
         }
         if (wantTiling) {
             eng->hasTiling = true;
@@ -1359,7 +1373,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                 [enc dispatchThreadgroups:MTLSizeMake(kSeqLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(160, 1, 1)];
             }
 
-            // Phase 2C D3/A4: Fused QKV (64x128 4-SG) + K3 RMSNorm + 3D RoPE + Head-Major Split
+            // Phase 2C/3B/3C: Hybrid Apple11 (A3a INT8 SageAttention) vs Apple10 (FP16 QKV + 4-SG FlashAttn) & lossless BF16 Reference
             {
                 ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_QKV_LINEAR, BarrierKind::Compute);
                 if (blk.qkv.dtype == 45u) {
@@ -1375,7 +1389,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                     [engine->argTable setAddress:(mmapGPU + blk.kNormOffset) atIndex:9];
                     [engine->argTable setAddress:mmapGPU atIndex:10];
                     [engine->argTable setAddress:(paramsGPU + kSlotRopeOffs) atIndex:11];
-                    [enc setComputePipelineState:engine->psoW8A8QKVFusedA3a];
+                    [enc setComputePipelineState:(engine->supportsApple11 ? engine->psoW8A8QKVFusedA3a : engine->psoW8A8QKVFused)];
                 } else {
                     [engine->argTable setResource:engine->tenOBF16_2560.gpuResourceID atBufferIndex:0];
                     [engine->argTable setResource:blk.qkv.weightTensor.gpuResourceID atBufferIndex:1];
@@ -1395,7 +1409,7 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
 
             {
                 ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FLASH_ATTN, BarrierKind::Compute);
-                if (blk.qkv.dtype == 45u) {
+                if (blk.qkv.dtype == 45u && engine->supportsApple11) {
                     [engine->argTable setResource:engine->tenQ_i8.gpuResourceID atBufferIndex:0];
                     [engine->argTable setResource:engine->tenK_i8.gpuResourceID atBufferIndex:1];
                     [engine->argTable setResource:engine->tenV.gpuResourceID atBufferIndex:2];
@@ -1463,9 +1477,15 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                     [engine->argTable setAddress:(mmapGPU + blk.ffIn.chScaleOffset) atIndex:5];
                     [engine->argTable setAddress:(invSqBaseGPU + invOff.ffOut) atIndex:6];
                     [engine->argTable setAddress:(paramsGPU + kSlotK2_FFIn) atIndex:7];
-                    [enc setComputePipelineState:engine->psoW8A8FFInG512];
-                    [enc dispatchThreadgroups:MTLSizeMake((kFFDim / 512u) * (kSeqLen / 64u), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
+                    if (engine->supportsApple11) {
+                        [enc setComputePipelineState:engine->psoW8A8FFInG512];
+                        [enc dispatchThreadgroups:MTLSizeMake((kFFDim / 512u) * (kSeqLen / 64u), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:engine->psoW8A8FFInG256];
+                        [enc dispatchThreadgroups:MTLSizeMake((kFFDim / 256u) * (kSeqLen / 64u), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
+                    }
                 }
                 {
                     ScopedGpuProfile _prof(engine, enc, UPCELLO_PROF_DIT_FF_OUT_W8_BF16, trailingBarrier);
@@ -1476,9 +1496,15 @@ UpcelloEngineRunReport upcello_engine_run_dit_tile(
                     [engine->argTable setAddress:(mmapGPU + blk.ffOut.chScaleOffset) atIndex:4];
                     [engine->argTable setAddress:(mmapGPU + blockCondSlotOffset(i, 6u)) atIndex:5];
                     [engine->argTable setAddress:(paramsGPU + kSlotK2_FFOut) atIndex:6];
-                    [enc setComputePipelineState:engine->psoW8A8FFOutG512];
-                    [enc dispatchThreadgroups:MTLSizeMake((kModelDim / 256u) * (kSeqLen / 64u), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
+                    if (engine->supportsApple11) {
+                        [enc setComputePipelineState:engine->psoW8A8FFOutG512];
+                        [enc dispatchThreadgroups:MTLSizeMake((kModelDim / 256u) * (kSeqLen / 64u), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:engine->psoW8A8FFOutG256];
+                        [enc dispatchThreadgroups:MTLSizeMake((kModelDim / 128u) * (kSeqLen / 32u), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+                    }
                 }
             } else {
                 {
