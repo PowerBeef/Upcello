@@ -905,16 +905,16 @@ def alternatives_comparison(measured: Measured, *, narrow: bool = False) -> str:
         width = NARROW
         margin = 22.0
         top = 148.0
-        card_h = 88.0
+        card_h = 102.0
         gap = 10.0
         height = top + len(alts) * (card_h + gap) + 38.0
         defs, background = card(width, height, glows=((340, 0, 300, GOLD, 0.10), (40, height, 280, PRISM, 0.10)))
         body = [
             background,
             text(margin, 40, "POPULAR LOCAL UPSCALERS · APPLE M6, 16 GB", size=10.8, fill=MUTED, weight=600, spacing=1.1),
-            text(margin, 70, "Generative fidelity without the wait", size=21, weight=600, family=DISPLAY),
-            text(margin, 93, "Measured across portrait, wildlife and illustration", size=12.8, fill=SECONDARY),
-            text(margin, 111, "4× upscales on the same 16 GB Mac", size=12.8, fill=MUTED),
+            text(margin, 70, "Generative fidelity without the wait", size=19.5, weight=600, family=DISPLAY),
+            text(margin, 93, "Measured across portrait, wildlife and illustration", size=12.2, fill=SECONDARY),
+            text(margin, 111, "4× upscales on the same 16 GB Mac", size=12.2, fill=MUTED),
         ]
         for idx, a in enumerate(alts):
             y = top + idx * (card_h + gap)
@@ -927,15 +927,18 @@ def alternatives_comparison(measured: Measured, *, narrow: bool = False) -> str:
             body.append(
                 text(
                     margin + 14,
-                    y + 62,
+                    y + 61,
                     f"MS-SSIM {a.ms_ssim:.3f}  ·  {a.psnr_db:.1f} dB  ·  ΔE₀₀ {a.de00:.2f}",
-                    size=11.5,
+                    size=11.4,
                     weight=600,
                     family=MONO,
                     fill=PRISM if a.highlight else SECONDARY,
                 )
             )
-            body.append(text(margin + 14, y + 79, a.verdict.replace("|", " · "), size=10.8, fill=MUTED))
+            parts = a.verdict.split("|")
+            body.append(text(margin + 14, y + 78, parts[0], size=11.0, weight=500, fill=SECONDARY))
+            if len(parts) > 1:
+                body.append(text(margin + 14, y + 93, parts[1], size=10.5, fill=MUTED))
         body.append(text(margin, height - 16, "3-sample ground-truth 4× suite · benchmarks/HISTORY.md", size=10.8, fill=MUTED))
         return svg(
             width,
@@ -952,22 +955,22 @@ def alternatives_comparison(measured: Measured, *, narrow: bool = False) -> str:
         background,
         text(36, 48, "POPULAR LOCAL UPSCALERS · APPLE M6, 16 GB · 4× SUPER-RESOLUTION", size=12, fill=MUTED, weight=600, spacing=1.3),
         text(36, 84, "Generative detail without the multi-step diffusion wait", size=25.5, weight=600, family=DISPLAY),
-        text(36, 110, "Single 1024² tile speed alongside 3-sample ground-truth structural fidelity (MS-SSIM) and color error (ΔE₀₀)", size=14, fill=SECONDARY),
+        text(36, 110, "Single 1024² tile speed alongside 3-sample ground-truth structural fidelity (MS-SSIM) and color error (ΔE₀₀)", size=13.5, fill=SECONDARY),
     ]
 
-    # Column headers
+    # Column headers (balanced widths so every header and verdict fits with generous inner padding inside x=852)
     hy = 144.0
     col_engine = 36.0
-    col_speed_x0 = 286.0
-    col_speed_x1 = 468.0
-    col_ssim_x0 = 516.0
-    col_ssim_x1 = 676.0
-    col_verdict = 700.0
+    col_speed_x0 = 268.0
+    col_speed_x1 = 428.0
+    col_ssim_x0 = 450.0
+    col_ssim_x1 = 610.0
+    col_verdict = 630.0
 
-    body.append(text(col_engine, hy, "ENGINE & ARCHITECTURE", size=11, fill=MUTED, weight=600, spacing=0.9))
-    body.append(text(col_speed_x0, hy, "1024² TILE TIME (LOWER FASTER)", size=11, fill=MUTED, weight=600, spacing=0.8))
-    body.append(text(col_ssim_x0, hy, "FIDELITY · MS-SSIM & ΔE₀₀", size=11, fill=MUTED, weight=600, spacing=0.8))
-    body.append(text(col_verdict, hy, "REAL-WORLD BEHAVIOR", size=11, fill=MUTED, weight=600, spacing=0.8))
+    body.append(text(col_engine, hy, "ENGINE & ARCHITECTURE", size=10.8, fill=MUTED, weight=600, spacing=0.8))
+    body.append(text(col_speed_x0, hy, "1024² TILE TIME", size=10.8, fill=MUTED, weight=600, spacing=0.8))
+    body.append(text(col_ssim_x0, hy, "FIDELITY · MS-SSIM & ΔE₀₀", size=10.8, fill=MUTED, weight=600, spacing=0.6))
+    body.append(text(col_verdict, hy, "REAL-WORLD BEHAVIOR", size=10.8, fill=MUTED, weight=600, spacing=0.7))
     body.append(f'<rect x="36" y="{num(hy + 10)}" width="{num(width - 72)}" height="1" fill="{FIELD}"/>')
 
     row_top = 172.0
@@ -984,25 +987,25 @@ def alternatives_comparison(measured: Measured, *, narrow: bool = False) -> str:
 
         # 1. Engine & params
         body.append(f'<circle cx="44" cy="{num(y + 11)}" r="4.8" fill="{a.bar_color}"/>')
-        body.append(text(57, y + 15, a.name, size=14.2, weight=600 if a.highlight else 500, family=DISPLAY if a.highlight else BODY, fill=TEXT))
-        body.append(text(57, y + 32, f"{a.arch} · {a.mem_label}", size=11.3, fill=MUTED))
+        body.append(text(57, y + 15, a.name, size=14.0, weight=600 if a.highlight else 500, family=DISPLAY if a.highlight else BODY, fill=TEXT))
+        body.append(text(57, y + 32, f"{a.arch} · {a.mem_label}", size=10.8, fill=MUTED))
 
         # 2. Speed bar (0..12 s)
-        sw = max(5.0, (min(a.tile_s, max_s) / max_s) * (col_speed_x1 - col_speed_x0 - 52))
+        sw = max(5.0, (min(a.tile_s, max_s) / max_s) * (col_speed_x1 - col_speed_x0 - 50))
         body.append(_rbar(col_speed_x0, y + 5, sw, 16, a.bar_color))
-        body.append(text(col_speed_x0 + sw + 8, y + 17.5, f"{a.tile_s:.2f} s", size=12.5, weight=600, fill=TEXT if a.highlight else SECONDARY))
+        body.append(text(col_speed_x0 + sw + 8, y + 17.5, f"{a.tile_s:.2f} s", size=12.2, weight=600, fill=TEXT if a.highlight else SECONDARY))
 
         # 3. Fidelity bar (MS-SSIM scaled across 0.80 .. 0.93 for visual discrimination)
         ssim_norm = max(0.08, min(1.0, (a.ms_ssim - 0.80) / 0.13))
-        fw = ssim_norm * (col_ssim_x1 - col_ssim_x0 - 58)
+        fw = ssim_norm * (col_ssim_x1 - col_ssim_x0 - 54)
         body.append(_rbar(col_ssim_x0, y + 5, fw, 16, PRISM_BAR if a.highlight else GLACIER_BAR, opacity=0.95 if a.highlight else 0.68))
-        body.append(text(col_ssim_x0 + fw + 8, y + 17.5, f"{a.ms_ssim:.3f}", size=12.2, weight=600, fill=TEXT if a.highlight else SECONDARY))
-        body.append(text(col_ssim_x0, y + 34, f"{a.psnr_db:.1f} dB PSNR · {a.de00:.2f} ΔE₀₀", size=10.8, fill=MUTED))
+        body.append(text(col_ssim_x0 + fw + 8, y + 17.5, f"{a.ms_ssim:.3f}", size=12.0, weight=600, fill=TEXT if a.highlight else SECONDARY))
+        body.append(text(col_ssim_x0, y + 34, f"{a.psnr_db:.1f} dB PSNR · {a.de00:.2f} ΔE₀₀", size=10.6, fill=MUTED))
 
         # 4. Verdict
-        body.append(text(col_verdict, y + 17, a.verdict.split("|")[0], size=12, weight=600 if a.highlight else 500, fill=PRISM if a.highlight else SECONDARY))
+        body.append(text(col_verdict, y + 17, a.verdict.split("|")[0], size=11.8, weight=600 if a.highlight else 500, fill=PRISM if a.highlight else SECONDARY))
         if "|" in a.verdict:
-            body.append(text(col_verdict, y + 33, a.verdict.split("|")[1], size=11, fill=MUTED))
+            body.append(text(col_verdict, y + 33, a.verdict.split("|")[1], size=10.8, fill=MUTED))
 
     footer = (
         "Apple M6 (16 GB), 4× suite (portrait, wildlife & illustration) · Upcello leads all generative models · benchmarks/HISTORY.md"
