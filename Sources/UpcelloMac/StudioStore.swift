@@ -277,13 +277,6 @@ final class StudioStore {
         isProcessing || isRunningBatch || isRunningWatchItem || engineStore.isRunningSmokeCheck
     }
 
-    var estimatedSecondsPerTile: Double {
-        switch selectedTierID {
-        case ComputeTier.reference.rawValue: 7.2
-        default: 4.7
-        }
-    }
-
     var recommendedTierID: String {
         if case .supported(let defaultTier) = engineStore.eligibility {
             return defaultTier

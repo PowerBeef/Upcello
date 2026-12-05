@@ -56,7 +56,7 @@ struct BatchView: View {
             Text("Batch Queue")
                 .upcelloType(.hero)
                 .foregroundStyle(UpcelloTheme.Text.primary)
-            Text("Process folders sequentially under one loaded model and exclusive Metal 4.1 GPU lease.")
+            Text("Upscale folders sequentially on-device with shared scale and Creativity settings.")
                 .upcelloType(.rowMeta)
                 .foregroundStyle(UpcelloTheme.Text.secondary)
         }

@@ -1,12 +1,11 @@
 import SwiftUI
 import UpcelloPolicies
 
-/// Pre-flight resolution, tile grid count, calibrated ETA, and color/HDR metadata ribbon.
+/// Pre-flight resolution, tile grid count, and color/HDR metadata ribbon.
 public struct PreFlightRibbon: View {
     public let inputWidth: Int
     public let inputHeight: Int
     public let plan: TileGridPlan
-    public let estimatedSecondsPerTile: Double
     public let bitDepth: Int
     public let hasGainMap: Bool
     public let colorSpaceLabel: String?
@@ -17,7 +16,6 @@ public struct PreFlightRibbon: View {
         inputWidth: Int,
         inputHeight: Int,
         plan: TileGridPlan,
-        estimatedSecondsPerTile: Double = 4.7,
         bitDepth: Int = 8,
         hasGainMap: Bool = false,
         colorSpaceLabel: String? = nil,
@@ -27,7 +25,6 @@ public struct PreFlightRibbon: View {
         self.inputWidth = inputWidth
         self.inputHeight = inputHeight
         self.plan = plan
-        self.estimatedSecondsPerTile = estimatedSecondsPerTile
         self.bitDepth = bitDepth
         self.hasGainMap = hasGainMap
         self.colorSpaceLabel = colorSpaceLabel
@@ -36,9 +33,6 @@ public struct PreFlightRibbon: View {
     }
 
     public var body: some View {
-        let totalEstSec = max(1, Int((Double(plan.totalTiles) * estimatedSecondsPerTile).rounded()))
-        let etaText = Self.formatDuration(seconds: totalEstSec)
-
         HStack(spacing: compact ? 7 : 10) {
             HStack(spacing: 4) {
                 Text("\(String(inputWidth))×\(String(inputHeight))")
@@ -58,13 +52,6 @@ public struct PreFlightRibbon: View {
             Text("\(plan.totalTiles) \(plan.totalTiles == 1 ? "tile" : "tiles")")
                 .font(UpcelloTheme.Typography.caption)
                 .foregroundStyle(UpcelloTheme.Text.secondary)
-                .monospacedDigit()
-
-            dividerDot
-
-            Text("~\(etaText)")
-                .font(UpcelloTheme.Typography.caption)
-                .foregroundStyle(UpcelloTheme.Brand.prism)
                 .monospacedDigit()
 
             if !compact {
@@ -107,14 +94,5 @@ public struct PreFlightRibbon: View {
                 RoundedRectangle(cornerRadius: UpcelloTheme.Radius.chip, style: .continuous)
                     .strokeBorder(tint.opacity(0.32), lineWidth: 0.7)
             )
-    }
-
-    private static func formatDuration(seconds: Int) -> String {
-        if seconds < 60 {
-            return "\(seconds)s"
-        }
-        let m = seconds / 60
-        let s = seconds % 60
-        return s == 0 ? "\(m)m" : "\(m)m \(s)s"
     }
 }

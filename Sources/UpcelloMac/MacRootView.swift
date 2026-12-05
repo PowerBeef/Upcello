@@ -127,11 +127,11 @@ struct MacRootView: View {
 
             Spacer(minLength: 0)
 
-            // Live activity pill (background download or tile inference)
+            // Live activity pill (shown when download is active, or while upscaling away from Studio)
             if let prog = store.downloadProgress, store.downloadingTierID != nil {
                 sidebarTransferPill(progress: prog)
                     .padding(.horizontal, 10)
-            } else if store.isProcessing && store.totalTiles > 0 {
+            } else if store.isProcessing && store.totalTiles > 0 && store.selectedDestination != .studio {
                 sidebarInferencePill
                     .padding(.horizontal, 10)
             } else if !store.hasReadyModel {
@@ -324,7 +324,7 @@ struct MacRootView: View {
             if let prog = store.downloadProgress, store.downloadingTierID != nil {
                 return "\(Int((prog.fractionCompleted * 100).rounded()))%"
             }
-            return store.hasReadyModel ? nil : "!"
+            return nil
         }
     }
 

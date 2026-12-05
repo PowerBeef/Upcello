@@ -21,10 +21,10 @@ Upcello is an image super-resolution studio for your Mac, iPhone and iPad. Drop 
 
 There is no account, no credits and no cloud. Your photographs, RAW files, color profiles and exports stay on your device unless you share them. Upcello belongs to the local-first `-ello` family alongside [Vocello](https://github.com/PowerBeef/Vocello) for voice and [Agello](https://github.com/PowerBeef/Agello) for language.
 
-<a href="https://github.com/PowerBeef/Upcello/releases/download/v1.0.0/Upcello-1.0.0-realtime-demo.mp4">
-  <img src="docs/images/upcello-realtime-4x.webp" width="100%" alt="Unedited real-time capture of Upcello on a 16 GB Apple M6 Mac: a 384x256 kingfisher photograph upscales 4x to 1536x1024 across two seamless tiles in 9.77 seconds GPU time, followed by a live Split-Curtain Wipe across the feathers.">
+<a href="https://github.com/PowerBeef/Upcello/releases/download/v1.1.0/Upcello-1.1.0-realtime-demo.mp4">
+  <img src="docs/images/upcello-realtime-4x.webp" width="100%" alt="Unedited real-time capture of Upcello 1.1.0 on a 16 GB Apple M6 Mac: a 384x256 kingfisher photograph upscales 4x to 1536x1024 across two seamless tiles in 5.09 seconds GPU time, followed by a live Split-Curtain Wipe across the feathers.">
 </a>
-<p align="center"><sub><b>Unedited 1× real-time capture on a 16 GB Apple M6</b> · <code>384×256</code> to <code>1536×1024</code> (<code>×4</code>, Studio <code>W8A8</code>, 2 tiles) in <code>9.77 s</code> GPU, followed by live Split-Curtain inspection · <a href="https://github.com/PowerBeef/Upcello/releases/download/v1.0.0/Upcello-1.0.0-realtime-demo.mp4">Watch full 60 fps MP4</a></sub></p>
+<p align="center"><sub><b>Unedited 1× real-time capture of Upcello 1.1.0 on a 16 GB Apple M6</b> · <code>384×256</code> to <code>1536×1024</code> (<code>×4</code>, Studio <code>W8A8</code>, 2 tiles) in <code>5.09 s</code> GPU (down from <code>9.77 s</code> in v1.0.0), followed by live Split-Curtain inspection · <a href="https://github.com/PowerBeef/Upcello/releases/download/v1.1.0/Upcello-1.1.0-realtime-demo.mp4">Watch full 60 fps MP4</a></sub></p>
 
 ## What it does
 

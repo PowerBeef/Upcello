@@ -9,9 +9,11 @@ import UpcelloUI
 struct StudioView: View {
     @Bindable var store: StudioStore
     @State private var isDropTargeted = false
+    @State private var isDockCollapsed = false
     @State private var keyMonitor: Any?
     @State private var resignKeyObserver: NSObjectProtocol?
     @State private var resignAppObserver: NSObjectProtocol?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -232,39 +234,129 @@ struct StudioView: View {
     // MARK: - Active Darkroom (Strictly Neutral Matte Surround — Zero Color Cast)
 
     private var activeDarkroomView: some View {
-        ZStack(alignment: .bottom) {
-            DarkroomCanvasView(
-                state: store.viewport,
-                beforeImage: store.sourceCGImage,
-                afterImage: store.resultCGImage,
-                isPreviewOverlay: store.lastInMemoryResult?.isPreviewCrop ?? false,
-                previewNormalizedRect: store.lastInMemoryResult?.previewCropNormalizedRect ?? CGRect(x: 0, y: 0, width: 1, height: 1),
-                tilePlan: store.currentTilePlan,
-                isProcessing: store.isProcessing,
-                completedTiles: store.completedTiles,
-                totalTiles: store.totalTiles,
-                activeTileMs: store.activeTileMs,
-                scaleFactor: store.scale.rawValue
-            )
+        let surroundColor = store.viewport.useProofingGraySurround
+            ? UpcelloTheme.Surface.proofingNeutral
+            : UpcelloTheme.Surface.card
 
-            // Floating Bottom GatedGlass Control Dock
-            VStack(spacing: 8) {
+        return VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
+                DarkroomCanvasView(
+                    state: store.viewport,
+                    beforeImage: store.sourceCGImage,
+                    afterImage: store.resultCGImage,
+                    isPreviewOverlay: store.lastInMemoryResult?.isPreviewCrop ?? false,
+                    previewNormalizedRect: store.lastInMemoryResult?.previewCropNormalizedRect ?? CGRect(x: 0, y: 0, width: 1, height: 1),
+                    tilePlan: store.currentTilePlan,
+                    isProcessing: store.isProcessing,
+                    completedTiles: store.completedTiles,
+                    totalTiles: store.totalTiles,
+                    activeTileMs: store.activeTileMs,
+                    scaleFactor: store.scale.rawValue,
+                    showProcessingPill: isDockCollapsed
+                )
+
                 if let err = store.errorMessage {
-                    toastBanner(text: err, tint: UpcelloTheme.Status.critical, icon: "exclamationmark.triangle.fill")
+                    toastBanner(
+                        text: err,
+                        tint: UpcelloTheme.Status.critical,
+                        icon: "exclamationmark.triangle.fill",
+                        onDismiss: { store.errorMessage = nil }
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+                    .transition(.opacity)
                 } else if let status = store.statusBanner {
-                    toastBanner(text: status, tint: UpcelloTheme.Brand.prism, icon: "checkmark.circle.fill")
+                    toastBanner(
+                        text: status,
+                        tint: UpcelloTheme.Brand.prism,
+                        icon: "checkmark.circle.fill",
+                        onDismiss: { store.statusBanner = nil }
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+                    .transition(.opacity)
                 }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                floatingControlDock
+            // Unobstructed Bottom GatedGlass Control Dock over continuous neutral darkroom surround
+            Group {
+                if isDockCollapsed {
+                    collapsedControlDock
+                } else {
+                    floatingControlDock
+                }
             }
             .padding(.horizontal, 16)
+            .padding(.top, 8)
             .padding(.bottom, 14)
+        }
+        .background(surroundColor.ignoresSafeArea())
+        .task(id: store.statusBanner) {
+            guard let current = store.statusBanner, !current.isEmpty else { return }
+            try? await Task.sleep(for: .seconds(5))
+            if store.statusBanner == current {
+                withAnimation(UpcelloTheme.Motion.animation(for: .dissolve, reduceMotion: reduceMotion)) {
+                    store.statusBanner = nil
+                }
+            }
         }
     }
 
+    private var collapsedControlDock: some View {
+        HStack(spacing: 10) {
+            Button {
+                withAnimation(UpcelloTheme.Motion.animation(for: .spatial, reduceMotion: reduceMotion)) {
+                    isDockCollapsed = false
+                }
+            } label: {
+                Label(
+                    "\(store.scale.rawValue)× · C\(store.creativity.rawValue)",
+                    systemImage: "slider.horizontal.3"
+                )
+                .upcelloType(.badge)
+                .foregroundStyle(UpcelloTheme.Text.primary)
+                .monospacedDigit()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("studio_expandDockButton")
+            .help("Expand Studio controls")
+
+            if store.isProcessing {
+                Button {
+                    store.cancelInference()
+                } label: {
+                    Label("Cancel", systemImage: "xmark")
+                        .upcelloType(.badge)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Status.critical, prominence: .primary))
+                .accessibilityIdentifier("studio_cancelButton")
+            } else if store.resultCGImage != nil {
+                Button {
+                    store.presentExportPanel()
+                } label: {
+                    Label("Export…", systemImage: "square.and.arrow.up")
+                        .upcelloType(.badge)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.prism, prominence: .primary))
+                .disabled(store.isExporting)
+                .accessibilityIdentifier("studio_exportButton")
+            }
+        }
+        .padding(5)
+        .upcelloGatedGlass(cornerRadius: 22, gatedFill: UpcelloTheme.Surface.stage)
+        .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: 6)
+    }
+
     private var floatingControlDock: some View {
-        VStack(spacing: 11) {
-            // Top Row: Adaptive Pre-Flight Ribbon + Model Switcher + Close Document
+        VStack(spacing: 10) {
+            // Top Row: Adaptive Pre-Flight Ribbon + Model Switcher + Collapse + Close Document
             dockTopRow
 
             if store.isProcessing && store.totalTiles > 0 {
@@ -278,8 +370,8 @@ struct StudioView: View {
             dockControlsRow
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(maxWidth: 960)
+        .padding(.vertical, 11)
+        .frame(maxWidth: 940)
         .upcelloGatedGlass(cornerRadius: UpcelloTheme.Radius.dock, gatedFill: UpcelloTheme.Surface.stage)
         .shadow(color: Color.black.opacity(0.42), radius: 18, x: 0, y: 8)
     }
@@ -292,7 +384,6 @@ struct StudioView: View {
                         inputWidth: decoded.width,
                         inputHeight: decoded.height,
                         plan: plan,
-                        estimatedSecondsPerTile: store.estimatedSecondsPerTile,
                         bitDepth: decoded.originalBitDepth,
                         hasGainMap: decoded.gainMap != nil,
                         colorSpaceLabel: store.resolvedColorSpaceBadge,
@@ -303,7 +394,6 @@ struct StudioView: View {
                         inputWidth: decoded.width,
                         inputHeight: decoded.height,
                         plan: plan,
-                        estimatedSecondsPerTile: store.estimatedSecondsPerTile,
                         bitDepth: decoded.originalBitDepth,
                         hasGainMap: decoded.gainMap != nil,
                         colorSpaceLabel: store.resolvedColorSpaceBadge,
@@ -334,52 +424,63 @@ struct StudioView: View {
                 .help("Open Settings to download an on-device UPCM v1 model")
             }
 
-            // Quick Model Tier Switcher
-            Menu {
-                ForEach(ModelCatalog.entries) { entry in
-                    let installed = store.isTierInstalled(entry.id)
-                    Button {
-                        if installed {
-                            store.selectedTierID = entry.id
-                        } else {
-                            store.openSettings(category: .modelsStorage, highlightTier: entry.id)
-                        }
-                    } label: {
-                        HStack {
-                            Text(installed ? entry.displayName : "\(entry.displayName) (Download…)")
+            // Quick Model Tier Switcher (single native trailing chevron — zero double-chevron glitch)
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(store.hasReadyModel ? UpcelloTheme.Brand.prism : UpcelloTheme.Brand.gold)
+                    .frame(width: 6, height: 6)
+                Menu {
+                    ForEach(ModelCatalog.entries) { entry in
+                        let installed = store.isTierInstalled(entry.id)
+                        Button {
+                            if installed {
+                                store.selectedTierID = entry.id
+                            } else {
+                                store.openSettings(category: .modelsStorage, highlightTier: entry.id)
+                            }
+                        } label: {
                             if store.selectedTierID == entry.id && installed {
-                                Image(systemName: "checkmark")
+                                Label(entry.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(installed ? entry.displayName : "\(entry.displayName) (Download…)")
                             }
                         }
                     }
-                }
-                Divider()
-                Button("Manage Models…") {
-                    store.openSettings(category: .modelsStorage)
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(store.hasReadyModel ? UpcelloTheme.Brand.prism : UpcelloTheme.Brand.gold)
-                        .frame(width: 6, height: 6)
+                    Divider()
+                    Button("Manage Models…") {
+                        store.openSettings(category: .modelsStorage)
+                    }
+                } label: {
                     Text(ModelCatalog.entry(id: store.selectedTierID)?.displayName ?? "Studio")
                         .upcelloType(.badge)
                         .foregroundStyle(UpcelloTheme.Text.secondary)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(UpcelloTheme.Text.tertiary)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(UpcelloTheme.Surface.card, in: Capsule(style: .continuous))
-                .overlay(Capsule(style: .continuous).strokeBorder(UpcelloTheme.Surface.hairline, lineWidth: 0.7))
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(store.isProcessing)
+                .accessibilityIdentifier("studio_modelPicker")
+                .help("Switch active model tier")
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .disabled(store.isProcessing)
-            .accessibilityIdentifier("studio_modelPicker")
-            .help("Switch active model tier")
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(UpcelloTheme.Surface.card, in: Capsule(style: .continuous))
+            .overlay(Capsule(style: .continuous).strokeBorder(UpcelloTheme.Surface.hairline, lineWidth: 0.7))
+
+            // Collapse control dock for unobstructed photo inspection
+            Button {
+                withAnimation(UpcelloTheme.Motion.animation(for: .spatial, reduceMotion: reduceMotion)) {
+                    isDockCollapsed = true
+                }
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(UpcelloTheme.Text.tertiary)
+                    .frame(width: 22, height: 22)
+                    .background(Color.white.opacity(0.05), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("studio_collapseDockButton")
+            .help("Collapse controls to expand photo view")
 
             // Close active document cleanly
             Button {
@@ -402,9 +503,6 @@ struct StudioView: View {
         let done = store.completedTiles
         let total = max(1, store.totalTiles)
         let frac = Double(done) / Double(total)
-        let remainingTiles = max(0, total - done)
-        let secPerTile = store.activeTileMs.map { $0 / 1000.0 } ?? store.estimatedSecondsPerTile
-        let etaSec = max(1, Int((Double(remainingTiles) * secPerTile).rounded()))
 
         return VStack(spacing: 5) {
             HStack(spacing: 8) {
@@ -412,14 +510,9 @@ struct StudioView: View {
                     .upcelloType(.captionEmphasis)
                     .foregroundStyle(UpcelloTheme.Text.primary)
                     .monospacedDigit()
-                if let ms = store.activeTileMs {
-                    Text("· \((ms / 1000.0).formatted(.number.precision(.fractionLength(2)))) s/tile")
-                        .upcelloType(.counter)
-                        .foregroundStyle(UpcelloTheme.Text.secondary)
-                }
                 Spacer()
-                if remainingTiles > 0 {
-                    Text("~\(etaSec)s remaining")
+                if let ms = store.activeTileMs, ms > 0 {
+                    Text("\((ms / 1000.0).formatted(.number.precision(.fractionLength(2)))) s/tile")
                         .upcelloType(.counter)
                         .foregroundStyle(UpcelloTheme.Brand.prism)
                 }
@@ -435,13 +528,13 @@ struct StudioView: View {
 
     private var dockControlsRow: some View {
         ViewThatFits(in: .horizontal) {
-            // Wide single-row layout (≥ ~760 pt detail pane)
+            // Wide single-row layout (≥ ~740 pt detail pane)
             HStack(spacing: 14) {
                 ScaleCapsuleSelector(selection: $store.scale, isDisabled: store.isProcessing)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("studio_scaleSelector")
 
-                CreativityDetentDial(creativity: $store.creativity, isDisabled: store.isProcessing)
+                CreativityDetentDial(creativity: $store.creativity, isDisabled: store.isProcessing, showKeyboardHint: true)
                     .frame(minWidth: 196, maxWidth: 256)
 
                 Spacer(minLength: 6)
@@ -456,7 +549,7 @@ struct StudioView: View {
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("studio_scaleSelector")
 
-                    CreativityDetentDial(creativity: $store.creativity, isDisabled: store.isProcessing)
+                    CreativityDetentDial(creativity: $store.creativity, isDisabled: store.isProcessing, showKeyboardHint: true)
                         .frame(minWidth: 170, maxWidth: .infinity)
                 }
 
@@ -480,7 +573,7 @@ struct StudioView: View {
                     .padding(.horizontal, compact ? 10 : 12)
                     .padding(.vertical, 8)
             }
-            .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.gold, prominence: .subtle))
+            .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.silver, prominence: .subtle))
             .disabled(store.isAnyGPUWorkActive || !store.hasReadyModel)
             .accessibilityIdentifier("studio_previewButton")
             .help("Render a single 1024×1024 preview crop tile (P)")
@@ -501,7 +594,7 @@ struct StudioView: View {
                 Button {
                     store.runFullUpscale()
                 } label: {
-                    Label("Upscale ×\(store.scale.rawValue)", systemImage: "sparkles")
+                    Label(store.scale == .x1 ? "Enhance 1×" : "Upscale \(store.scale.rawValue)×", systemImage: "sparkles")
                         .upcelloType(.buttonLabel)
                         .padding(.horizontal, 15)
                         .padding(.vertical, 8)
@@ -521,7 +614,7 @@ struct StudioView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                 }
-                .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.glacier, prominence: .subtle))
+                .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.silver, prominence: .subtle))
                 .disabled(store.isExporting)
                 .accessibilityIdentifier("studio_exportButton")
                 .help("Export upscaled image (⌘E)")
@@ -530,7 +623,7 @@ struct StudioView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func toastBanner(text: String, tint: Color, icon: String) -> some View {
+    private func toastBanner(text: String, tint: Color, icon: String, onDismiss: (() -> Void)? = nil) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
                 .font(.system(size: 12, weight: .semibold))
@@ -539,8 +632,19 @@ struct StudioView: View {
                 .upcelloType(.rowMeta)
                 .foregroundStyle(UpcelloTheme.Text.primary)
                 .lineLimit(1)
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(UpcelloTheme.Text.tertiary)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss notification")
+            }
         }
-        .padding(.horizontal, 14)
+        .padding(.leading, 14)
+        .padding(.trailing, onDismiss == nil ? 14 : 10)
         .padding(.vertical, 7)
         .background(UpcelloTheme.Surface.stage.opacity(0.95), in: Capsule(style: .continuous))
         .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.45), lineWidth: 0.8))

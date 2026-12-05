@@ -152,7 +152,8 @@ struct IOSBatchView: View {
                             Image(systemName: "square.and.arrow.up")
                                 .font(.subheadline)
                                 .foregroundStyle(UpcelloTheme.Brand.prism)
-                                .frame(width: 36, height: 36)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                     default:
                         if !store.isRunningBatch {
@@ -162,9 +163,11 @@ struct IOSBatchView: View {
                                 Image(systemName: "trash")
                                     .font(.caption)
                                     .foregroundStyle(UpcelloTheme.Text.tertiary)
-                                    .frame(width: 34, height: 34)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Remove \(item.filename)")
                         }
                     }
                 }

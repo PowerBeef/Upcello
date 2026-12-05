@@ -461,6 +461,7 @@ public struct DarkroomCanvasView: View {
     public let totalTiles: Int
     public let activeTileMs: Double?
     public let scaleFactor: Int
+    public let showProcessingPill: Bool
 
     @Environment(\.displayScale) private var displayScale
     @State private var panGestureBaseline: CGSize?
@@ -478,7 +479,8 @@ public struct DarkroomCanvasView: View {
         completedTiles: Int = 0,
         totalTiles: Int = 0,
         activeTileMs: Double? = nil,
-        scaleFactor: Int = 4
+        scaleFactor: Int = 4,
+        showProcessingPill: Bool = true
     ) {
         self.state = state
         self.beforeImage = beforeImage
@@ -491,6 +493,7 @@ public struct DarkroomCanvasView: View {
         self.totalTiles = totalTiles
         self.activeTileMs = activeTileMs
         self.scaleFactor = scaleFactor
+        self.showProcessingPill = showProcessingPill
     }
 
     public var body: some View {
@@ -554,13 +557,13 @@ public struct DarkroomCanvasView: View {
                     splitCurtainOverlay(viewportSize: vpSize)
                 }
 
-                // Top-left Before / Top-right Upcello corner tags (compact, never obstructing image center)
-                let isNarrowViewport = vpSize.width < 520
+                // Top-left Original / Top-center Inspection HUD / Top-right Upcello comparison tags
+                let isNarrowViewport = vpSize.width < 560
                 VStack(spacing: 8) {
                     if isNarrowViewport {
                         inspectionHUD(viewportSize: vpSize, outputPixelSize: effectiveOutputSize, compact: true)
                             .padding(.horizontal, 12)
-                            .padding(.top, 10)
+                            .padding(.top, 8)
 
                         HStack(alignment: .center) {
                             if afterImage != nil {
@@ -573,7 +576,7 @@ public struct DarkroomCanvasView: View {
                                 cornerPill("Source", tint: UpcelloTheme.Text.secondary)
                             }
                             Spacer()
-                            if isProcessing && totalTiles > 0 {
+                            if showProcessingPill && isProcessing && totalTiles > 0 {
                                 processingProgressPill
                             } else if afterImage != nil && !state.isShowingOriginalOnly {
                                 cornerPill(
@@ -584,18 +587,27 @@ public struct DarkroomCanvasView: View {
                         }
                         .padding(.horizontal, 14)
                     } else {
-                        HStack(alignment: .top) {
-                            if afterImage != nil {
-                                if state.isShowingOriginalOnly {
-                                    cornerPill("Original (\(state.baselineFilter.rawValue))", tint: UpcelloTheme.Brand.glacier)
-                                } else {
-                                    cornerPill("Original", tint: UpcelloTheme.Text.secondary)
+                        ZStack {
+                            HStack(alignment: .center) {
+                                if afterImage != nil {
+                                    if state.isShowingOriginalOnly {
+                                        cornerPill("Original (\(state.baselineFilter.rawValue))", tint: UpcelloTheme.Brand.glacier)
+                                    } else {
+                                        cornerPill("Original", tint: UpcelloTheme.Text.secondary)
+                                    }
+                                } else if beforeImage != nil {
+                                    cornerPill("Source", tint: UpcelloTheme.Text.secondary)
                                 }
-                            } else if beforeImage != nil {
-                                cornerPill("Source", tint: UpcelloTheme.Text.secondary)
-                            }
 
-                            Spacer()
+                                Spacer()
+
+                                if afterImage != nil && !state.isShowingOriginalOnly {
+                                    cornerPill(
+                                        isPreviewOverlay ? "1-Tile Preview · Upcello" : "Upcello",
+                                        tint: UpcelloTheme.Brand.prism
+                                    )
+                                }
+                            }
 
                             inspectionHUD(viewportSize: vpSize, outputPixelSize: effectiveOutputSize, compact: false)
                         }
@@ -605,17 +617,10 @@ public struct DarkroomCanvasView: View {
 
                     Spacer()
 
-                    // Live processing progress pill or mini-map navigator
+                    // Live processing progress pill (when dock is collapsed) or mini-map navigator
                     HStack(alignment: .bottom) {
-                        if !isNarrowViewport {
-                            if isProcessing && totalTiles > 0 {
-                                processingProgressPill
-                            } else if afterImage != nil && !state.isShowingOriginalOnly {
-                                cornerPill(
-                                    isPreviewOverlay ? "1-Tile Preview · Upcello" : "Upcello",
-                                    tint: UpcelloTheme.Brand.prism
-                                )
-                            }
+                        if !isNarrowViewport && showProcessingPill && isProcessing && totalTiles > 0 {
+                            processingProgressPill
                         }
                         Spacer()
                         if state.zoomScale > 1.25 {
@@ -623,7 +628,7 @@ public struct DarkroomCanvasView: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 12)
                 }
             }
             .onAppear {
@@ -673,16 +678,20 @@ public struct DarkroomCanvasView: View {
                 .position(x: x, y: viewportSize.height * 0.5)
                 .allowsHitTesting(false)
 
-            // Liquid Glass / GatedGlass grab handle
-            HStack(spacing: 4) {
-                Image(systemName: "chevron.left")
-                Image(systemName: "chevron.right")
+            // Liquid Glass / GatedGlass grab handle with generous touch hit area
+            ZStack {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                    Image(systemName: "chevron.right")
+                }
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(UpcelloTheme.Text.primary)
+                .frame(width: 34, height: 34)
+                .upcelloGatedGlass(cornerRadius: 17, gatedFill: UpcelloTheme.Surface.stage)
+                .shadow(color: Color.black.opacity(0.45), radius: 6, x: 0, y: 2)
             }
-            .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(UpcelloTheme.Text.primary)
-            .frame(width: 34, height: 34)
-            .upcelloGatedGlass(cornerRadius: 17, gatedFill: UpcelloTheme.Surface.stage)
-            .shadow(color: Color.black.opacity(0.45), radius: 6, x: 0, y: 2)
+            .frame(width: 52, height: 52)
+            .contentShape(Rectangle())
             .position(x: x, y: viewportSize.height * 0.5)
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -693,6 +702,9 @@ public struct DarkroomCanvasView: View {
                             if abs(state.wipePosition - 0.5) >= 0.012 {
                                 #if os(macOS)
                                 NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                                #elseif os(iOS)
+                                let gen = UIImpactFeedbackGenerator(style: .light)
+                                gen.impactOccurred()
                                 #endif
                             }
                             state.wipePosition = 0.5
@@ -792,7 +804,10 @@ public struct DarkroomCanvasView: View {
     }
 
     private func inspectionHUD(viewportSize: CGSize, outputPixelSize: CGSize, compact: Bool = false) -> some View {
-        HStack(spacing: compact ? 2 : 4) {
+        let hasActiveViewOption = state.useProofingGraySurround || state.baselineFilter == .nearest
+            || (compact && (state.showTileGrid || state.showPreviewCropReticle))
+
+        return HStack(spacing: compact ? 3 : 4) {
             ForEach(ViewportZoomPreset.allCases, id: \.self) { preset in
                 let active = (state.zoomPreset == preset)
                 Button {
@@ -804,65 +819,115 @@ public struct DarkroomCanvasView: View {
                     )
                 } label: {
                     Text(preset.rawValue)
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: compact ? 12 : 11, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(active ? UpcelloTheme.Text.primary : UpcelloTheme.Text.secondary)
-                        .padding(.horizontal, compact ? 6 : 8)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, compact ? 10 : 8)
+                        .frame(minWidth: compact ? 44 : nil, minHeight: compact ? 36 : 24)
                         .background(
                             active ? UpcelloTheme.Brand.prism.opacity(0.24) : Color.clear,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                         )
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
 
             Divider()
-                .frame(height: 14)
+                .frame(height: compact ? 18 : 14)
                 .overlay(UpcelloTheme.Surface.hairline)
                 .padding(.horizontal, 2)
 
-            hudIconToggle(
-                systemImage: "square.grid.3x3",
-                active: state.showTileGrid,
-                tint: UpcelloTheme.Brand.gold,
-                help: "Toggle Tile Grid (G)"
-            ) {
-                state.showTileGrid.toggle()
+            if !compact {
+                hudIconToggle(
+                    systemImage: "square.grid.3x3",
+                    active: state.showTileGrid,
+                    tint: UpcelloTheme.Brand.gold,
+                    help: "Toggle Tile Grid (G)"
+                ) {
+                    state.showTileGrid.toggle()
+                }
+
+                hudIconToggle(
+                    systemImage: "viewfinder",
+                    active: state.showPreviewCropReticle,
+                    tint: UpcelloTheme.Brand.gold,
+                    help: "Position 1-Tile Preview Crop"
+                ) {
+                    state.showPreviewCropReticle.toggle()
+                }
             }
 
-            hudIconToggle(
-                systemImage: "viewfinder",
-                active: state.showPreviewCropReticle,
-                tint: UpcelloTheme.Brand.gold,
-                help: "Position 1-Tile Preview Crop"
-            ) {
-                state.showPreviewCropReticle.toggle()
-            }
+            Menu {
+                if compact {
+                    Button {
+                        state.showTileGrid.toggle()
+                    } label: {
+                        Label("Tile Grid", systemImage: state.showTileGrid ? "checkmark" : "square.grid.3x3")
+                    }
 
-            hudIconToggle(
-                systemImage: "circle.lefthalf.filled",
-                active: state.useProofingGraySurround,
-                tint: UpcelloTheme.Brand.silver,
-                help: "Toggle Neutral Proofing Gray (#121214)"
-            ) {
-                state.useProofingGraySurround.toggle()
-            }
+                    Button {
+                        state.showPreviewCropReticle.toggle()
+                    } label: {
+                        Label("1-Tile Preview Reticle", systemImage: state.showPreviewCropReticle ? "checkmark" : "viewfinder")
+                    }
 
-            hudIconToggle(
-                systemImage: state.baselineFilter == .nearest ? "square.grid.2x2.fill" : "square.grid.2x2",
-                active: state.baselineFilter == .nearest,
-                tint: UpcelloTheme.Brand.glacier,
-                help: "Baseline Filter: \(state.baselineFilter.rawValue) (Click to switch Bicubic / Nearest)"
-            ) {
-                state.baselineFilter = (state.baselineFilter == .bicubic) ? .nearest : .bicubic
+                    Divider()
+                }
+
+                Button {
+                    state.useProofingGraySurround.toggle()
+                } label: {
+                    Label(
+                        "Neutral Proofing Gray",
+                        systemImage: state.useProofingGraySurround ? "checkmark" : "circle.lefthalf.filled"
+                    )
+                }
+
+                Divider()
+
+                Section("Original Comparison Filter") {
+                    Button {
+                        state.baselineFilter = .bicubic
+                    } label: {
+                        if state.baselineFilter == .bicubic {
+                            Label("Keys Bicubic", systemImage: "checkmark")
+                        } else {
+                            Text("Keys Bicubic")
+                        }
+                    }
+                    Button {
+                        state.baselineFilter = .nearest
+                    } label: {
+                        if state.baselineFilter == .nearest {
+                            Label("Nearest Neighbor", systemImage: "checkmark")
+                        } else {
+                            Text("Nearest Neighbor")
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: compact ? 14 : 12, weight: .medium))
+                    .foregroundStyle(hasActiveViewOption ? UpcelloTheme.Brand.prism : UpcelloTheme.Text.secondary)
+                    .frame(width: compact ? 40 : 26, height: compact ? 36 : 24)
+                    .background(
+                        hasActiveViewOption ? UpcelloTheme.Brand.prism.opacity(0.18) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
             }
+            #if os(macOS)
+            .buttonStyle(.plain)
+            #endif
+            .help("Display & Comparison Options")
+            .accessibilityLabel("Display and comparison options")
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .upcelloGatedGlass(cornerRadius: 11, gatedFill: UpcelloTheme.Surface.stage)
+        .padding(.horizontal, compact ? 5 : 6)
+        .padding(.vertical, compact ? 4 : 4)
+        .upcelloGatedGlass(cornerRadius: compact ? 13 : 11, gatedFill: UpcelloTheme.Surface.stage)
     }
 
     private func hudIconToggle(

@@ -314,16 +314,8 @@ final class IOSStudioStore {
     }
 
     var shouldUseStrip512MiB: Bool {
-        // Bit-exact 512 MiB strip-tiled activation heap on 12 GB iPhones/iPads (613.7 MiB dirty RAM on A19 Pro)
+        // 512 MiB strip-tiled activation heap on 12 GB iPhones/iPads (670.7 MiB peak dirty RAM on A19 Pro)
         engineStore.hardwareProfile.prefersStrip512MiB(isMacOS: false)
-    }
-
-    var estimatedSecondsPerTile: Double {
-        let is16GBOrMore = engineStore.hardwareProfile.physicalMemoryBytes >= 16 * 1_073_741_824
-        if is16GBOrMore {
-            return selectedTierID == ComputeTier.reference.rawValue ? 7.2 : 4.7
-        }
-        return 11.5
     }
 
     var hasAnyInstalledModel: Bool {

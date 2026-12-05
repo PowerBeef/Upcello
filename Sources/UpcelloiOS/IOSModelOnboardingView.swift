@@ -264,7 +264,7 @@ struct IOSModelOnboardingView: View {
     private func tierDescription(for tier: ComputeTier) -> String {
         switch tier {
         case .studio:
-            "Full 50-block SmoothQuant W8A8 matching upstream PyTorch BF16 below human perceptual JND (43.98 dB PSNR, 0.57 ΔE₀₀). Runs with a bit-exact 512 MiB strip heap on 12 GB iPhone and iPad."
+            "Full 50-block SmoothQuant W8A8 matching upstream PyTorch BF16 below human perceptual JND (44.6 dB PSNR, 0.56 ΔE₀₀). Runs within a 512 MiB strip heap on 12 GB iPhone and iPad."
         case .reference:
             "Unquantized pre-baked BF16 weights for archival reference fidelity. Best reserved for 16 GB+ iPads with ample free storage."
         }

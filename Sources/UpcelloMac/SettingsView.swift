@@ -271,7 +271,7 @@ struct SettingsView: View {
             }
 
             // Catalog Rows
-            UpcelloSettingsSection(title: "On-Device Models · \(ModelCatalog.hostingRepo)") {
+            UpcelloSettingsSection(title: "On-Device Models") {
                 ForEach(Array(ModelCatalog.entries.enumerated()), id: \.element.id) { index, entry in
                     if index > 0 {
                         UpcelloSettingsDivider()
@@ -332,7 +332,7 @@ struct SettingsView: View {
                     title: "Metal 4.1 Pipeline Cache",
                     tint: UpcelloTheme.Brand.glacier
                 ) {
-                    Text("Compiled MTL4Archive binary shaders for instant cold startup (\(Self.formatBytes(psoBytes))).")
+                    Text("Compiled Metal 4.1 shader cache for instant startup (\(Self.formatBytes(psoBytes))).")
                         .upcelloType(.rowMeta)
                         .foregroundStyle(UpcelloTheme.Text.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -378,7 +378,7 @@ struct SettingsView: View {
 
                     let psoStr = Self.formatBytes(psoBytes)
                     let freeStr = freeBytes > 0 ? "\(Self.formatBytes(freeBytes)) free on volume" : "Local Application Support"
-                    Text("4-stream resumable HTTP Range downloader · SHA-256 verified · Cache \(psoStr) · \(freeStr)")
+                    Text("Resumable downloads · SHA-256 verified · Shader cache \(psoStr) · \(freeStr)")
                         .upcelloType(.rowMeta)
                         .foregroundStyle(UpcelloTheme.Text.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -614,20 +614,16 @@ struct SettingsView: View {
                     .disabled(store.isAnyGPUWorkActive)
                 }
             } label: {
-                HStack(spacing: 4) {
-                    Text(isVerifyingThis ? "Checking" : "Manage")
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                }
-                .upcelloType(.badge)
-                .foregroundStyle(UpcelloTheme.Text.secondary)
-                .frame(width: 92, height: 28)
-                .background(Color.white.opacity(0.05), in: Capsule(style: .continuous))
-                .overlay(Capsule(style: .continuous).strokeBorder(UpcelloTheme.Surface.hairline, lineWidth: 0.8))
+                Text(isVerifyingThis ? "Checking" : "Manage")
+                    .upcelloType(.badge)
+                    .foregroundStyle(UpcelloTheme.Text.secondary)
             }
             .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
             .fixedSize()
+            .padding(.horizontal, 11)
+            .frame(height: 28)
+            .background(Color.white.opacity(0.05), in: Capsule(style: .continuous))
+            .overlay(Capsule(style: .continuous).strokeBorder(UpcelloTheme.Surface.hairline, lineWidth: 0.8))
             .accessibilityIdentifier("settings_modelManage_\(entry.id)")
         } else {
             HStack(spacing: 6) {
@@ -1007,9 +1003,9 @@ struct SettingsView: View {
     private static func tierMeasuredCaption(_ id: String) -> String {
         switch id {
         case ComputeTier.studio.rawValue:
-            "~4.7 s/tile · 43.9 dB PSNR · SmoothQuant W8A8"
+            "44.3 dB PSNR · SmoothQuant W8A8"
         case ComputeTier.reference.rawValue:
-            "~7.2 s/tile · 48.2 dB PSNR · Lossless Pre-Baked BF16"
+            "48.5 dB PSNR · Lossless Pre-Baked BF16"
         default:
             "Metal 4.1 UPCM v1"
         }

@@ -22,44 +22,47 @@ struct IOSStudioCanvasView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        let surroundColor = store.viewport.useProofingGraySurround
+            ? UpcelloTheme.Surface.proofingNeutral
+            : UpcelloTheme.Surface.card
+
+        Group {
             if store.sourceCGImage != nil {
-                activeDarkroomStage
-            } else {
-                emptyStudioStage
-            }
+                VStack(spacing: 0) {
+                    ZStack(alignment: .bottom) {
+                        activeDarkroomStage
 
-            VStack(spacing: 10) {
-                if let banner = store.thermalBannerText, store.isProcessing || store.thermalLevel == .serious || store.thermalLevel == .critical {
-                    statusPill(text: banner, icon: "thermometer.high", tint: UpcelloTheme.Status.guarded)
-                }
-
-                if let error = store.errorMessage {
-                    statusPill(text: error, icon: "exclamationmark.triangle.fill", tint: UpcelloTheme.Status.critical) {
-                        store.errorMessage = nil
+                        floatingStatusStack
+                            .padding(.horizontal, isCompactWidth ? 12 : 20)
+                            .padding(.bottom, 8)
                     }
-                } else if let info = store.statusBanner {
-                    statusPill(text: info, icon: "sparkles", tint: UpcelloTheme.Brand.prism) {
-                        store.statusBanner = nil
-                    }
-                }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if let checkpoint = store.resumableCheckpoints.first, !store.isProcessing {
-                    resumableCheckpointBanner(checkpoint)
-                }
-
-                if store.sourceCGImage != nil {
                     collapsibleControlDeck
+                        .padding(.horizontal, isCompactWidth ? 12 : 20)
+                        .padding(.top, 6)
+                        .padding(.bottom, isCompactWidth ? 10 : 16)
+                }
+                .background(surroundColor.ignoresSafeArea())
+            } else {
+                ZStack(alignment: .bottom) {
+                    emptyStudioStage
+
+                    floatingStatusStack
+                        .padding(.horizontal, isCompactWidth ? 12 : 20)
+                        .padding(.bottom, isCompactWidth ? 10 : 16)
                 }
             }
-            .padding(.horizontal, isCompactWidth ? 12 : 20)
-            .padding(.bottom, isCompactWidth ? 10 : 16)
         }
-        .photosPicker(
-            isPresented: .constant(false),
-            selection: $selectedPhotoItems,
-            matching: .images
-        )
+        .task(id: store.statusBanner) {
+            guard let current = store.statusBanner, !current.isEmpty else { return }
+            try? await Task.sleep(for: .seconds(5))
+            if store.statusBanner == current {
+                withAnimation(UpcelloTheme.Motion.animation(for: .dissolve, reduceMotion: reduceMotion)) {
+                    store.statusBanner = nil
+                }
+            }
+        }
         .onChange(of: selectedPhotoItems) { _, newItems in
             guard !newItems.isEmpty else { return }
             let picked = newItems
@@ -70,6 +73,28 @@ struct IOSStudioCanvasView: View {
             IOSBottomEdgeExportSheet(store: store)
                 .presentationDetents([.fraction(0.82), .large])
                 .presentationDragIndicator(.visible)
+        }
+    }
+
+    private var floatingStatusStack: some View {
+        VStack(spacing: 8) {
+            if let banner = store.thermalBannerText, store.isProcessing || store.thermalLevel == .serious || store.thermalLevel == .critical {
+                statusPill(text: banner, icon: "thermometer.high", tint: UpcelloTheme.Status.guarded)
+            }
+
+            if let error = store.errorMessage {
+                statusPill(text: error, icon: "exclamationmark.triangle.fill", tint: UpcelloTheme.Status.critical) {
+                    store.errorMessage = nil
+                }
+            } else if let info = store.statusBanner {
+                statusPill(text: info, icon: "sparkles", tint: UpcelloTheme.Brand.prism) {
+                    store.statusBanner = nil
+                }
+            }
+
+            if let checkpoint = store.resumableCheckpoints.first, !store.isProcessing {
+                resumableCheckpointBanner(checkpoint)
+            }
         }
     }
 
@@ -88,7 +113,8 @@ struct IOSStudioCanvasView: View {
                 completedTiles: store.completedTiles,
                 totalTiles: store.totalTiles,
                 activeTileMs: store.activeTileMs,
-                scaleFactor: (store.resultCGImage == nil && store.openedHistoryEntry != nil) ? 1 : store.scale.rawValue
+                scaleFactor: (store.resultCGImage == nil && store.openedHistoryEntry != nil) ? 1 : store.scale.rawValue,
+                showProcessingPill: !store.isControlDeckExpanded
             )
             .onContinuousHover { phase in
                 switch phase {
@@ -112,10 +138,6 @@ struct IOSStudioCanvasView: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("ios_studio_darkroomCanvas")
         }
-        .background(
-            store.viewport.useProofingGraySurround ? Color(red: 0.071, green: 0.071, blue: 0.078) : UpcelloTheme.Surface.card
-        )
-        .ignoresSafeArea(edges: isCompactWidth ? [.bottom] : [])
     }
 
     // MARK: - Empty Studio Stage
@@ -212,8 +234,10 @@ struct IOSStudioCanvasView: View {
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(UpcelloTheme.Text.secondary)
-                                .frame(width: 34, height: 34)
+                                .frame(width: 32, height: 32)
                                 .background(UpcelloTheme.Surface.card.opacity(0.75), in: Circle())
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Collapse controls")
@@ -228,7 +252,6 @@ struct IOSStudioCanvasView: View {
                                 inputWidth: decoded.width,
                                 inputHeight: decoded.height,
                                 plan: plan,
-                                estimatedSecondsPerTile: store.estimatedSecondsPerTile,
                                 bitDepth: decoded.originalBitDepth,
                                 hasGainMap: decoded.gainMap != nil,
                                 colorSpaceLabel: store.colorSpaceLabel,
@@ -266,11 +289,11 @@ struct IOSStudioCanvasView: View {
                         }
                         IOSHaptics.selection()
                     } label: {
-                        Label("×\(store.scale.rawValue) · C\(store.creativity.rawValue)", systemImage: "slider.horizontal.3")
+                        Label("\(store.scale.rawValue)× · C\(store.creativity.rawValue)", systemImage: "slider.horizontal.3")
                             .font(.subheadline.weight(.semibold).monospacedDigit())
                             .foregroundStyle(UpcelloTheme.Text.primary)
                             .padding(.horizontal, 14)
-                            .frame(minHeight: 42)
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("ios_studio_expandDeckButton")
@@ -365,13 +388,13 @@ struct IOSStudioCanvasView: View {
                         .frame(maxWidth: .infinity)
                         .frame(minHeight: 46)
                 }
-                .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.gold, prominence: .subtle))
+                .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.silver, prominence: .subtle))
                 .accessibilityIdentifier("ios_studio_previewButton")
 
                 Button {
                     store.runFullUpscale()
                 } label: {
-                    Label(store.scale == .x1 ? "Enhance 1×" : "Upscale \(store.scale.rawValue)×", systemImage: "wand.and.rays")
+                    Label(store.scale == .x1 ? "Enhance 1×" : "Upscale \(store.scale.rawValue)×", systemImage: "sparkles")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .frame(minHeight: 46)
@@ -387,7 +410,7 @@ struct IOSStudioCanvasView: View {
                             .font(.system(size: 16, weight: .semibold))
                             .frame(width: 46, height: 46)
                     }
-                    .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.glacier, prominence: .subtle))
+                    .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Brand.silver, prominence: .subtle))
                     .accessibilityLabel("Export upscaled image")
                     .accessibilityIdentifier("ios_studio_exportButton")
                 }
@@ -426,13 +449,15 @@ struct IOSStudioCanvasView: View {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(UpcelloTheme.Text.tertiary)
-                    .frame(width: 28, height: 28)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Discard saved checkpoint")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .padding(.vertical, 6)
         .upcelloGatedGlass(cornerRadius: 16, gatedFill: UpcelloTheme.Surface.stage)
         .frame(maxWidth: isCompactWidth ? .infinity : 580)
     }
@@ -452,13 +477,16 @@ struct IOSStudioCanvasView: View {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(UpcelloTheme.Text.tertiary)
-                        .frame(width: 24, height: 24)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss notification")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.leading, 12)
+        .padding(.trailing, onDismiss == nil ? 12 : 2)
+        .padding(.vertical, onDismiss == nil ? 8 : 0)
         .background(UpcelloTheme.Surface.stage.opacity(0.95), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)

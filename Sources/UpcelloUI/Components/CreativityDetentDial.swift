@@ -6,19 +6,25 @@ import UpcelloEngine
 public struct CreativityDetentDial: View {
     @Binding private var creativity: CreativityLevel
     private let isDisabled: Bool
+    private let showKeyboardHint: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    public init(creativity: Binding<CreativityLevel>, isDisabled: Bool = false) {
+    public init(
+        creativity: Binding<CreativityLevel>,
+        isDisabled: Bool = false,
+        showKeyboardHint: Bool = false
+    ) {
         self._creativity = creativity
         self.isDisabled = isDisabled
+        self.showKeyboardHint = showKeyboardHint
     }
 
     public var body: some View {
         let level = creativity.rawValue
         let activeAccent = UpcelloTheme.Brand.accent(forCreativity: level)
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Text("Creativity")
                     .font(UpcelloTheme.Typography.caption)
@@ -33,9 +39,11 @@ public struct CreativityDetentDial: View {
                 Spacer(minLength: 8)
 
                 #if os(macOS)
-                Text("[ / ]")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(UpcelloTheme.Text.tertiary)
+                if showKeyboardHint {
+                    Text("[ / ]")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(UpcelloTheme.Text.tertiary)
+                }
                 #endif
             }
 
@@ -86,7 +94,11 @@ public struct CreativityDetentDial: View {
                     // Thumb reticle
                     Circle()
                         .fill(UpcelloTheme.Surface.stage)
+                        #if os(iOS)
+                        .frame(width: 20, height: 20)
+                        #else
                         .frame(width: 16, height: 16)
+                        #endif
                         .overlay(
                             Circle()
                                 .strokeBorder(activeAccent, lineWidth: 2.0)
@@ -109,9 +121,16 @@ public struct CreativityDetentDial: View {
                         }
                 )
             }
-            .frame(height: 20)
+            #if os(iOS)
+            .frame(height: 34)
+            #else
+            .frame(height: 22)
+            #endif
         }
         .opacity(isDisabled ? 0.55 : 1.0)
+        #if os(macOS)
+        .help(showKeyboardHint ? "Creativity: 0 Faithful to 8 Reimagined ([ and ] keys)" : "Creativity: 0 Faithful to 8 Reimagined")
+        #endif
         .accessibilityElement(children: .ignore)
         .accessibilityIdentifier("creativity_dial")
         .accessibilityLabel("Creativity")

@@ -60,7 +60,7 @@ struct HistoryView: View {
             Text("History")
                 .upcelloType(.hero)
                 .foregroundStyle(UpcelloTheme.Text.primary)
-            Text("Local SwiftData ledger of exported super-resolution runs.")
+            Text("Recent exports with output dimensions, Creativity stop, and GPU timing.")
                 .upcelloType(.rowMeta)
                 .foregroundStyle(UpcelloTheme.Text.secondary)
         }
