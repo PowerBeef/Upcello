@@ -108,7 +108,9 @@ On Apple11 Macs running macOS 27.3 or later, the FP16 Q/K path uses three dispat
 | Studio and Reference FlashAttention | 1,280 × 1, all 64 query tiles of one head together | 64 queries × 128 keys per iteration, 128 threads |
 | Reference BF16 `ff.out` | 320 × 1, two adjacent 256-column panels per token tile | 128 tokens × 256 channels, 512 threads |
 
-The fused QKV kernels distinguish flat and 2D grids with `threadgroups_per_grid`. FlashAttention uses a separate specialization that unrolls four softmax rows at a time. Reference selects the 16-SIMD-group matrix kernel and sets function constant 3 to mode 2. Only the first 256 threads load the gate, and all 512 threads participate in the barrier. The K dimension remains 10,240. Studio retains its grouped INT8 feed-forward projections.
+The fused QKV kernels distinguish flat and 2D grids with `threadgroups_per_grid`. [Studio FlashAttention](../benchmarks/STUDIO_FLASHATTENTION_M6.md) initializes the row maximum, sum and accumulated output from the first block of 128 keys. The remaining 31 blocks use the same rescaling threshold and accumulation order. The Studio specialization requests loop unrolling by eight softmax rows and two key blocks. Offline Reference keeps the four-row loop and processes all 32 key blocks in one loop.
+
+Reference selects the 16-SIMD-group matrix kernel and sets function constant 3 to mode 2. Only the first 256 threads load the gate, and all 512 threads participate in the barrier. The K dimension remains 10,240. Studio retains its grouped INT8 feed-forward projections.
 
 Other devices keep the 60 × 64 QKV grid, 64 × 20 attention grid and 10 × 64 Reference output grid. The INT8 Q/K kernels are independent of the new schedule.
 

@@ -12,6 +12,7 @@ Studio is the production engine for Mac, iPhone, iPad, CLI and MCP. The [current
 
 - Profile the four W8A8 projections and activation quantizers separately. Include scale reductions and activation packing when comparing fused kernels. Preserve per-token and per-channel scale order, symmetric saturation, nearest-even rounding, BF16 residual boundaries and the exact GELU.
 - Save the control executable with its matching Metal library and Swift package bundle before rebuilding. Use [the measurement procedure](docs/DEVELOPMENT.md#studio-performance-changes) for paired timing, sustained exports and exact image comparisons. Judge a scheduling change against the same heap on the same device.
+- For small timing changes repeat the [sustained export](docs/DEVELOPMENT.md#measure-sustained-exports) with `--candidate-first`. Run `./scripts/quality_eval.sh sustained-summary` on both output directories before pruning. Report kernel and full export changes separately.
 - Keep device-specific schedules gated to the measured hardware and OS. A generic iOS build only checks compilation. Track missing device and thermal evidence explicitly.
 
 ## 1. Repository & Module Map

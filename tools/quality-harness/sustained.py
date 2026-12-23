@@ -121,7 +121,10 @@ def run(args):
         (root / "results.json").write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
 
     save()
-    for i, name in enumerate(("control", "candidate", "candidate", "control"), 1):
+    # Repeat with the opposite order to balance startup and late-run effects
+    # without swapping build labels, hashes or the denominator for comparisons.
+    first, second = ("candidate", "control") if args.candidate_first else ("control", "candidate")
+    for i, name in enumerate((first, second, second, first), 1):
         cli = builds[name]
         doctor = json.loads(subprocess.check_output([str(cli.resolve()), "doctor", "--json"]))
         if not doctor["ok"] or not doctor["result"]["eligible"] or doctor["result"].get("activeLeaseOwner"):
@@ -148,6 +151,8 @@ if __name__ == "__main__":
     parser.add_argument("--reference-cli", type=Path, default=Path("build/OfflineQC/Build/Products/Release/upcello-reference-qc"))
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--control-cli", type=Path, required=True)
+    parser.add_argument("--candidate-first", action="store_true",
+                        help="Run candidate, control, control, candidate for a second comparison")
     parser.add_argument("--tier", choices=("studio", "reference"), required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--input", type=Path, default="golden-dumps/prepared/wildlife_1024x1024.png")

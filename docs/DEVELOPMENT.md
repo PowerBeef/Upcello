@@ -119,7 +119,7 @@ For a change that should preserve the desktop result, save the previous offline 
 
 ### Studio performance changes
 
-Use the [Studio migration](../benchmarks/STUDIO_ONLY_M6.md) and [W8A8 results](../benchmarks/STUDIO_W8A8_M6.md) for context. Capture a fresh control from the checkout you are changing. Record the commit, worktree status, device, OS, compiler, model digest and executable and shader hashes. The Swift package can load its bundled Metal library first, so keep the entire matching product set together.
+Use the [Studio migration](../benchmarks/STUDIO_ONLY_M6.md), [W8A8 results](../benchmarks/STUDIO_W8A8_M6.md) and [FlashAttention measurements](../benchmarks/STUDIO_FLASHATTENTION_M6.md) for context. Capture a fresh control from the checkout you are changing. Record the commit, worktree status, device, OS, compiler, model digest and executable and shader hashes. The Swift package can load its bundled Metal library first, so keep the entire matching product set together.
 
 `scripts/check_studio_build.sh` checks the main Metal library and the package copy for the Studio projection symbols used by the host. A missing feed-forward kernel after an incremental build can mean the bundle still contains older shaders. Rebuild the CLI before testing the app, then rerun `./scripts/dev.sh verify`. Keep the saved control and its bundled shaders together.
 
@@ -161,6 +161,18 @@ Save the controls as above, rebuild with `./scripts/dev.sh cli` and `./scripts/b
 ```
 
 Each invocation renders four 4096 × 4096 PNGs in separate processes, in control, candidate, candidate, control order. That is 100 tiles per tier. The command verifies the model before timing. This reads the file and can affect the OS page cache. A fresh process does not guarantee cold storage. The harness records the input, CLI, Metal library, model and output hashes. It requires 25 ordered tile events per export and identical PNGs across all four runs. A timing change alone does not change the pass status.
+
+For a small scheduling change, repeat the Studio test with the opposite order. Keep the same CLI paths so that the control remains the denominator.
+
+```sh
+./scripts/quality_eval.sh sustained --tier studio --candidate-first \
+  --control-cli "$control/upcello" --out-dir "$run/studio-reverse"
+./scripts/quality_eval.sh sustained-summary "$run/studio-grid" "$run/studio-reverse"
+```
+
+The second round runs candidate, control, control, candidate. The model-free `sustained-summary` command takes equal numbers of rounds in both orders. Run it before pruning the original PNGs and event logs. It checks both builds and libraries, input and model digests, hardware, OS, request IDs, event timings and PNG hashes. It rejects duplicate exports or differences between images, then prints per-round and pooled JSON. Negative `paired_wall_delta_ms` entries mean the candidate finished sooner than its adjacent control.
+
+Compare the two orders separately before using the pooled mean. Treat each export as one observation. Tiles within a single image share startup, memory and thermal conditions. Exact images alone do not establish a speedup.
 
 Use `results.json` for the comparison and each `.jsonl` for the source events. Check both `complete` and `passed`. The report separates mean end-to-end export time (`mean_wall_ms`), GPU time per tile for tiles 2–25 (`mean_steady_ms`) and total transformer time per export (`mean_dit_ms`). The last measure requires both builds to report stage timings. The harness checks that the encoder, transformer, decoder and tiling times add up to the GPU total. Negative percentage changes indicate lower latency.
 

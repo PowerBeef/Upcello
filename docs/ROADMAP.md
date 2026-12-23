@@ -73,10 +73,11 @@ Each milestone ends in a deterministic, real-silicon verification gate. No miles
 - [x] Measure [memory pressure](../benchmarks/M6_MEMORY_PRESSURE.md) and consolidate production on Studio. Keep Reference in a separate offline macOS build. [Studio migration results](../benchmarks/STUDIO_ONLY_M6.md) cover both heaps, 32 exact tensor comparisons and two 100-tile export runs.
 - [x] Optimize [Studio W8A8 feed-forward output on M6](../benchmarks/STUDIO_W8A8_M6.md). Direct reads of activation scales cut mean export time by 2.54% across 100 tiles. Keep the existing quantizer and the original mobile and Apple10 schedules.
 - [x] Add [storage reporting and cleanup](DEVELOPMENT.md#storage-maintenance) for compiler caches and historical QC payloads, with previews and verification of the retained exact suite.
+- [x] Specialize [Studio FlashAttention on M6](../benchmarks/STUDIO_FLASHATTENTION_M6.md). Initializing the first key block separately reduced attention latency by 1.72% in six paired strip-heap profiles. Mean export time fell 0.32% over 400 tiles with substantial pair-to-pair variation. All 16 PNGs and 32 raw comparisons matched their controls.
 
 ### Active engineering work
 
-- [ ] Profile Studio FlashAttention on Apple11 Macs. It remains the largest measured transformer kernel. Test query and key reuse at fixed precision and keep the current schedule unless a candidate improves full exports and preserves raw pixels on both heaps.
+- [ ] Profile the Studio feed-forward input projection and 512-channel quantizer together on M6. Measure the cost of scale loads and row reductions before changing their schedule. Preserve GELU, quantization and rounding, then check both heaps and sustained exports in both orders.
 - [ ] Add clean photo fixtures alongside the historical comparison images. The existing wildlife sample includes the split-view handle and divider. Keep the old inputs for regression comparisons.
 - [ ] Qualify the Studio-only build on an Apple10 Mac and physical iPhone and iPad. Repeat memory, thermal, checkpoint and export checks on device. Verify the migration from an older Reference install.
 - [ ] Validate compact Mac settings layouts at their actual sizes. The previous UI test captured 1200 × 690 in all three attempts.

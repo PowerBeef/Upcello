@@ -19,6 +19,7 @@ case "$MODE" in
     reference) exec "$PYTHON_BIN" "$HARNESS/reference_qc.py" --cli "$QC_BIN" "$@" ;;
     attention) exec "$PYTHON_BIN" "$HARNESS/attention_qc.py" --reference-cli "$QC_BIN" --cli "$CLI_BIN" "$@" ;;
     sustained) exec "$PYTHON_BIN" "$HARNESS/sustained.py" --reference-cli "$QC_BIN" --cli "$CLI_BIN" "$@" ;;
+    sustained-summary) exec "$PYTHON_BIN" "$HARNESS/sustained_summary.py" "$@" ;;
     oracle|photo)
         [[ -x "$CLI_BIN" ]] || { echo "Missing $CLI_BIN. Run ./scripts/dev.sh cli" >&2; exit 1; }
         args=(--reference-cli "$QC_BIN" --cli "$CLI_BIN" --models-dir "${UPCELLO_MODELS_DIR:-Models/packed}" --tiers "${UPCELLO_TIERS:-studio}")
@@ -36,8 +37,8 @@ case "$MODE" in
         exec "$PYTHON_BIN" "$HARNESS/upcello_quality_eval.py" audit-tiers "${args[@]}" --out-dir "$out"
         ;;
     help|-h|--help)
-        echo "Usage: $0 {prepare|fetch|oracle|photo|attention|reference|sustained|compare|seams} ..."
+        echo "Usage: $0 {prepare|fetch|oracle|photo|attention|reference|sustained|sustained-summary|compare|seams} ..."
         echo "Oracle, photo, attention, reference and sustained run model inference. See docs/DEVELOPMENT.md."
         ;;
-    *) echo "Usage: $0 {prepare|fetch|oracle|photo|attention|reference|sustained|compare|seams} ..." >&2; exit 2 ;;
+    *) echo "Usage: $0 {prepare|fetch|oracle|photo|attention|reference|sustained|sustained-summary|compare|seams} ..." >&2; exit 2 ;;
 esac

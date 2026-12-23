@@ -1205,7 +1205,41 @@ kernel void dit_flash_attention_impl(
     float mRow = -INFINITY;
     float lRow = 0.0f;
 
-    for (int32_t kStart = 0; kStart < S; kStart += Bk) {
+    // Only Studio on Apple11 Macs processes the first block separately. Reference
+    // also groups queries by head, but keeps its original softmax schedule.
+#if defined(UPCELLO_OFFLINE_QC)
+    constexpr bool peelFirst = false;
+#else
+    constexpr bool peelFirst = LinearHeads;
+#endif
+    constexpr int unrollRows = peelFirst ? 8 : (LinearHeads ? 4 : 16);
+    if constexpr (peelFirst) {
+        // No previous maximum, probability sum or output needs rescaling.
+        opQK.run(tQ, kSlice0, sT);
+        sT.store(tS_tg);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll_count(unrollRows)
+        for (uint rr = 0u; rr < 16u; ++rr) {
+            const uint r = sg * 16u + rr;
+            const float4 v = float4(reinterpret_cast<threadgroup const half4*>(tgS + r * 128u)[lane]);
+            const float rmax = simd_max(max(max(v.x, v.y), max(v.z, v.w)));
+            const float4 p = exp2(v - rmax);
+            reinterpret_cast<threadgroup bfloat4*>(tgP + r * 128u)[lane] = bfloat4(p);
+            const float lsum = simd_sum((p.x + p.y) + (p.z + p.w));
+            if (lane == rr) {
+                mRow = rmax;
+                lRow = lsum;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        opPV.run(tP_tg, vSlice0, oAcc);
+    }
+
+    // Keep the original sequence of 128-key reductions and FP32 accumulations.
+    constexpr int unrollKeys = peelFirst ? 2 : 1;
+    #pragma clang loop unroll_count(unrollKeys)
+    for (int32_t kStart = peelFirst ? Bk : 0; kStart < S; kStart += Bk) {
         auto kSlice = K_all.slice<128, Bk>(0, kvHeadBase + kStart);
         auto vSlice = V_all.slice<128, Bk>(0, kvHeadBase + kStart);
 
@@ -1217,8 +1251,6 @@ kernel void dit_flash_attention_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         bool sgAny = false;
-        // Keep the M6 softmax loop smaller without changing the order of row updates.
-        constexpr int unrollRows = LinearHeads ? 4 : 16;
         #pragma clang loop unroll_count(unrollRows)
         for (uint rr = 0u; rr < 16u; ++rr) {
             const uint r = sg * 16u + rr;
@@ -1228,7 +1260,7 @@ kernel void dit_flash_attention_impl(
             float mUse = mOld;
             float alpha = 1.0f;
             if (kStart == 0 || rmax > mOld + kLazyThresh) {
-                mUse = max(mOld, rmax);
+                mUse = peelFirst ? rmax : max(mOld, rmax);
                 alpha = (kStart == 0) ? 0.0f : exp2(mOld - mUse);
                 if (kStart > 0) {
                     sgAny = true;

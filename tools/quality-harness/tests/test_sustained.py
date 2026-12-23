@@ -9,6 +9,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sustained
+from sustained_summary import pool
 
 
 def trace():
@@ -87,8 +88,10 @@ def test_invalid_receipts(problem):
 
 
 @pytest.mark.parametrize("mismatch", [False, True])
-def test_sustained_reverses_order_and_fails_on_any_png_change(monkeypatch, tmp_path, mismatch):
+@pytest.mark.parametrize("candidate_first", [False, True])
+def test_sustained_reverses_order_and_fails_on_any_png_change(monkeypatch, tmp_path, mismatch, candidate_first):
     args = argparse.Namespace(cli=tmp_path / "new", control_cli=tmp_path / "old", tier="studio",
+                              candidate_first=candidate_first,
                               input=tmp_path / "input", models_dir=tmp_path, out_dir=tmp_path / "runs")
     Image.new("RGB", (1024, 1024)).save(args.input, format="PNG")
     for path in (args.cli, args.control_cli):
@@ -109,7 +112,67 @@ def test_sustained_reverses_order_and_fails_on_any_png_change(monkeypatch, tmp_p
             sustained.run(args)
     else:
         sustained.run(args)
-    assert calls == ["old", "new", "new", "old"]
+    assert calls == (["new", "old", "old", "new"] if candidate_first else ["old", "new", "new", "old"])
     report = json.loads((args.out_dir / "results.json").read_text())
+    assert [row["build"] for row in report["runs"]] == [
+        "candidate" if name == "new" else "control" for name in calls
+    ]
     assert report["complete"] and report["passed"] == (not mismatch)
     assert report["wall_change_pct"] == pytest.approx(-10)
+
+
+def save_round(folder, candidate_first, content=b"image"):
+    folder.mkdir()
+    first, second = ("candidate", "control") if candidate_first else ("control", "candidate")
+    rows = []
+    for i, build in enumerate([first, second, second, first], 1):
+        png = folder / f"{i}-{build}.png"
+        png.write_bytes(content)
+        events = trace()
+        for event in events:
+            event["requestID"] = f"{folder.name}-{i}"
+        events[-1]["result"].update(outputPath=str(png), totalWallMilliseconds=26000 if build == "control" else 25000)
+        png.with_suffix(".jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+        rows.append(dict(build=build, png_sha256=sustained.sha256(png), **sustained.analyze(events, "reference")))
+    report = dict(tier="reference", hardware={"deviceName": "M6"}, macos="27.3", input_sha256="input",
+                  model_sha256="model", cli_sha256={"control": "a", "candidate": "a"},
+                  metallib_sha256={"control": "b", "candidate": "c"}, complete=True, passed=True, runs=rows)
+    (folder / "results.json").write_text(json.dumps(report))
+    return folder
+
+
+def test_pool_checks_balance_and_uses_control_in_both_directions(tmp_path):
+    a = save_round(tmp_path / "a", False)
+    b = save_round(tmp_path / "b", True)
+    result = pool([b, a])
+    assert result["exports"] == 8
+    assert result["paired_wall_delta_ms"] == [-1000] * 4
+    assert result["wall_change_pct"] == pytest.approx(-100 / 26)
+    assert "dit_change_pct" not in result
+    with pytest.raises(ValueError, match="equal numbers"):
+        pool([a])
+    with pytest.raises(ValueError, match="Repeated export"):
+        pool([a, b, a, b])
+
+
+@pytest.mark.parametrize("problem, message", [
+    ("library", "builds changed"), ("partial", "Unfinished"), ("timing", "event log"),
+    ("png", "hash mismatch"), ("changed", "differ across rounds"), ("order", "build order"),
+])
+def test_pool_rejects_mixed_or_corrupt_results(tmp_path, problem, message):
+    a = save_round(tmp_path / "a", False)
+    b = save_round(tmp_path / "b", True, b"other" if problem == "changed" else b"image")
+    data = json.loads((b / "results.json").read_text())
+    if problem == "library":
+        data["metallib_sha256"]["control"] = "stale"
+    elif problem == "partial":
+        data["complete"] = False
+    elif problem == "timing":
+        data["runs"][1]["steady_ms"] += 1
+    elif problem == "png":
+        (b / "1-candidate.png").write_bytes(b"broken")
+    elif problem == "order":
+        data["runs"][0]["build"] = "control"
+    (b / "results.json").write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=message):
+        pool([a, b])
