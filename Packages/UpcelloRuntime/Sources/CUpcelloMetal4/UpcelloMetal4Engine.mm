@@ -521,6 +521,7 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
 #if TARGET_OS_OSX
         if (@available(macOS 27.3, *)) {
             eng->useMacDiTSchedule = eng->supportsApple11 && !eng->useInt8QK;
+            eng->useMacVAESchedule = eng->supportsApple11 && !kOfflineReference;
         }
 #endif
         eng->numBlocks = parsedNumBlocks;

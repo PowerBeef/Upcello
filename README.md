@@ -69,7 +69,7 @@ Upcello treats your photographs like a real darkroom should. The inspection canv
 
 ## How it performs
 
-Current M6 development results cover the [Studio migration](benchmarks/STUDIO_ONLY_M6.md), [feed-forward output](benchmarks/STUDIO_W8A8_M6.md), [FlashAttention](benchmarks/STUDIO_FLASHATTENTION_M6.md) and [feed-forward input and quantization](benchmarks/STUDIO_FF_IN_M6.md). The release charts below retain historical timings for both weight formats. Reference is now a separate [offline quality check](docs/DEVELOPMENT.md#verify-reference-heap-parity) for developers.
+Current M6 development results cover the [Studio migration](benchmarks/STUDIO_ONLY_M6.md), [feed-forward output](benchmarks/STUDIO_W8A8_M6.md), [FlashAttention](benchmarks/STUDIO_FLASHATTENTION_M6.md), [feed-forward input and quantization](benchmarks/STUDIO_FF_IN_M6.md) and the [VAE encoder and decoder](benchmarks/STUDIO_VAE_M6.md). The release charts below retain historical timings for both weight formats. Reference is now a separate [offline quality check](docs/DEVELOPMENT.md#verify-reference-heap-parity) for developers.
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/performance-narrow.svg">

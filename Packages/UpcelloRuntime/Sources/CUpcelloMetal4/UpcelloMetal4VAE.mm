@@ -396,6 +396,24 @@ constexpr uint32_t kVaeUpConvWTileHost    = 16u;
 constexpr uint32_t kVaeUpConvHTileHost    = 8u;
 constexpr uint32_t kVaeUpConvThreadsHost  = 256u;  // 8 SGs * 32
 
+// Keep the PSO specialization and dispatch grid in lockstep. The spatial
+// partition of each fused GroupNorm partial must remain exactly 16 x 8.
+struct VaeConvTile {
+    uint32_t channels;
+    uint32_t height;
+    uint32_t threads;
+
+    bool compact() const { return threads != kVaeConvThreadsHost; }
+};
+
+VaeConvTile vaeConvTile(const UpcelloMetal4EngineOpaque *eng, bool isInt8, bool emitGN) {
+    if (eng->useMacVAESchedule) {
+        if (isInt8) return {64u, kVaeConvHTileHost, 128u};
+        if (!emitGN) return {kVaeConvOTileHost, 4u, 128u};
+    }
+    return {kVaeConvOTileHost, kVaeConvHTileHost, kVaeConvThreadsHost};
+}
+
 inline const UpcelloMetal4EngineOpaque::VaeInt8WeightEntry *lookupConvI8(
     const UpcelloMetal4EngineOpaque *eng,
     const VaeConv3x3Binding &conv
@@ -449,8 +467,9 @@ struct VaeUpConv2x2ParamsV3 {
     uint32_t reserved;
 };
 
-MTLFunctionConstantValues *makeVAEConvConstants(uint32_t epilogueMode, bool emitGN) {
+MTLFunctionConstantValues *makeVAEConvConstants(uint32_t epilogueMode, bool emitGN, bool compact) {
     MTLFunctionConstantValues *vals = [[MTLFunctionConstantValues alloc] init];
+    [vals setConstantValue:&compact type:MTLDataTypeBool atIndex:2];
     [vals setConstantValue:&epilogueMode type:MTLDataTypeUInt atIndex:0];
     [vals setConstantValue:&emitGN type:MTLDataTypeBool atIndex:1];
     return vals;
@@ -872,10 +891,11 @@ void encodeConv3x3(
     }
     ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_CONV3X3, UPCELLO_PROF_VAE_DEC_CONV3X3), trailingBarrier);
     [enc setComputePipelineState:convPSO];
-    [enc dispatchThreadgroups:MTLSizeMake((conv.outCh + kVaeConvOTileHost - 1u) / kVaeConvOTileHost,
+    const auto tile = vaeConvTile(eng, /*isInt8=*/false, emitGN);
+    [enc dispatchThreadgroups:MTLSizeMake((conv.outCh + tile.channels - 1u) / tile.channels,
                                           gnNumXTiles,
-                                          (dstH + kVaeConvHTileHost - 1u) / kVaeConvHTileHost)
-        threadsPerThreadgroup:MTLSizeMake(kVaeConvThreadsHost, 1u, 1u)];
+                                          (dstH + tile.height - 1u) / tile.height)
+        threadsPerThreadgroup:MTLSizeMake(tile.threads, 1u, 1u)];
 }
 
 void encodeGNSiLUAbsMax16(
@@ -1081,10 +1101,11 @@ void encodeConv3x3I8(
     }
     ScopedGpuProfile _prof(eng, enc, vaeBucket(eng, UPCELLO_PROF_VAE_ENC_CONV3X3, UPCELLO_PROF_VAE_DEC_CONV3X3), trailingBarrier);
     [enc setComputePipelineState:convPSO];
-    [enc dispatchThreadgroups:MTLSizeMake((conv.outCh + kVaeConvOTileHost - 1u) / kVaeConvOTileHost,
+    const auto tile = vaeConvTile(eng, /*isInt8=*/true, emitGN);
+    [enc dispatchThreadgroups:MTLSizeMake((conv.outCh + tile.channels - 1u) / tile.channels,
                                           gnNumXTiles,
-                                          (dstH + kVaeConvHTileHost - 1u) / kVaeConvHTileHost)
-        threadsPerThreadgroup:MTLSizeMake(kVaeConvThreadsHost, 1u, 1u)];
+                                          (dstH + tile.height - 1u) / tile.height)
+        threadsPerThreadgroup:MTLSizeMake(tile.threads, 1u, 1u)];
 }
 
 void encodeConv1x1(
@@ -2053,11 +2074,12 @@ void collectVAEPSOs(
     };
     auto addConvSpec = [&](NSString *fnName, uint32_t epMode, bool emitGN, __strong id<MTLComputePipelineState> *slot) {
         if (*slot != nil) return;
+        const auto tile = vaeConvTile(eng, /*isInt8=*/false, emitGN);
         NSString *specName = [NSString stringWithFormat:@"%@_o%u_w%u_h%u_t%u_ep%u_gn%u",
-                              fnName, kVaeConvOTileHost, kVaeConvWTileHost, kVaeConvHTileHost, kVaeConvThreadsHost, epMode, emitGN ? 1u : 0u];
+                              fnName, tile.channels, kVaeConvWTileHost, tile.height, tile.threads, epMode, emitGN ? 1u : 0u];
         outBatch.push_back(PSOBatchItem{
-            vaeLib, fnName, kVaeConvThreadsHost, true, slot,
-            makeVAEConvConstants(epMode, emitGN), specName
+            vaeLib, fnName, tile.threads, true, slot,
+            makeVAEConvConstants(epMode, emitGN, tile.compact()), specName
         });
     };
     auto addUpConvSpec = [&](NSString *fnName, uint32_t oTile, uint32_t wTile, bool emitGN, __strong id<MTLComputePipelineState> *slot) {
@@ -2071,11 +2093,12 @@ void collectVAEPSOs(
     };
     auto addConvI8Spec = [&](NSString *fnName, uint32_t epMode, bool emitGN, __strong id<MTLComputePipelineState> *slot) {
         if (*slot != nil) return;
+        const auto tile = vaeConvTile(eng, /*isInt8=*/true, emitGN);
         NSString *specName = [NSString stringWithFormat:@"%@_asym_o%u_w%u_h%u_t%u_ep%u_gn%u",
-                              fnName, kVaeConvOTileHost, kVaeConvWTileHost, kVaeConvHTileHost, kVaeConvThreadsHost, epMode, emitGN ? 1u : 0u];
+                              fnName, tile.channels, kVaeConvWTileHost, tile.height, tile.threads, epMode, emitGN ? 1u : 0u];
         outBatch.push_back(PSOBatchItem{
-            vaeLib, fnName, kVaeConvThreadsHost, true, slot,
-            makeVAEConvConstants(epMode, emitGN), specName
+            vaeLib, fnName, tile.threads, true, slot,
+            makeVAEConvConstants(epMode, emitGN, tile.compact()), specName
         });
     };
 
@@ -2122,7 +2145,9 @@ void collectVAEPSOs(
         } else {
             // Studio: Phase 3A INT8 Conv3x3 (up1..3) + INT8-QK Mid-Attn (both Apple10 & Apple11!)
             add(@"vae_quant_qk_512_i8",                   256, &eng->psoVaeQuantQK512I8);
-            add(@"vae_mid_flash_attention_d512_i8qk_8sg", 256, &eng->psoVaeMidFlashAttnI8QK8SG);
+            add(eng->useMacVAESchedule ? @"vae_mid_flash_attention_d512_i8qk_local_8sg"
+                                       : @"vae_mid_flash_attention_d512_i8qk_8sg",
+                256, &eng->psoVaeMidFlashAttnI8QK8SG);
             add(@"vae_gn_silu_absmax_32tg",               256, &eng->psoVaeGNSiLUAbsMax32);
             add(@"vae_gn_apply_quant_i8",                 0,   &eng->psoVaeGNApplyQuantI8);
             addConvI8Spec(@"vae_conv3x3_i8_s1_256x256", 0u, false, &eng->psoVaeConvI8S1_256_ep[0][0]);

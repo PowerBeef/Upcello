@@ -75,10 +75,11 @@ Each milestone ends in a deterministic, real-silicon verification gate. No miles
 - [x] Add [storage reporting and cleanup](DEVELOPMENT.md#storage-maintenance) for compiler caches and historical QC payloads, with previews and verification of the retained exact suite.
 - [x] Specialize [Studio FlashAttention on M6](../benchmarks/STUDIO_FLASHATTENTION_M6.md). Initializing the first key block separately reduced attention latency by 1.72% in six paired strip-heap profiles. Mean export time fell 0.32% over 400 tiles with substantial pair-to-pair variation. All 16 PNGs and 32 raw comparisons matched their controls.
 - [x] Optimize [Studio feed-forward input and 512-channel quantization](../benchmarks/STUDIO_FF_IN_M6.md) on M6. The paired reduction lowered mean kernel time by 2.32% in the two-heap matrix and mean export time by 0.66% over 400 tiles. Short desktop tile times were mixed. All 32 raw comparisons and 16 PNGs matched.
+- [x] Optimize the [Studio VAE encoder and decoder](../benchmarks/STUDIO_VAE_M6.md) on M6. Across 400 tiles the encoder took 5.72% less time, the decoder 1.37% less and full exports 0.82% less. All eight export pairs improved. All 16 PNGs and 32 raw comparisons matched their controls.
 
 ### Active engineering work
 
-- [ ] Profile the Studio VAE encoder and decoder on M6. Separate convolution, normalization and strip processing costs. Preserve BF16 rounding, compile-time image bounds and both heaps' raw outputs.
+- [ ] Isolate the Studio decoder’s INT8 3×3 convolution and strip normalization costs on M6. Compare 64- and 128-channel dispatches with the same attention kernel and heap. Keep the per-heap byte checks.
 - [ ] Add clean photo fixtures alongside the historical comparison images. The existing wildlife sample includes the split-view handle and divider. Keep the old inputs for regression comparisons.
 - [ ] Qualify the Studio-only build on an Apple10 Mac and physical iPhone and iPad. Repeat memory, thermal, checkpoint and export checks on device. Verify the migration from an older Reference install.
 - [ ] Validate compact Mac settings layouts at their actual sizes. The previous UI test captured 1200 × 690 in all three attempts.

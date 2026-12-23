@@ -291,3 +291,15 @@ def test_production_check_rejects_offline_binary_and_shadowed_library(tmp_path):
     library.write_bytes(studio)
     product.write_bytes(b"kandinsky-sr2-reference")
     assert not passes()
+
+    # A pre-optimization VAE library still has all of the projection symbols.
+    original = studio + b"vae_mid_flash_attention_d512_i8qk_8sg\0"
+    updated = original + b"vae_mid_flash_attention_d512_i8qk_local_8sg\0"
+    product.write_bytes(updated)
+    library.write_bytes(updated)
+    bundled.write_bytes(original)
+    assert not passes()
+    bundled.write_bytes(updated)
+    assert passes()
+    library.write_bytes(original)
+    assert not passes()

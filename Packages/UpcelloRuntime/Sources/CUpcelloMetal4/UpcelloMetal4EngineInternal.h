@@ -476,6 +476,7 @@ struct UpcelloMetal4EngineOpaque {
     bool supportsApple11 = false;
     bool useInt8QK = false;
     bool useMacDiTSchedule = false;
+    bool useMacVAESchedule = false;
     bool initialStrip512 = false;
     bool vaePSOs768Ready = false;
     bool vaePSOs512Ready = false;
