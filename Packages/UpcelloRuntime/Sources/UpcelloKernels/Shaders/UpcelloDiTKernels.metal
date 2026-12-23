@@ -555,7 +555,33 @@ kernel void dit_matmul_w8a8_ff_out_g256_32x128(
 //     for 62 GB/s A19 Pro!) and halves K-groups from 40 (G=256) to 20 (G=512), beating
 //     Phase 2 32x128 on Apple M6 while keeping isolated Studio PSNR within -0.045 dB!
 // ============================================================================
-kernel void dit_matmul_w8a8_ff_in_g512(
+// Each pending maximum belongs to an actual cooperative-tensor row. A change
+// of row publishes it before the slot is reused, regardless of the MPP layout.
+struct FFRowPeak {
+    uint32_t row = 0xFFFFFFFFu;
+    uint32_t bits = 0u;
+
+    void publish(threadgroup atomic_uint* maxima) const thread {
+        if (row != 0xFFFFFFFFu) {
+            atomic_fetch_max_explicit(&maxima[row], bits, memory_order_relaxed);
+        }
+    }
+
+    void include(uint32_t lm, float magnitude, threadgroup atomic_uint* maxima) thread {
+        // Nonnegative magnitudes have the same order as their unsigned bits.
+        const uint32_t value = as_type<uint32_t>(magnitude);
+        if (lm == row) {
+            bits = max(bits, value);
+        } else {
+            publish(maxima);
+            row = lm;
+            bits = value;
+        }
+    }
+};
+
+template <bool PairPanels>
+kernel void dit_ff_in_g512_impl(
     tensor<device int8_t, dextents<int32_t, 2>> A_i8           [[buffer(0)]],
     tensor<device int8_t, dextents<int32_t, 2>> B_i8           [[buffer(1)]],
     device int8_t*                              out_i8         [[buffer(2)]],
@@ -600,8 +626,7 @@ kernel void dit_matmul_w8a8_ff_in_g512(
     tgInvSq[tid + 256u] = invSmoothScale[nBase + 256u + tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint32_t lastLm = 0xFFFFFFFFu;
-    uint32_t curBits = 0u;
+    FFRowPeak firstPeak;
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
@@ -612,26 +637,18 @@ kernel void dit_matmul_w8a8_ff_in_g512(
             const float g = dit_exact_gelu(float(bfloat(v)));
             const float vSmooth = g * tgInvSq[ln];
             c0[i] = vSmooth;
-            const uint32_t bits = as_type<uint32_t>(fabs(vSmooth));
-            if (lm == lastLm) {
-                curBits = max(curBits, bits);
-            } else {
-                if (lastLm != 0xFFFFFFFFu) {
-                    atomic_fetch_max_explicit(&tgRowMaxBits[lastLm], curBits, memory_order_relaxed);
-                }
-                lastLm = lm;
-                curBits = bits;
+            if constexpr (!PairPanels) {
+                firstPeak.include(lm, fabs(vSmooth), tgRowMaxBits);
             }
         }
     }
-    if (lastLm != 0xFFFFFFFFu) {
-        atomic_fetch_max_explicit(&tgRowMaxBits[lastLm], curBits, memory_order_relaxed);
+    if constexpr (!PairPanels) {
+        firstPeak.publish(tgRowMaxBits);
     }
 
     op.run(tA, tB1, cT);
 
-    lastLm = 0xFFFFFFFFu;
-    curBits = 0u;
+    FFRowPeak secondPeak;
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
@@ -642,20 +659,32 @@ kernel void dit_matmul_w8a8_ff_in_g512(
             const float g = dit_exact_gelu(float(bfloat(v)));
             const float vSmooth = g * tgInvSq[256u + ln];
             cT[i] = as_type<int32_t>(vSmooth);
-            const uint32_t bits = as_type<uint32_t>(fabs(vSmooth));
-            if (lm == lastLm) {
-                curBits = max(curBits, bits);
-            } else {
-                if (lastLm != 0xFFFFFFFFu) {
-                    atomic_fetch_max_explicit(&tgRowMaxBits[lastLm], curBits, memory_order_relaxed);
-                }
-                lastLm = lm;
-                curBits = bits;
+            if constexpr (!PairPanels) {
+                secondPeak.include(lm, fabs(vSmooth), tgRowMaxBits);
             }
         }
     }
-    if (lastLm != 0xFFFFFFFFu) {
-        atomic_fetch_max_explicit(&tgRowMaxBits[lastLm], curBits, memory_order_relaxed);
+    if constexpr (PairPanels) {
+        // Both panels used the same cT index for the same local row. Combine
+        // their magnitudes only after the second GELU and SmoothQuant scale.
+        // On M6, four adjacent channels share a row, two rows alternate, and
+        // the next pair starts after 32 elements. The slot is a reuse hint.
+        FFRowPeak peaks[4];
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                const uint32_t lm = uint32_t(cT.get_multidimensional_index(i)[1]);
+                const uint slot = (i / 4u) % 2u + 2u * ((i / 32u) % 2u);
+                const float magnitude = max(fabs(c0[i]), fabs(as_type<float>(cT[i])));
+                peaks[slot].include(lm, magnitude, tgRowMaxBits);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; ++i) {
+            peaks[i].publish(tgRowMaxBits);
+        }
+    } else {
+        secondPeak.publish(tgRowMaxBits);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -690,6 +719,11 @@ kernel void dit_matmul_w8a8_ff_in_g512(
         }
     }
 }
+
+template [[host_name("dit_matmul_w8a8_ff_in_g512")]]
+kernel decltype(dit_ff_in_g512_impl<false>) dit_ff_in_g512_impl<false>;
+template [[host_name("dit_matmul_w8a8_ff_in_g512_paired")]]
+kernel decltype(dit_ff_in_g512_impl<true>) dit_ff_in_g512_impl<true>;
 
 template <bool DirectScales>
 kernel void dit_ff_out_g512_impl(

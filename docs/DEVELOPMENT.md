@@ -123,6 +123,8 @@ Use the [Studio migration](../benchmarks/STUDIO_ONLY_M6.md), [W8A8 results](../b
 
 `scripts/check_studio_build.sh` checks the main Metal library and the package copy for the Studio projection symbols used by the host. A missing feed-forward kernel after an incremental build can mean the bundle still contains older shaders. Rebuild the CLI before testing the app, then rerun `./scripts/dev.sh verify`. Keep the saved control and its bundled shaders together.
 
+The [M6 feed-forward input probe](../benchmarks/STUDIO_FF_IN_M6.md#reproduction) compares the original and paired 512-channel kernels on synthetic tensors. It checks the INT8 activations, FP32 scales and row padding before and after timing. Use this to catch quantization changes early, then confirm with the full image and export checks below.
+
 1. Compare the same Studio heap and workload with `./scripts/dev.sh bench --cases studio studio-strip --runs 6 --warmup 1 --profile`. Record the projection and quantization buckets, then compare unprofiled runs. Include any new reductions or conversion dispatches in the totals.
 2. Alternate which executable runs first. Preserve individual samples and report timing changes in both directions. Confirm small differences with the [sustained export](#measure-sustained-exports). Avoid attributing a single short kernel timing to end-to-end performance.
 3. For changes to dispatch or memory layout, compare each Studio heap byte for byte with its control. Run Metal API validation separately. Keep the offline BF16 output as a common image reference. A stable QC build can be checked against its saved, independently verified outputs when the change affects only Studio.

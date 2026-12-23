@@ -17,7 +17,8 @@ check_projections() {
     fi
     # A stale bundle can pass the tier check but lack a pipeline the host selects.
     local kernel
-    for kernel in dit_matmul_w8a8_ff_out_g256_32x128 \
+    for kernel in dit_matmul_w8a8_ff_in_g512_paired \
+                  dit_matmul_w8a8_ff_out_g256_32x128 \
                   dit_matmul_w8a8_ff_out_g512_64x256_8sg \
                   dit_matmul_w8a8_ff_out_g512_direct; do
         if grep -aqF "$kernel" "$bin" && ! grep -aqF "$kernel" "$1"; then

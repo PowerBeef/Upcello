@@ -723,8 +723,11 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
         });
         if (eng->supportsApple11) {
             psoBatch.push_back(PSOBatchItem{
-                ditLib, @"dit_matmul_w8a8_ff_in_g512",    256, true, &eng->psoW8A8FFInG512,
-                makeDiTSpecConstants(1u, false, kModelDim, 2u), @"dit_w8a8_ff_in_g512_64x512_swz2"
+                ditLib, eng->useMacDiTSchedule ? @"dit_matmul_w8a8_ff_in_g512_paired"
+                                              : @"dit_matmul_w8a8_ff_in_g512",
+                256, true, &eng->psoW8A8FFInG512,
+                makeDiTSpecConstants(1u, false, kModelDim, 2u),
+                eng->useMacDiTSchedule ? @"dit_w8a8_ff_in_g512_64x512_paired" : @"dit_w8a8_ff_in_g512_64x512_swz2"
             });
             psoBatch.push_back(PSOBatchItem{
                 ditLib, eng->useMacDiTSchedule ? @"dit_matmul_w8a8_ff_out_g512_direct"
