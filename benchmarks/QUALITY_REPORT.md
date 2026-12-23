@@ -8,11 +8,15 @@ This report exists so anyone can verify numerically and visually that Upcello's 
 
 ---
 
+> The [Studio-only migration](STUDIO_ONLY_M6.md) covers the current engine. Reference is now an offline QC control. The measurements below describe the historical release. See [Studio FP16 attention and Reference heap parity](STUDIO_FP16_M6.md) for the subsequent M6 checks on macOS 27.3. Reference differed between heap sizes in those tests. The [subsequent fix](REFERENCE_HEAP_M6.md) preserves the original desktop output. The [macOS tuning study](MACOS_TUNING_M6.md) compares later scheduling and synchronization changes with that fix.
+>
+> The [M6 FlashAttention and transformer study](M6_DIT_KERNELS.md) covers sustained exports and output comparisons for the newer Mac kernels.
+
 ## 1. Visual Proof Sheet (Mac M6: Input vs. Studio & Reference vs. Upstream PyTorch BF16)
 
 ![Upcello Upstream Parity Proof Sheet](../docs/images/quality-proof-m6-1.0.png)
 
-*Left to right: `4×` Keys Bicubic input baseline (`25.02 dB` PSNR vs. oracle), Upcello `Studio` (`4.20 GB` SmoothQuant `W8A8`, `43.90 dB` PSNR, `0.566` Mean ΔE₀₀), Upcello `Reference` (`8.13 GB` lossless `BF16`, `48.15 dB` PSNR, `0.424` Mean ΔE₀₀), and upstream PyTorch BF16 golden output, with pixel-accurate ROI zooms below.*
+*Historical v1.0 proof sheet. Left to right: `4×` Keys Bicubic input baseline (`25.02 dB` PSNR vs. oracle), Upcello `Studio` (`4.20 GB` SmoothQuant `W8A8`, `43.90 dB` PSNR, `0.566` Mean ΔE₀₀), Upcello `Reference` (`8.13 GB` lossless `BF16`, `48.15 dB` PSNR, `0.424` Mean ΔE₀₀), and upstream PyTorch BF16 golden output, with pixel-accurate ROI zooms below.*
 
 ---
 
@@ -66,13 +70,18 @@ Every mobile receipt below was executed directly on a physical **iPhone 17 Pro (
 
 ## 4. Reproducing This Audit Independently
 
-Every metric and visual contact sheet above is generated deterministically by Upcello's open-source quality harness ([`tools/quality-harness/upcello_quality_eval.py`](../tools/quality-harness/upcello_quality_eval.py)):
+Use the [development guide](../docs/DEVELOPMENT.md) to build the Release CLI and stage verified weights and the original `golden_tile_arch_x4_c4.npz` fixture. Current runs compare float32 tensors directly. The earlier script used a PNG reference and sampled fixed stride positions even in single tiles. New seam reports use actual overlaps, so a single tile has no seam score. Keep these results separate from historical receipts. Repeated timings come from `./scripts/dev.sh bench`, and mobile telemetry comes from the device suite.
+
+```sh
+# Validate and extract the stored fixture without inference
+./scripts/quality_eval.sh prepare
+```
 
 ```sh
 # 1. Full Studio & Reference parity audit against the PyTorch BF16 golden oracle + proof contact sheet
 ./scripts/quality_eval.sh oracle golden-dumps/quality-audit-1.1.0
 
-# 2. Evaluate any real photograph across tiers (EXIF/ICC/HDR audit + detail gain + seam continuity + zoom sheet)
+# 2. Compare rendered photos across tiers (8-bit sRGB metrics, detail gain, seams, proof sheet)
 ./scripts/quality_eval.sh photo input.png ./audit-photo 4 4
 
 # 3. Compare two already-rendered images directly (PSNR, SSIM, MS-SSIM, CIEDE2000, Sobel sharpness)

@@ -119,11 +119,14 @@ public struct TileCheckpointManifest: Codable, Equatable, Identifiable, Sendable
 }
 
 public enum TileCheckpointError: Error, LocalizedError, Sendable {
+    case unsupportedModel
     case checkpointNotFound(UUID)
     case corruptedCheckpoint(String)
 
     public var errorDescription: String? {
         switch self {
+        case .unsupportedModel:
+            "This checkpoint requires a discontinued model. Start a new Studio export from the original photo."
         case .checkpointNotFound(let id):
             "Upscale checkpoint \(id.uuidString) could not be found."
         case .corruptedCheckpoint(let reason):
@@ -395,6 +398,9 @@ public final class UpcelloTileCheckpointStore: Sendable {
     }
 
     public func loadResumeState(for manifest: TileCheckpointManifest) throws -> TileResumeState {
+        guard ModelCatalog.entry(id: manifest.modelTierID) != nil else {
+            throw TileCheckpointError.unsupportedModel
+        }
         let fm = FileManager.default
         let ringFilename = (manifest.activeRingFilename?.isEmpty == false)
             ? manifest.activeRingFilename!

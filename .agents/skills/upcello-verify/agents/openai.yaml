@@ -1,0 +1,3 @@
+interface:
+  display_name: "Upcello Verification"
+  short_description: "Run Metal, tier benchmark and image parity checks"

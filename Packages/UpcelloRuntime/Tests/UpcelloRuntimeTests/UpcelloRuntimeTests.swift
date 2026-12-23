@@ -4,6 +4,23 @@ import UpcelloEngine
 
 @Suite("UpcelloRuntime M0 Live Metal 4.1 Verification")
 struct UpcelloRuntimeTests {
+    @Test("DiT Q/K layout follows the tier, GPU family and OS")
+    func attentionPrecision() {
+        for apple11 in [false, true] {
+            let profile = HardwareProfile(
+                hasDefaultDevice: true, deviceName: "test", supportsApple10: true,
+                supportsApple11: apple11, supportsMetal4: true, physicalMemoryBytes: 16 << 30,
+                recommendedMaxWorkingSetBytes: 8 << 30, availableProcMemoryBytes: 8 << 30
+            )
+            #expect(profile.ditQKPrecision(tierID: 3) == "fp16")
+            var expected = apple11 ? "int8" : "fp16"
+            #if os(macOS)
+            if #available(macOS 27.3, *) { expected = "fp16" }
+            #endif
+            #expect(profile.ditQKPrecision(tierID: 2) == expected)
+        }
+    }
+
     @Test("Hardware floor detection reports valid Apple10+ policy")
     func hardwareFloorPolicy() {
         let a19Pro = HardwareProfile(
@@ -118,9 +135,9 @@ struct UpcelloRuntimeTests {
             put64(16, totalBytes)
             put64(24, manifestOffset)
             put64(32, manifestLength)
-            put32(40, chunkSize)
-            put32(44, chunkCount)
-            put64(48, chunkTableOffset)
+            put64(40, chunkTableOffset)
+            put32(48, chunkCount)
+            put32(52, chunkSize)
             put64(56, payloadStartOffset)
             return data
         }
@@ -152,6 +169,28 @@ struct UpcelloRuntimeTests {
         ).write(to: underflowURL)
 
         let engine = UpcelloInferenceEngine()
+        if HardwareProfile.current().isSupportedOnCurrentPlatform {
+            // Valid bounds with a mismatched tier must fail before allocating a heap.
+            let wrongModel = tmpDir.appendingPathComponent("renamed-studio.upcello")
+            var data = makeHeader(totalBytes: 32_768, manifestOffset: 128, manifestLength: 2)
+            data[12] = 3
+            data.replaceSubrange(128..<130, with: "{}".utf8)
+            try data.write(to: wrongModel)
+            do {
+                _ = try await engine.loadModel(at: wrongModel, usePSOArchiveCache: false)
+                Issue.record("A renamed Reference model was accepted by the production engine.")
+            } catch UpcelloEngineError.initializationFailed(let message) {
+                #expect(message.contains("requires Studio"))
+            }
+            data[12] = 2
+            try data.write(to: wrongModel)
+            do {
+                _ = try await engine.loadModel(at: wrongModel, usePSOArchiveCache: false)
+                Issue.record("A Studio header without the matching manifest was accepted.")
+            } catch UpcelloEngineError.initializationFailed(let message) {
+                #expect(message.contains("manifest must match"))
+            }
+        }
         for url in [oobManifestURL, zeroChunksURL, underflowURL] {
             var inspectThrew = false
             do {

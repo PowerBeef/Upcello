@@ -24,6 +24,7 @@ let package = Package(
         ),
         .target(
             name: "UpcelloKernels",
+            exclude: ["OfflineQC"],
             resources: [
                 .copy("Shaders"),
             ]

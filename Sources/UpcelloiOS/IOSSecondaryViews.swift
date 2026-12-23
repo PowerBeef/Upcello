@@ -339,7 +339,6 @@ struct IOSSettingsView: View {
         Section {
             ForEach(ModelCatalog.entries) { entry in
                 let status = store.modelStatuses.first { $0.id == entry.id }
-                let isSelected = (store.selectedTierID == entry.id)
                 let isDownloading = (store.downloadingTierID == entry.id)
                 let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(entry.approximateBytes), countStyle: .file)
 
@@ -350,14 +349,6 @@ struct IOSSettingsView: View {
                                 Text(entry.displayName)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(UpcelloTheme.Text.primary)
-                                if isSelected {
-                                    Text("Active")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(UpcelloTheme.Brand.prism)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(UpcelloTheme.Brand.prism.opacity(0.16), in: Capsule())
-                                }
                             }
                             Text("\(sizeStr) · \(entry.effectiveActivationHeapMiB(prefersStrip512MiB: store.shouldUseStrip512MiB)) MiB GPU heap")
                                 .font(.caption2.monospacedDigit())
@@ -429,9 +420,6 @@ struct IOSSettingsView: View {
             .foregroundStyle(UpcelloTheme.Status.guarded)
         } else if case .installed = status?.state {
             Menu {
-                if store.selectedTierID != entry.id {
-                    Button("Set Active") { store.selectedTierID = entry.id }
-                }
                 Button("Verify SHA-256") { Task { await store.verifyModel(id: entry.id) } }
                 Button("Remove Weights", role: .destructive) { Task { await store.removeModel(id: entry.id) } }
             } label: {

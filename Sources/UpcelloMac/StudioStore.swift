@@ -89,7 +89,6 @@ public struct WatchFolderLogEntry: Identifiable, Sendable {
 @Observable
 final class StudioStore {
     private enum PrefKeys {
-        static let selectedTierID = "upcello.pref.selectedTierID"
         static let exportFormat = "upcello.pref.exportFormat"
         static let exportBitDepth = "upcello.pref.exportBitDepth"
         static let stripGPS = "upcello.pref.stripGPS"
@@ -120,13 +119,7 @@ final class StudioStore {
     // MARK: - Upscale & Export Controls (UserDefaults-backed)
     var scale: UpscaleFactor = .x4
     var creativity: CreativityLevel = .balanced
-    var selectedTierID: String = "kandinsky-sr2-studio" {
-        didSet {
-            if !isRestoringPrefs {
-                UserDefaults.standard.set(selectedTierID, forKey: PrefKeys.selectedTierID)
-            }
-        }
-    }
+    let studioID = ComputeTier.studio.rawValue
     var exportFormat: UpcelloImageFormat = .png {
         didSet {
             if !isRestoringPrefs {
@@ -192,7 +185,6 @@ final class StudioStore {
     var storageSummary: ModelStorageSummary?
     var downloadingTierID: String?
     var downloadProgress: ModelDownloadProgress?
-    var downloadQueue: [String] = []
     var verifyingTierID: String?
     var verifyProgress: Double = 0
     var activeLeaseOwner: EngineHostLeaseDescriptor?
@@ -235,12 +227,6 @@ final class StudioStore {
         self.engineStore = engineStore
         self.isRestoringPrefs = true
         let defaults = UserDefaults.standard
-        if let savedTier = defaults.string(forKey: PrefKeys.selectedTierID),
-           ModelCatalog.entry(id: savedTier) != nil {
-            self.selectedTierID = savedTier
-        } else if case .supported(let defaultTier) = engineStore.eligibility {
-            self.selectedTierID = defaultTier
-        }
         if let rawFmt = defaults.string(forKey: PrefKeys.exportFormat),
            let fmt = UpcelloImageFormat(rawValue: rawFmt) {
             self.exportFormat = fmt
@@ -277,17 +263,6 @@ final class StudioStore {
         isProcessing || isRunningBatch || isRunningWatchItem || engineStore.isRunningSmokeCheck
     }
 
-    var recommendedTierID: String {
-        if case .supported(let defaultTier) = engineStore.eligibility {
-            return defaultTier
-        }
-        return ComputeTier.studio.rawValue
-    }
-
-    var installedModelCount: Int {
-        ModelCatalog.entries.filter { installedURL(for: $0) != nil }.count
-    }
-
     var filteredHistoryEntries: [UpscaleHistoryEntrySnapshot] {
         let q = historySearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return historyEntries }
@@ -310,7 +285,7 @@ final class StudioStore {
     }
 
     var hasReadyModel: Bool {
-        resolveSelectedInstalledModel() != nil
+        studioURL != nil
     }
 
     func openSettings(category: MacSettingsCategory? = nil, highlightTier: String? = nil) {
@@ -355,7 +330,6 @@ final class StudioStore {
     func refreshModelStatuses() async {
         modelStatuses = await ModelStore.shared.listStatuses(verifyChecksums: false)
         storageSummary = await ModelStore.shared.storageSummary()
-        reconcileSelectedTierToInstalled()
         activeLeaseOwner = EngineHostLease.currentOwner()
         refreshCLIStatus()
     }
@@ -378,43 +352,8 @@ final class StudioStore {
         return nil
     }
 
-    func isTierInstalled(_ tierID: String) -> Bool {
-        guard let entry = ModelCatalog.entry(id: tierID) else { return false }
-        return installedURL(for: entry) != nil
-    }
-
-    /// Strict resolver: returns ONLY the currently selected tier if installed (never silently falls back
-    /// to a different quantization tier behind the user's back).
-    func resolveSelectedInstalledModel() -> (entry: ModelCatalogEntry, url: URL)? {
-        guard let entry = ModelCatalog.entry(id: selectedTierID),
-              let url = installedURL(for: entry) else {
-            return nil
-        }
-        return (entry, url)
-    }
-
-    /// If the currently selected tier is not installed, automatically selects an installed tier
-    /// (preferring hardware default tier first) so the UI badge always matches what executes.
-    private func reconcileSelectedTierToInstalled() {
-        if resolveSelectedInstalledModel() != nil { return }
-        if case .supported(let defaultTier) = engineStore.eligibility,
-           let defEntry = ModelCatalog.entry(id: defaultTier),
-           installedURL(for: defEntry) != nil {
-            selectedTierID = defEntry.id
-            return
-        }
-        for entry in ModelCatalog.entries where installedURL(for: entry) != nil {
-            selectedTierID = entry.id
-            return
-        }
-    }
-
-    private static func catalogTierID(for numericTierID: UInt32, fallback: String) -> String {
-        switch numericTierID {
-        case 2: return ComputeTier.studio.rawValue
-        case 3: return ComputeTier.reference.rawValue
-        default: return fallback
-        }
+    private var studioURL: URL? {
+        installedURL(for: ModelCatalog.entry(for: .studio))
     }
 
     // MARK: - Document Loading (Open, Drop, Paste — Off-MainActor Decode)
@@ -565,8 +504,8 @@ final class StudioStore {
 
     func runFullUpscale() {
         guard !isAnyGPUWorkActive, !isLoadingImage, let decoded = decodedImage else { return }
-        guard let resolved = resolveSelectedInstalledModel() else {
-            errorMessage = "Selected model tier is not installed. Download or select an installed model in Settings."
+        guard let modelURL = studioURL else {
+            errorMessage = "Download Studio in Settings before upscaling."
             return
         }
         let plan = TileGridPlanner.plan(
@@ -618,7 +557,7 @@ final class StudioStore {
                 let result = try await UpcelloImagePipeline.upscaleInMemory(
                     decoded: decoded,
                     inputPath: inputPath,
-                    modelURL: resolved.url,
+                    modelURL: modelURL,
                     scale: chosenScale,
                     creativity: chosenCreativity,
                     forceStrip512MiB: force512,
@@ -660,8 +599,8 @@ final class StudioStore {
 
     func runPreviewCrop() {
         guard !isAnyGPUWorkActive, !isLoadingImage, let decoded = decodedImage else { return }
-        guard let resolved = resolveSelectedInstalledModel() else {
-            errorMessage = "Selected model tier is not installed. Download or select an installed model in Settings."
+        guard let modelURL = studioURL else {
+            errorMessage = "Download Studio in Settings before upscaling."
             return
         }
         let crop = viewport.previewCropPixelOrigin(
@@ -709,7 +648,7 @@ final class StudioStore {
                 let result = try await UpcelloImagePipeline.previewCropInMemory(
                     decoded: decoded,
                     inputPath: inputPath,
-                    modelURL: resolved.url,
+                    modelURL: modelURL,
                     scale: chosenScale,
                     creativity: chosenCreativity,
                     cropOriginX: crop.x,
@@ -775,7 +714,6 @@ final class StudioStore {
         let sourceMeta = decoded.metadata
         let inputPathForHistory = sourceURL?.path ?? sourceFilename
         let gps = stripGPS
-        let fallbackTier = selectedTierID
         isExporting = true
         errorMessage = nil
         statusBanner = "Exporting \(destURL.lastPathComponent)…"
@@ -808,7 +746,6 @@ final class StudioStore {
                 // Record full renders into SwiftData history ledger (skip 1-tile temporary preview crops)
                 if !result.isPreviewCrop, let store = self.historyStore {
                     let s = result.summary
-                    let actualTier = Self.catalogTierID(for: s.tierID, fallback: fallbackTier)
                     let persisted = UpcelloFileUpscaleSummary(
                         inputPath: inputPathForHistory,
                         outputPath: destURL.path,
@@ -842,7 +779,7 @@ final class StudioStore {
                         totalGpuMilliseconds: s.totalGpuMilliseconds,
                         totalWallMilliseconds: s.totalWallMilliseconds
                     )
-                    _ = try? await store.record(from: persisted, modelTierID: actualTier, strippedGPS: gps)
+                    _ = try? await store.record(from: persisted, modelTierID: ComputeTier.studio.rawValue, strippedGPS: gps)
                     await self.refreshHistory()
                 }
             } catch {
@@ -861,24 +798,8 @@ final class StudioStore {
 
     // MARK: - Model Management, Storage & CLI/MCP (Settings)
 
-    func downloadRecommendedModel() {
-        let target = recommendedTierID
-        openSettings(category: .modelsStorage, highlightTier: target)
-        if !isTierInstalled(target) {
-            downloadModel(id: target)
-        }
-    }
-
     func downloadModel(id: String) {
-        if downloadingTierID == id { return }
-        if downloadingTierID != nil {
-            if !downloadQueue.contains(id) {
-                downloadQueue.append(id)
-                statusBanner = "Queued \(ModelCatalog.entry(id: id)?.displayName ?? id) for download."
-            }
-            return
-        }
-        downloadQueue.removeAll { $0 == id }
+        guard downloadingTierID == nil, id == studioID else { return }
         downloadingTierID = id
         downloadProgress = ModelDownloadProgress(
             modelID: id,
@@ -894,14 +815,9 @@ final class StudioStore {
 
         downloadTask = Task { [weak self] in
             guard let self else { return }
-            var wasCancelled = false
             defer {
                 self.downloadingTierID = nil
                 self.downloadTask = nil
-                if !wasCancelled, let next = self.downloadQueue.first {
-                    self.downloadQueue.removeFirst()
-                    self.downloadModel(id: next)
-                }
             }
             do {
                 _ = try await ModelStore.shared.installModel(
@@ -912,12 +828,10 @@ final class StudioStore {
                         }
                     }
                 )
-                self.selectedTierID = id
                 await self.refreshModelStatuses()
                 let label = ModelCatalog.entry(id: id)?.displayName ?? id
                 self.statusBanner = "Installed and SHA-256 verified \(label)."
             } catch is CancellationError {
-                wasCancelled = true
                 self.statusBanner = "Download paused — partial progress preserved."
                 await self.refreshModelStatuses()
             } catch {
@@ -927,12 +841,7 @@ final class StudioStore {
         }
     }
 
-    func cancelQueuedDownload(id: String) {
-        downloadQueue.removeAll { $0 == id }
-    }
-
     func cancelModelDownload() {
-        downloadQueue.removeAll()
         downloadTask?.cancel()
     }
 
@@ -952,12 +861,7 @@ final class StudioStore {
             return
         }
         do {
-            if let loaded = await UpcelloInferenceEngine.shared.currentLoadStats() {
-                let loadedTierID = Self.catalogTierID(for: loaded.tierID, fallback: id)
-                if loadedTierID == id || id == selectedTierID {
-                    await UpcelloInferenceEngine.shared.unloadModel()
-                }
-            }
+            await UpcelloInferenceEngine.shared.unloadModel()
             try await ModelStore.shared.removeModel(id: id)
             statusBanner = "Removed \(ModelCatalog.entry(id: id)?.displayName ?? id) from local storage."
             await refreshModelStatuses()
@@ -1145,14 +1049,14 @@ final class StudioStore {
 
     func runBatchQueue() {
         guard !isAnyGPUWorkActive, !batchInputs.isEmpty else { return }
-        guard let resolved = resolveSelectedInstalledModel() else {
-            errorMessage = "Selected model tier is not installed. Download or select one in Settings."
+        guard let modelURL = studioURL else {
+            errorMessage = "Download Studio in Settings before upscaling."
             return
         }
         let outDir = batchOutputDirectory
             ?? batchInputs[0].deletingLastPathComponent().appendingPathComponent("Upcello-Upscaled", isDirectory: true)
         let cfg = BatchUpscaleConfiguration(
-            modelURL: resolved.url,
+            modelURL: modelURL,
             outputDirectory: outDir,
             scale: scale,
             creativity: creativity,
@@ -1162,7 +1066,6 @@ final class StudioStore {
             forceStrip512MiB: false
         )
         let inputs = batchInputs
-        let fallbackTier = resolved.entry.id
         let gps = stripGPS
 
         let jobID = UUID()
@@ -1214,8 +1117,7 @@ final class StudioStore {
                 if let store = self.historyStore {
                     for item in summary.items where item.succeeded {
                         if let s = item.summary {
-                            let actualTier = Self.catalogTierID(for: s.tierID, fallback: fallbackTier)
-                            _ = try? await store.record(from: s, modelTierID: actualTier, strippedGPS: gps)
+                            _ = try? await store.record(from: s, modelTierID: ComputeTier.studio.rawValue, strippedGPS: gps)
                         }
                     }
                     await self.refreshHistory()
@@ -1247,8 +1149,8 @@ final class StudioStore {
 
     func startWatchFolder(at directory: URL) {
         stopWatchFolder()
-        guard resolveSelectedInstalledModel() != nil else {
-            errorMessage = "Install a model tier in Settings before enabling Watch Folder."
+        guard studioURL != nil else {
+            errorMessage = "Install Studio in Settings before enabling Watch Folder."
             return
         }
         let watcher = FolderWatcher(directoryURL: directory)
@@ -1269,13 +1171,13 @@ final class StudioStore {
                     }
                     guard !Task.isCancelled else { break }
 
-                    // Resolve the currently selected installed model dynamically per watch item
-                    guard let resolved = self.resolveSelectedInstalledModel() else {
+                    // Resolve the Studio file again for each item in the watch folder
+                    guard let modelURL = self.studioURL else {
                         self.watchLog.insert(
                             WatchFolderLogEntry(
                                 timestamp: Date(),
                                 filename: incomingURL.lastPathComponent,
-                                message: "Skipped — selected model tier is not installed.",
+                                message: "Skipped — Studio is not installed.",
                                 succeeded: false
                             ),
                             at: 0
@@ -1285,7 +1187,7 @@ final class StudioStore {
 
                     self.isRunningWatchItem = true
                     let cfg = BatchUpscaleConfiguration(
-                        modelURL: resolved.url,
+                        modelURL: modelURL,
                         outputDirectory: outDir,
                         scale: self.scale,
                         creativity: self.creativity,
@@ -1293,7 +1195,6 @@ final class StudioStore {
                         metadataPolicy: self.activeMetadataPolicy,
                         forceStrip512MiB: false
                     )
-                    let fallbackTier = resolved.entry.id
                     let gps = self.stripGPS
 
                     do {
@@ -1311,8 +1212,7 @@ final class StudioStore {
                             at: 0
                         )
                         if ok, let s = summary.items.first?.summary, let store = self.historyStore {
-                            let actualTier = Self.catalogTierID(for: s.tierID, fallback: fallbackTier)
-                            _ = try? await store.record(from: s, modelTierID: actualTier, strippedGPS: gps)
+                            _ = try? await store.record(from: s, modelTierID: ComputeTier.studio.rawValue, strippedGPS: gps)
                             await self.refreshHistory()
                         }
                     } catch {

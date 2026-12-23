@@ -58,7 +58,7 @@ public enum ModelCatalog {
             id: ComputeTier.studio.rawValue,
             tier: .studio,
             displayName: "Studio",
-            summary: "All 50 blocks in SmoothQuant W8A8 (43.98 dB / 0.997 MS-SSIM vs. BF16; 512 MiB strip heap on 12 GB iOS, 768 MiB on 16 GB+ Macs and iPads). Default across all supported Apple10+ devices.",
+            summary: "All 50 blocks use SmoothQuant W8A8. Studio uses a 512 MiB strip heap on 12 GB iPhones and iPads and 768 MiB on Macs and iPads with 16 GB or more.",
             hostingRepo: hostingRepo,
             filename: "kandinsky-sr2-studio.upcello",
             approximateBytes: 4_204_118_016,
@@ -66,18 +66,6 @@ public enum ModelCatalog {
             downloadURL: URL(string: "https://huggingface.co/PowerBeef02/Upcello-Models/resolve/main/kandinsky-sr2-studio.upcello")!,
             activationHeapMiB: 768,
             mobileStripActivationHeapMiB: 512
-        ),
-        ModelCatalogEntry(
-            id: ComputeTier.reference.rawValue,
-            tier: .reference,
-            displayName: "Reference",
-            summary: "Pre-baked lossless BF16 weights (48.15 dB / 0.999 MS-SSIM vs. BF16, 26 baked timesteps: x1, x2, x4). Optional archival download for 16 GB+ Macs and iPads.",
-            hostingRepo: hostingRepo,
-            filename: "kandinsky-sr2-reference.upcello",
-            approximateBytes: 8_128_036_864,
-            sha256: "fd9c87a57433bde5f2b1a76348f3ac6f80732a2b7c9409e98f87be655eb5f67e",
-            downloadURL: URL(string: "https://huggingface.co/PowerBeef02/Upcello-Models/resolve/main/kandinsky-sr2-reference.upcello")!,
-            activationHeapMiB: 768
         ),
     ]
 

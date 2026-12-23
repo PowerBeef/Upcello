@@ -50,7 +50,7 @@ Because `Kandinsky-ImageSR-2.0` is a 1-step deterministic Rectified Flow model, 
 
 - **Scale (`1× Enhance` | `2×` | `4×`):** Sliding matched-geometry `ScaleCapsuleSelector` updating live output dimensions & tile count.
 - **Creativity Detent Dial (`0..8`):** Tactile ruler mapped 1-to-1 to the 26 baked timesteps (`×1`, `×2`, `×4`; `0` Faithful -> `4` Balanced default -> `8` Reimagined) with Taptic Engine clicks on every stop and stronger detents at `0 / 4 / 8`.
-- **1-Tile Preview Crop (`P`):** Runs a single `1024 × 1024` output tile over a draggable reticle (`2.49 s` Studio / `3.73 s` Reference on Apple M6 Mac; `6.55 - 6.83 s` Studio on iPhone 17 Pro) to compare Creativity stops before committing to a multi-tile run.
+- **1-Tile Preview Crop (`P`):** Runs a single `1024 × 1024` output tile over a draggable reticle (`2.49 s` Studio on Apple M6 Mac in v1.1.0; `6.55 - 6.83 s` Studio on iPhone 17 Pro) to compare Creativity stops before committing to a multi-tile run.
 - **Pre-Flight Dimension & Tile Ribbon:** Displays exact pixel geometry, tile count (`1024×1024 -> 4096×4096 · 25 tiles`), color/HDR/RAW badges, and inline `"8192 px cap"` guard chip when `MAX_OUTPUT_SIDE = 8192` clamps output dimensions.
 - **GPU-Accelerated `MTKView` / `CAMetalLayer` Display P3 Viewport (`MetalViewportView`):**
   1. **Split-Curtain Wipe:** Real-time GPU baseline (Keys Bicubic `a = -0.75` or Nearest) vs. `Upcello`, with grab handle and 50% haptic snap.

@@ -5,18 +5,18 @@ import XCTest
 final class UpcelloiOSUITests: XCTestCase {
     private var app: XCUIApplication!
 
-    override func setUpWithError() throws {
-        try super.setUpWithError()
+    override func setUp() async throws {
+        try await super.setUp()
         continueAfterFailure = false
         app = XCUIApplication()
     }
 
-    override func tearDownWithError() throws {
+    override func tearDown() async throws {
         if let app, app.state == .runningForeground {
             app.terminate()
         }
         app = nil
-        try super.tearDownWithError()
+        try await super.tearDown()
     }
 
     // MARK: - Helpers

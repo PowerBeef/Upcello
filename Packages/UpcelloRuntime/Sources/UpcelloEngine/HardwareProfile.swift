@@ -77,8 +77,12 @@ public struct HardwareProfile: Codable, Equatable, Sendable {
         return .studio
     }
 
-    /// Uses the bit-exact 512 MiB strip-tiled activation heap on 12 GB iOS/iPadOS devices
-    /// (verified 613.7 MiB dirty footprint on physical iPhone 17 Pro with 0.0 diff vs. 768 MiB).
+    /// Storage for DiT queries and keys. Values remain BF16 on both paths.
+    public func ditQKPrecision(tierID: UInt32) -> String {
+        upcello_dit_uses_int8_qk(tierID, supportsApple11) ? "int8" : "fp16"
+    }
+
+    /// Prefer the smaller placement heap on memory-constrained mobile devices.
     public func prefersStrip512MiB(isMacOS: Bool) -> Bool {
         if isMacOS { return false }
         let sixteenGiBThreshold = (Self.macOSMinimumMemoryBytes * 95) / 100

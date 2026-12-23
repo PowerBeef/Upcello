@@ -13,8 +13,8 @@
 
 1. **Offline AdaLN Pre-Baking Saves `2.29 GB` & `596M` Params vs. Unbaked AdaLN with `0.000000` Error:**
    The unbaked transformer architecture totals **4,529,059,392 params (`10.250 GB`; `4.61B` / `10.42 GB` combined with FLUX.1 VAE)**, of which **596,044,288 params (`2.384 GB`)** are FP32 AdaLN modulation layers (including `196.99M` params / `788 MB` of unused cross-attention modulation weights). Because the model strictly accepts **26 fixed `baked_timesteps`** (`×1`, `×2`, `×4`; upstream `rev 7b97cf49` ships `baked_visual_modulation: true` with `3,958,950,976` transformer params), folding `(scale + 1.0)` and `xattn_bias_table` offline into Upcello's **`93.72 MB` (`89.38 MiB`) FP32 lookup table** (`50 × [26, 7, 2560]` + `[26, 2, 2560]`) leaves **3.933B active BF16 DiT projection params + `83.75M` active VAE params (`4.02B` active params total)**:
-   - **Studio W8A8 (`int8` per-channel, SmoothQuant, Universal Default):** **`4.20 GB`** (`3.91 GiB`)
-   - **Reference BF16 (Pre-baked, Lossless, Optional):** **`8.13 GB`** (`7.57 GiB`)
+   - **Studio W8A8 (`int8` per-channel, SmoothQuant, Production):** **`4.20 GB`** (`3.91 GiB`)
+   - **Reference BF16 (Pre-baked, Lossless, Offline QC Only):** **`8.13 GB`** (`7.57 GiB`)
 2. **True One-Step Rectified Flow Update (No CFG, No Noise):**
    Each tile executes **1** VAE Encode -> **1** 50-block DiT forward pass -> `z_hr = z_lq - t * v_theta(z_lq, t)` -> **1** VAE Decode. `upscale_factor` (`1`, `2`, or `4`) never enters the DiT; it selects input crop (`1024`, `512`, or `256` px before Keys Bicubic resize to `1024²`, with `1024 -> 1024` as an exact 1:1 bypass) and timestep `t`.
 3. **Zero-Text Cross-Attention Is a Single FP32 Vector Addition per Block:**
@@ -152,4 +152,4 @@
 
 - **Tier 0 (MUST STAY FP32 - `93.74 MB` Reference / `101.93 MB` Studio):** Pre-baked `block_cond_table[50][26, 7, 2560]` (`93.18 MB`), `out_cond_table[26, 2, 2560]` (`0.53 MB`), `24 KiB` RoPE cos/sin & rotation, LayerNorm & QK-RMSNorm reductions, SDPA softmax accumulation, residual additions, flow update, Hann ring accumulator, plus `4.61 MB` `ch_scale` and `3.58 MB` `smooth_scale` in `Studio`.
 - **Tier 1 (MUST STAY BF16 - `169.21 MB`):** `visual_embeddings.in_layer`, `out_layer.out_layer`, all attention biases, `query_norm`/`key_norm` scales, and the entire FLUX.1 VAE Encoder & Decoder (`167.5 MB`).
-- **Tier 2 (All 50 DiT Linear Projections - `3.93B` params):** SmoothQuant unscaled `W8A8` (`int8 × int8 -> int32` with FP32 per-token × per-channel dequantization) for the universal default **`Studio` (`4.20 GB`)** tier (`43.90 - 43.98 dB` PSNR, `0.57` ΔE₀₀ across macOS and iOS); lossless `BF16` for the optional **`Reference` (`8.13 GB`)** tier (`48.15 dB` PSNR).
+- **Tier 2 (All 50 DiT Linear Projections - `3.93B` params):** SmoothQuant unscaled `W8A8` (`int8 × int8 -> int32` with FP32 per-token × per-channel dequantization) for the production **`Studio` (`4.20 GB`)** tier (`43.90 - 43.98 dB` PSNR, `0.57` ΔE₀₀ across macOS and iOS); lossless `BF16` for the offline QC **`Reference` (`8.13 GB`)** tier (`48.15 dB` PSNR).

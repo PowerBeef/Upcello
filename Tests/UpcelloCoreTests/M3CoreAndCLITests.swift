@@ -261,23 +261,27 @@ struct M3CoreAndCLITests {
         #expect(digest == "587e6eae7f614d3550d85bc687d026dcfb961625cfeba0b4033d95256d14f80e")
         try FileManager.default.removeItem(at: probeFile)
 
-        // Initially both tiers notInstalled
-        let initial = await store.listStatuses()
-        #expect(initial.count == 2)
-        #expect(initial.allSatisfy { $0.state == .notInstalled })
-
-        // Create a .partial for reference and a fake installed file for studio
-        let refEntry = ModelCatalog.entry(for: .reference)
+        // A legacy file is neither an install candidate nor a fallback.
         let studioEntry = ModelCatalog.entry(for: .studio)
-        try Data(repeating: 0xAA, count: 128).write(to: await store.partialURL(for: refEntry))
         let studioURL = await store.fileURL(for: studioEntry)
-        try Data(repeating: 0xBB, count: 256).write(to: studioURL)
+        let legacyURL = studioURL.deletingLastPathComponent().appendingPathComponent("kandinsky-sr2-reference.upcello")
+        try Data([0xBB]).write(to: legacyURL)
+        let initial = await store.listStatuses()
+        #expect(initial.count == 1)
+        #expect(initial.first?.state == .notInstalled)
+        await #expect(throws: ModelStoreError.self) {
+            _ = try await store.resolveModelURL(specifier: "reference")
+        }
 
+        try Data(repeating: 0xAA, count: 128).write(to: await store.partialURL(for: studioEntry))
+        let partial = await store.listStatuses()
+        #expect(partial.first?.state == .partial(downloadedBytes: 128, totalBytes: studioEntry.approximateBytes))
+        #expect(await store.storageSummary().partialBytes == 128)
+        try await store.discardPartialDownload(id: "studio")
+        #expect(await store.storageSummary().partialBytes == 0)
+        try Data(repeating: 0xBB, count: 256).write(to: studioURL)
         let mid = await store.listStatuses()
-        let refState = mid.first { $0.id == refEntry.id }?.state
-        let studioState = mid.first { $0.id == studioEntry.id }?.state
-        #expect(refState == .partial(downloadedBytes: 128, totalBytes: refEntry.approximateBytes))
-        #expect(studioState == .installed(bytes: 256, verifiedSHA256: false))
+        #expect(mid.first?.state == .installed(bytes: 256, verifiedSHA256: false))
 
         // resolveModelURL locates installed studio by short name "studio"
         let resolved = try await store.resolveModelURL(specifier: "studio")
@@ -286,22 +290,17 @@ struct M3CoreAndCLITests {
         // storageSummary reports exact installed/partial byte accounting and backup exclusion
         let summary = await store.storageSummary()
         #expect(summary.installedCount == 1)
-        #expect(summary.totalCatalogCount == 2)
+        #expect(summary.totalCatalogCount == 1)
         #expect(summary.installedBytes == 256)
-        #expect(summary.partialBytes == 128)
+        #expect(summary.partialBytes == 0)
         #expect(summary.backupExcluded)
         #expect(summary.availableVolumeBytes > 0)
-
-        // discardPartialDownload removes partial artifacts cleanly without disturbing installed models
-        try await store.discardPartialDownload(id: "reference")
-        let afterDiscard = await store.storageSummary()
-        #expect(afterDiscard.installedCount == 1)
-        #expect(afterDiscard.partialBytes == 0)
 
         // Removal cleans remaining installed model
         try await store.removeModel(id: "studio")
         let after = await store.listStatuses()
         #expect(after.allSatisfy { $0.state == .notInstalled })
+        #expect(FileManager.default.fileExists(atPath: legacyURL.path))
     }
 
     @Test("UpcelloHistoryStore persists, sorts, and deletes UpscaleHistoryRecord entries via SwiftData")
@@ -561,6 +560,14 @@ struct M3CoreAndCLITests {
         let listResult = try #require(listJSON["result"] as? [String: Any])
         let tools = try #require(listResult["tools"] as? [[String: Any]])
         #expect(tools.count == 5)
+        let modelOptions = tools.compactMap { tool -> [String]? in
+            let schema = tool["inputSchema"] as? [String: Any]
+            let properties = schema?["properties"] as? [String: Any]
+            let model = properties?["model"] as? [String: Any]
+            return model?["enum"] as? [String]
+        }
+        #expect(modelOptions.count == 3)
+        #expect(modelOptions.allSatisfy { $0 == ["studio", "kandinsky-sr2-studio"] })
 
         // JSON-RPC 2.0 tools/call upcello_list_models
         let modelsReq = Data(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"upcello_list_models","arguments":{}}}"#.utf8)
@@ -568,6 +575,9 @@ struct M3CoreAndCLITests {
         let modelsJSON = try #require(try JSONSerialization.jsonObject(with: modelsRespData) as? [String: Any])
         let modelsResult = try #require(modelsJSON["result"] as? [String: Any])
         #expect(modelsResult["isError"] as? Bool == false)
+        let listedModels = String(decoding: modelsRespData, as: UTF8.self)
+        #expect(listedModels.contains("kandinsky-sr2-studio"))
+        #expect(!listedModels.contains("kandinsky-sr2-reference"))
 
         // JSON-RPC 2.0 tools/call upcello_upscale_image with denied outside path -> isError == true
         let deniedPayload: [String: Any] = [

@@ -63,7 +63,11 @@ public enum UpcelloCLIRunner {
         let rawArgs = Array(arguments.dropFirst())
         let args = normalizeArguments(rawArgs)
         guard let command = args.first else {
+            #if UPCELLO_OFFLINE_QC
+            print("Upcello Reference offline QC. Supply a local Reference file for bench, bench-tile, bench-dit, bench-vae or upscale.")
+            #else
             printUsage()
+            #endif
             return 0
         }
 
@@ -82,6 +86,15 @@ public enum UpcelloCLIRunner {
             return code.rawValue
         }
 
+        #if UPCELLO_OFFLINE_QC
+        if command == "version" {
+            print("Upcello Reference offline QC")
+            return 0
+        }
+        guard ["doctor", "bench", "bench-tile", "bench-dit", "bench-vae", "upscale"].contains(command) else {
+            return emitEarlyError(command: command, code: .usageError, message: "This tool is restricted to offline QC.")
+        }
+        #endif
         switch command {
         case "--version", "-v", "version":
             if wantJSON {
@@ -243,6 +256,8 @@ public enum UpcelloCLIRunner {
                 } else {
                     zLq = [Float](repeating: 0.05, count: 16 * 128 * 128)
                 }
+                let lease = try await EngineHostLease.acquireAsync(hostKind: "upcello-cli")
+                defer { lease.release() }
                 let engine = UpcelloInferenceEngine()
                 try await engine.loadModel(at: modelURL)
                 let out = try await engine.runDiTTile(
@@ -321,8 +336,10 @@ public enum UpcelloCLIRunner {
             }
 
             do {
+                let lease = try await EngineHostLease.acquireAsync(hostKind: "upcello-cli")
+                defer { lease.release() }
                 let engine = UpcelloInferenceEngine()
-                try await engine.loadModel(at: modelURL)
+                try await engine.loadModel(at: modelURL, activationHeapMiB: forceStrip ? 512 : 0)
                 var encMs: Double?
                 var decMs: Double?
                 var heapBytes: UInt64 = 0
@@ -409,8 +426,10 @@ public enum UpcelloCLIRunner {
 
             do {
                 let rgbIn = try UpcelloTensorIO.readFloat32File(at: URL(fileURLWithPath: rgbInPath))
+                let lease = try await EngineHostLease.acquireAsync(hostKind: "upcello-cli")
+                defer { lease.release() }
                 let engine = UpcelloInferenceEngine()
-                try await engine.loadModel(at: modelURL)
+                try await engine.loadModel(at: modelURL, activationHeapMiB: forceStrip ? 512 : 0)
                 let out = try await engine.runFullTile(
                     rgbInNCHW: rgbIn,
                     timestep: timestep,
@@ -454,7 +473,7 @@ public enum UpcelloCLIRunner {
                 return emitEarlyError(
                     command: "upscale",
                     code: .usageError,
-                    message: "Usage: upcello upscale <input> -o <output> [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format png|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--srgb-reference] [--strip-512] [--json|--ndjson]"
+                    message: "Usage: upcello upscale <input> -o <output> [--model <path|studio>] [--scale 1|2|4] [--creativity 0..8] [--format png|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--srgb-reference] [--strip-512] [--json|--ndjson]"
                 )
             }
             let inputURL = URL(fileURLWithPath: (rawInputPath as NSString).expandingTildeInPath)
@@ -566,7 +585,7 @@ public enum UpcelloCLIRunner {
                 return emitEarlyError(
                     command: "preview",
                     code: .usageError,
-                    message: "Usage: upcello preview <input> -o <output> [--crop <x,y>] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--strip-gps] [--srgb-reference] [--json]"
+                    message: "Usage: upcello preview <input> -o <output> [--crop <x,y>] [--model <path|studio>] [--scale 1|2|4] [--creativity 0..8] [--strip-gps] [--srgb-reference] [--json]"
                 )
             }
             let inputURL = URL(fileURLWithPath: (rawPreviewInput as NSString).expandingTildeInPath)
@@ -652,7 +671,7 @@ public enum UpcelloCLIRunner {
                 return emitEarlyError(
                     command: "batch",
                     code: .usageError,
-                    message: "Usage: upcello batch <input-dir-or-files...> --out-dir <dir> [--recursive] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format ...] [--json|--ndjson]"
+                    message: "Usage: upcello batch <input-dir-or-files...> --out-dir <dir> [--recursive] [--model <path|studio>] [--scale 1|2|4] [--creativity 0..8] [--format ...] [--json|--ndjson]"
                 )
             }
             let valueFlags: Set<String> = ["--out-dir", "-o", "--model", "-m", "--scale", "-s", "--creativity", "-c", "--format", "--bit-depth"]
@@ -804,7 +823,7 @@ public enum UpcelloCLIRunner {
 
             case "install", "download":
                 guard args.count >= 3 else {
-                    writeStderr("Usage: upcello models install <studio|reference> [--allow-cellular] [--json]\n")
+                    writeStderr("Usage: upcello models install <studio> [--allow-cellular] [--json]\n")
                     return UpcelloExitCode.usageError.rawValue
                 }
                 let tierSpec = args[2]
@@ -862,7 +881,7 @@ public enum UpcelloCLIRunner {
 
             case "verify":
                 guard args.count >= 3 else {
-                    writeStderr("Usage: upcello models verify <studio|reference> [--json]\n")
+                    writeStderr("Usage: upcello models verify <studio> [--json]\n")
                     return UpcelloExitCode.usageError.rawValue
                 }
                 struct VerifyPayload: Codable, Sendable {
@@ -892,7 +911,7 @@ public enum UpcelloCLIRunner {
 
             case "remove":
                 guard args.count >= 3 else {
-                    writeStderr("Usage: upcello models remove <studio|reference> [--json]\n")
+                    writeStderr("Usage: upcello models remove <studio> [--json]\n")
                     return UpcelloExitCode.usageError.rawValue
                 }
                 do {
@@ -944,24 +963,36 @@ public enum UpcelloCLIRunner {
                 "--resolution", "--scale", "-s",
                 "--save-baseline", "--compare", "--max-regression-pct",
             ]
+            for (index, flag) in args.enumerated() where benchValueFlags.contains(flag) {
+                guard index + 1 < args.count, !args[index + 1].hasPrefix("-") else {
+                    return emitEarlyError(command: "bench", code: .usageError, message: "Missing or invalid value for \(flag).")
+                }
+            }
             let benchPositionals = extractPositionals(from: args, startingAt: 1, valueFlags: benchValueFlags)
             let positionalModel: String? = benchPositionals.first ?? bFlag("--model", "-m")
-            let runs = max(1, bFlag("--runs", "--iterations").flatMap(Int.init) ?? 3)
-            let warmupRuns = max(0, bFlag("--warmup").flatMap(Int.init) ?? 1)
+            guard let runs = Int(bFlag("--runs", "--iterations") ?? "3"), runs > 0,
+                  let warmupRuns = Int(bFlag("--warmup") ?? "1"), warmupRuns >= 0 else {
+                return emitEarlyError(command: "bench", code: .usageError, message: "Supply all option values, with --runs > 0 and --warmup >= 0.")
+            }
             let wantProfile = args.contains("--profile")
             let saveBaselinePath = bFlag("--save-baseline")
             let compareBaselinePath = bFlag("--compare")
             let maxRegressionPct = bFlag("--max-regression-pct").flatMap(Double.init)
             let forceStrip = args.contains("--strip-512")
             let useCache = !args.contains("--no-pso-cache")
-            let scaleInt = bFlag("--scale", "-s").flatMap(Int.init) ?? 4
+            if args.contains("--max-regression-pct") {
+                guard let pct = maxRegressionPct, pct.isFinite, pct >= 0, compareBaselinePath != nil else {
+                    return emitEarlyError(command: "bench", code: .usageError, message: "--max-regression-pct requires a finite nonnegative percentage and --compare.")
+                }
+            }
+            let scaleInt = Int(bFlag("--scale", "-s") ?? "4") ?? 0
             guard let benchScale = UpscaleFactor(rawValue: scaleInt) else {
                 return emitEarlyError(command: "bench", code: .usageError, message: "Invalid --scale '\(scaleInt)'. Supported values: 1, 2, 4.")
             }
 
             var customRes: (w: Int, h: Int)?
             if let resStr = bFlag("--resolution") {
-                let rawParts = resStr.lowercased().split(separator: "x").compactMap { Int($0) }
+                let rawParts = resStr.lowercased().split(separator: "x", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
                 let parts = (rawParts.count == 1) ? [rawParts[0], rawParts[0]] : rawParts
                 guard parts.count == 2, parts[0] > 0, parts[1] > 0, parts[0] <= 8192, parts[1] <= 8192 else {
                     return emitEarlyError(command: "bench", code: .usageError, message: "Invalid --resolution '\(resStr)'. Expected WxH (e.g. 512x512 or 1024x1024).")
@@ -969,6 +1000,7 @@ public enum UpcelloCLIRunner {
                 customRes = (parts[0], parts[1])
             }
 
+            let workload = customRes.map { "image-\($0.w)x\($0.h)-x\(benchScale.rawValue)" } ?? "tile-1024"
             struct BenchDeltaEntry: Codable, Sendable {
                 let metric: String
                 let baselineMs: Double
@@ -987,6 +1019,7 @@ public enum UpcelloCLIRunner {
             }
 
             struct BenchPayload: Codable, Sendable {
+                let ditQKPrecision: String
                 let modelPath: String
                 let deviceName: String
                 let tierID: UInt32
@@ -998,6 +1031,7 @@ public enum UpcelloCLIRunner {
                 let warmupRuns: Int
                 let runs: Int
                 let tilesPerRun: Int
+                let workload: String
                 let meanVaeEncMs: Double
                 let meanDitMs: Double
                 let meanVaeDecMs: Double
@@ -1030,7 +1064,9 @@ public enum UpcelloCLIRunner {
                 defer { lease.release() }
                 let engine = UpcelloInferenceEngine()
                 let hw = await engine.probeHardware()
-                let stats = try await engine.loadModel(at: modelURL, usePSOArchiveCache: useCache)
+                let stats = try await engine.loadModel(
+                    at: modelURL, activationHeapMiB: forceStrip ? 512 : 0, usePSOArchiveCache: useCache
+                )
 
                 var sumEnc = 0.0
                 var sumDit = 0.0
@@ -1175,13 +1211,12 @@ public enum UpcelloCLIRunner {
                 if let comparePath = compareBaselinePath {
                     let baseURL = URL(fileURLWithPath: (comparePath as NSString).expandingTildeInPath)
                     let baseData = try Data(contentsOf: baseURL)
-                    let decoder = JSONDecoder()
-                    let basePayload: BenchPayload
-                    if let wrapped = try? decoder.decode(CLIEnvelope<BenchPayload>.self, from: baseData),
-                       let inner = wrapped.result {
-                        basePayload = inner
-                    } else {
-                        basePayload = try decoder.decode(BenchPayload.self, from: baseData)
+                    let basePayload = try CLIBenchmarkBaseline.decode(baseData)
+                    guard basePayload.matches(
+                        device: hw.deviceName, tier: stats.tierID, heap: stats.heapSizeBytes / (1024 * 1024),
+                        workload: workload, tiles: tilesPerRun, runs: runs, warmups: warmupRuns
+                    ) else {
+                        return emitEarlyError(command: "bench", code: .usageError, message: "Baseline device, tier, heap, workload or sampling differs, or timing data is invalid.")
                     }
                     func makeDelta(_ name: String, _ baseVal: Double, _ curVal: Double) -> BenchDeltaEntry {
                         let dMs = curVal - baseVal
@@ -1196,7 +1231,7 @@ public enum UpcelloCLIRunner {
                     ]
                     var kernelDeltas: [BenchDeltaEntry] = []
                     if let curProf = capturedProfile, let baseProf = basePayload.kernelProfile {
-                        let baseMap = Dictionary(uniqueKeysWithValues: baseProf.buckets.map { ($0.id, $0.gpuMilliseconds) })
+                        let baseMap = Dictionary(baseProf.buckets.map { ($0.id, $0.gpuMilliseconds) }, uniquingKeysWith: { first, _ in first })
                         for b in curProf.buckets {
                             if let baseMs = baseMap[b.id] {
                                 kernelDeltas.append(makeDelta(b.id, baseMs, b.gpuMilliseconds))
@@ -1219,6 +1254,7 @@ public enum UpcelloCLIRunner {
                 }
 
                 let payload = BenchPayload(
+                    ditQKPrecision: hw.ditQKPrecision(tierID: stats.tierID),
                     modelPath: modelURL.path,
                     deviceName: hw.deviceName,
                     tierID: stats.tierID,
@@ -1230,6 +1266,7 @@ public enum UpcelloCLIRunner {
                     warmupRuns: warmupRuns,
                     runs: runs,
                     tilesPerRun: tilesPerRun,
+                    workload: workload,
                     meanVaeEncMs: meanEnc,
                     meanDitMs: meanDit,
                     meanVaeDecMs: meanDec,
@@ -1452,8 +1489,11 @@ public enum UpcelloCLIRunner {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(value), let text = String(data: data, encoding: .utf8) {
-            print(text)
+        if var data = try? encoder.encode(value) {
+            // Pipe consumers need each progress event at its tile boundary, even
+            // when stdout uses block buffering. Write the whole line together.
+            data.append(0x0A)
+            try? FileHandle.standardOutput.write(contentsOf: data)
         }
     }
 

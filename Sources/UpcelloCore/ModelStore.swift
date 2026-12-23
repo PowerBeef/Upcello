@@ -344,7 +344,7 @@ public enum ModelStoreError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unknownModelID(let id):
-            "Unknown Upcello model tier '\(id)'. Valid tiers: studio, reference."
+            "Unknown Upcello model tier '\(id)'. Only Studio is supported."
         case .admissionDenied(let decision):
             switch decision {
             case .admitted:
@@ -792,50 +792,27 @@ public actor ModelStore {
     /// or (on macOS developer/CLI runs) a workspace-local `Models/packed/<filename>` checkout.
     public func resolveModelURL(specifier: String?, fallbackTier: ComputeTier? = nil) throws -> URL {
         let fm = FileManager.default
+        let entry: ModelCatalogEntry
         if let spec = specifier, !spec.isEmpty {
-            let direct = URL(fileURLWithPath: (spec as NSString).expandingTildeInPath)
-            if fm.fileExists(atPath: direct.path) {
+            if let registered = ModelCatalog.entry(id: spec) {
+                entry = registered
+            } else {
+                // Explicit files still pass through the engine's UPCM validation.
+                let direct = URL(fileURLWithPath: (spec as NSString).expandingTildeInPath)
+                guard fm.fileExists(atPath: direct.path) else { throw ModelStoreError.unknownModelID(spec) }
                 return direct
             }
-            if let entry = ModelCatalog.entry(id: spec) {
-                let installed = fileURL(for: entry)
-                if fm.fileExists(atPath: installed.path) {
-                    return installed
-                }
-                #if os(macOS)
-                let localPacked = URL(fileURLWithPath: fm.currentDirectoryPath)
-                    .appendingPathComponent("Models/packed/\(entry.filename)")
-                if fm.fileExists(atPath: localPacked.path) {
-                    return localPacked
-                }
-                #endif
-                throw ModelStoreError.modelNotInstalled(entry.id)
-            }
-            throw ModelStoreError.unknownModelID(spec)
+        } else {
+            entry = ModelCatalog.entry(for: fallbackTier ?? .studio)
         }
-
-        // Auto-select default installed model (hardware-appropriate fallbackTier first, then any installed tier)
+        let installed = fileURL(for: entry)
+        if fm.fileExists(atPath: installed.path) { return installed }
         #if os(macOS)
-        let resolvedFallback = fallbackTier ?? HardwareProfile.current().defaultTier(isMacOS: true)
-        #else
-        let resolvedFallback = fallbackTier ?? HardwareProfile.current().defaultTier(isMacOS: false)
+        let localPacked = URL(fileURLWithPath: fm.currentDirectoryPath)
+            .appendingPathComponent("Models/packed/\(entry.filename)")
+        if fm.fileExists(atPath: localPacked.path) { return localPacked }
         #endif
-        let preferred = ModelCatalog.entry(for: resolvedFallback)
-        let ordered = [preferred] + ModelCatalog.entries.filter { $0.id != preferred.id }
-        for entry in ordered {
-            let installed = fileURL(for: entry)
-            if fm.fileExists(atPath: installed.path) {
-                return installed
-            }
-            #if os(macOS)
-            let localPacked = URL(fileURLWithPath: fm.currentDirectoryPath)
-                .appendingPathComponent("Models/packed/\(entry.filename)")
-            if fm.fileExists(atPath: localPacked.path) {
-                return localPacked
-            }
-            #endif
-        }
-        throw ModelStoreError.modelNotInstalled(preferred.id)
+        throw ModelStoreError.modelNotInstalled(entry.id)
     }
 
     public func listStatuses(verifyChecksums: Bool = false) -> [InstalledModelStatus] {
@@ -887,7 +864,7 @@ public actor ModelStore {
         }
     }
 
-    /// Streams SHA-256 in 4 MiB chunks so verifying an 8.13 GB Reference container uses `< 8 MiB` RAM
+    /// Streams SHA-256 in 4 MiB chunks so verifying a 4.20 GB Studio container uses `< 8 MiB` RAM
     /// and reports smooth live progress during multi-GB checksum verification.
     public static func streamingSHA256(
         of url: URL,

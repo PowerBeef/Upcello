@@ -98,7 +98,6 @@ struct ExportedImageFileDocument: FileDocument, Sendable {
 @Observable
 final class IOSStudioStore {
     private enum PrefKeys {
-        static let selectedTierID = "upcello.ios.pref.selectedTierID"
         static let exportFormat = "upcello.ios.pref.exportFormat"
         static let exportBitDepth = "upcello.ios.pref.exportBitDepth"
         static let stripGPS = "upcello.ios.pref.stripGPS"
@@ -137,13 +136,7 @@ final class IOSStudioStore {
     // MARK: - Controls (UserDefaults-backed)
     var scale: UpscaleFactor = .x4
     var creativity: CreativityLevel = .balanced
-    var selectedTierID: String = ComputeTier.studio.rawValue {
-        didSet {
-            if !isRestoringPrefs {
-                UserDefaults.standard.set(selectedTierID, forKey: PrefKeys.selectedTierID)
-            }
-        }
-    }
+    let studioID = ComputeTier.studio.rawValue
     var exportFormat: UpcelloImageFormat = .heic {
         didSet {
             if !isRestoringPrefs {
@@ -236,12 +229,6 @@ final class IOSStudioStore {
         self.engineStore = engineStore
         self.isRestoringPrefs = true
         let defaults = UserDefaults.standard
-        if let savedTier = defaults.string(forKey: PrefKeys.selectedTierID),
-           ModelCatalog.entry(id: savedTier) != nil {
-            self.selectedTierID = savedTier
-        } else if case .supported(let defaultTier) = engineStore.eligibility {
-            self.selectedTierID = defaultTier
-        }
         if let rawFmt = defaults.string(forKey: PrefKeys.exportFormat),
            let fmt = UpcelloImageFormat(rawValue: rawFmt) {
             self.exportFormat = fmt
@@ -318,26 +305,12 @@ final class IOSStudioStore {
         engineStore.hardwareProfile.prefersStrip512MiB(isMacOS: false)
     }
 
-    var hasAnyInstalledModel: Bool {
+    var isStudioInstalled: Bool {
         modelStatuses.contains {
+            guard $0.id == studioID else { return false }
             if case .installed = $0.state { return true }
             return false
         }
-    }
-
-    var isSelectedModelInstalled: Bool {
-        modelStatuses.contains {
-            guard $0.id == selectedTierID else { return false }
-            if case .installed = $0.state { return true }
-            return false
-        }
-    }
-
-    var recommendedTierID: String {
-        if case .supported(let defaultTier) = engineStore.eligibility {
-            return defaultTier
-        }
-        return ComputeTier.studio.rawValue
     }
 
     var formattedDeviceGPUName: String {
@@ -390,7 +363,7 @@ final class IOSStudioStore {
         publishWidgetSnapshot()
 
         let dismissed = UserDefaults.standard.bool(forKey: PrefKeys.onboardingDismissed)
-        if !hasAnyInstalledModel && !dismissed {
+        if !isStudioInstalled && !dismissed {
             showOnboardingSheet = true
         }
     }
@@ -416,10 +389,6 @@ final class IOSStudioStore {
         modelStatuses = statuses
         storageSummary = summary
         backupExclusionVerified = summary.backupExcluded
-        if !isSelectedModelInstalled,
-           let installed = statuses.first(where: { if case .installed = $0.state { return true }; return false }) {
-            selectedTierID = installed.id
-        }
         publishWidgetSnapshot()
     }
 
@@ -655,7 +624,7 @@ final class IOSStudioStore {
 
     func runPreviewCrop() {
         guard let decoded = decodedImage, let srcURL = sourceURL, !isProcessing else { return }
-        guard isSelectedModelInstalled else {
+        guard isStudioInstalled else {
             showOnboardingSheet = true
             return
         }
@@ -682,7 +651,7 @@ final class IOSStudioStore {
         )
         let chosenScale = scale
         let chosenCreativity = creativity
-        let tierID = selectedTierID
+        let tierID = studioID
         let strip512 = shouldUseStrip512MiB
         let colorSpace = decoded.resolvedColorSpace()
 
@@ -731,14 +700,14 @@ final class IOSStudioStore {
 
     func runFullUpscale(resuming manifest: TileCheckpointManifest? = nil) {
         guard let decoded = decodedImage, let srcURL = sourceURL, !isProcessing else { return }
-        guard isSelectedModelInstalled else {
+        guard isStudioInstalled else {
             showOnboardingSheet = true
             return
         }
 
         let chosenScale = manifest.flatMap { UpscaleFactor(rawValue: $0.scale) } ?? scale
         let chosenCreativity = manifest.flatMap { CreativityLevel(rawValue: $0.creativity) } ?? creativity
-        let tierID = manifest?.modelTierID ?? selectedTierID
+        let tierID = manifest?.modelTierID ?? studioID
         let plan = TileGridPlanner.plan(
             inputSize: PixelSize(width: decoded.width, height: decoded.height),
             scale: chosenScale.rawValue
@@ -942,6 +911,10 @@ final class IOSStudioStore {
 
     func resumeCheckpoint(_ manifest: TileCheckpointManifest) {
         guard !isProcessing else { return }
+        guard ModelCatalog.entry(id: manifest.modelTierID) != nil else {
+            errorMessage = TileCheckpointError.unsupportedModel.errorDescription
+            return
+        }
         let url = URL(fileURLWithPath: manifest.inputPath)
         guard FileManager.default.fileExists(atPath: url.path) else {
             UpcelloTileCheckpointStore.shared.removeCheckpoint(jobID: manifest.jobID)
@@ -953,7 +926,6 @@ final class IOSStudioStore {
         isDrawerOpen = false
         if let s = UpscaleFactor(rawValue: manifest.scale) { scale = s }
         if let c = CreativityLevel(rawValue: manifest.creativity) { creativity = c }
-        selectedTierID = manifest.modelTierID
 
         isLoadingImage = true
         let colorMode: ColorManagementMode = manifest.useSRGBReference ? .sRGBReference : .wideGamutPreserve
@@ -1132,7 +1104,7 @@ final class IOSStudioStore {
 
     func runBatchQueue() {
         guard !isRunningBatch, !isProcessing, !batchItems.isEmpty else { return }
-        guard isSelectedModelInstalled else {
+        guard isStudioInstalled else {
             showOnboardingSheet = true
             return
         }
@@ -1157,7 +1129,7 @@ final class IOSStudioStore {
 
         let chosenScale = scale
         let chosenCreativity = creativity
-        let tierID = selectedTierID
+        let tierID = studioID
         let fmt = exportFormat
         let bits = (fmt == .png || fmt == .tiff) ? exportBitDepth : 8
         let policy = metadataExportPolicy
@@ -1197,7 +1169,7 @@ final class IOSStudioStore {
             _ = try? StorageProtectionPolicy.excludeFromBackup(at: exportDir)
 
             guard let modelURL = try? await ModelStore.shared.resolveModelURL(specifier: tierID) else {
-                self.errorMessage = "Selected model is not installed."
+                self.errorMessage = "Download Studio in Settings before upscaling."
                 return
             }
 
@@ -1418,7 +1390,6 @@ final class IOSStudioStore {
                         storeRef?.downloadProgress = prog
                     }
                 }
-                self.selectedTierID = id
                 await self.refreshModels()
                 self.statusBanner = "\(ModelCatalog.entry(id: id)?.displayName ?? id) model verified and ready."
                 IOSHaptics.success()
@@ -1514,9 +1485,6 @@ final class IOSStudioStore {
         }
         if let c = CreativityLevel(rawValue: entry.creativity) {
             creativity = c
-        }
-        if ModelCatalog.entry(id: entry.modelTierID) != nil {
-            selectedTierID = entry.modelTierID
         }
 
         let fm = FileManager.default
@@ -1662,7 +1630,7 @@ final class IOSStudioStore {
         let latest = historyEntries.first
         let snap = UpcelloWidgetStatusSnapshot(
             updatedAt: Date(),
-            installedTierName: ModelCatalog.entry(id: selectedTierID)?.displayName,
+            installedTierName: isStudioInstalled ? ComputeTier.studio.displayName : nil,
             installedModelCount: installedCount,
             lastFilename: latest?.inputFilename,
             lastInputDimensions: latest.map { "\($0.inputWidth)×\($0.inputHeight)" },

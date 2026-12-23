@@ -160,11 +160,11 @@ public enum UpcelloCommandTree {
     public static let commands: [CLICommandSpec] = [
         CLICommandSpec(
             name: "upscale",
-            usage: "upcello upscale <input> -o <output> [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format png|png16|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--no-iptc-ai-tag] [--srgb-reference] [--strip-512] [--json|--ndjson]",
+            usage: "upcello upscale <input> -o <output> [--model <path|studio>] [--scale 1|2|4] [--creativity 0..8] [--format png|png16|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--no-iptc-ai-tag] [--srgb-reference] [--strip-512] [--json|--ndjson]",
             summary: "Super-resolve a single image locally on Apple Silicon (Metal 4.1)",
             options: [
                 CLIOptionSpec(flags: ["-o", "--out", "--output"], valueHint: "<path>", summary: "Output image file path"),
-                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|studio|reference>", summary: "UPCM v1 file or installed tier ID"),
+                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|studio>", summary: "Studio UPCM v1 file or installed Studio ID"),
                 CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
                 CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (0 Faithful .. 4 Balanced .. 8 Reimagined)"),
                 CLIOptionSpec(flags: ["--format"], valueHint: "png|png16|jpeg|heic|tiff|tiff16", summary: "Explicit output format"),
@@ -178,12 +178,12 @@ public enum UpcelloCommandTree {
         ),
         CLICommandSpec(
             name: "preview",
-            usage: "upcello preview <input> -o <output> [--crop <x,y>] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format png|png16|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--no-iptc-ai-tag] [--srgb-reference] [--strip-512] [--json]",
+            usage: "upcello preview <input> -o <output> [--crop <x,y>] [--model <path|studio>] [--scale 1|2|4] [--creativity 0..8] [--format png|png16|jpeg|heic|tiff|tiff16] [--bit-depth 8|16] [--strip-gps] [--no-iptc-ai-tag] [--srgb-reference] [--strip-512] [--json]",
             summary: "Render a single 1024x1024 preview crop tile before committing to a full render",
             options: [
                 CLIOptionSpec(flags: ["-o", "--out", "--output"], valueHint: "<path>", summary: "Output preview image path"),
                 CLIOptionSpec(flags: ["--crop"], valueHint: "<x,y>", summary: "Top-left crop origin in input pixel coordinates (defaults to center)"),
-                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|tier>", summary: "UPCM v1 file or installed tier ID"),
+                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|studio>", summary: "Studio UPCM v1 file or installed Studio ID"),
                 CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
                 CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (default: 4)"),
                 CLIOptionSpec(flags: ["--format"], valueHint: "png|png16|jpeg|heic|tiff|tiff16", summary: "Explicit output format"),
@@ -197,12 +197,12 @@ public enum UpcelloCommandTree {
         ),
         CLICommandSpec(
             name: "batch",
-            usage: "upcello batch <input-dir-or-files...> --out-dir <dir> [--recursive] [--model <path|tier>] [--scale 1|2|4] [--creativity 0..8] [--format ...] [--bit-depth 8|16] [--strip-gps] [--no-iptc-ai-tag] [--srgb-reference] [--strip-512] [--json|--ndjson]",
+            usage: "upcello batch <input-dir-or-files...> --out-dir <dir> [--recursive] [--model <path|studio>] [--scale 1|2|4] [--creativity 0..8] [--format ...] [--bit-depth 8|16] [--strip-gps] [--no-iptc-ai-tag] [--srgb-reference] [--strip-512] [--json|--ndjson]",
             summary: "Batch-upscale a folder or list of images under one loaded model and exclusive GPU lease",
             options: [
                 CLIOptionSpec(flags: ["-o", "--out-dir"], valueHint: "<dir>", summary: "Destination directory for upscaled outputs"),
                 CLIOptionSpec(flags: ["--recursive", "-r"], valueHint: nil, summary: "Recurse into subdirectories"),
-                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|tier>", summary: "UPCM v1 file or installed tier ID"),
+                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|studio>", summary: "Studio UPCM v1 file or installed Studio ID"),
                 CLIOptionSpec(flags: ["-s", "--scale"], valueHint: "1|2|4", summary: "Upscale factor (default: 4)"),
                 CLIOptionSpec(flags: ["-c", "--creativity"], valueHint: "0..8", summary: "Creativity level (default: 4)"),
                 CLIOptionSpec(flags: ["--format"], valueHint: "png|png16|jpeg|heic|tiff|tiff16", summary: "Override output format for all items"),
@@ -216,8 +216,8 @@ public enum UpcelloCommandTree {
         ),
         CLICommandSpec(
             name: "models",
-            usage: "upcello models <list|install|verify|remove|default> [studio|reference] [--verify-sha] [--allow-cellular] [--json]",
-            summary: "List, download (resumable with SHA-256 verification), verify, or remove UPCM v1 model tiers",
+            usage: "upcello models <list|install|verify|remove|default> [studio] [--verify-sha] [--allow-cellular] [--json]",
+            summary: "List, download (resumable with SHA-256 verification), verify, or remove the Studio model",
             options: [
                 CLIOptionSpec(flags: ["--verify-sha"], valueHint: nil, summary: "Compute full streaming SHA-256 while listing"),
                 CLIOptionSpec(flags: ["--allow-cellular"], valueHint: nil, summary: "Permit multi-GB model downloads over cellular / Low Data networks"),
@@ -234,10 +234,10 @@ public enum UpcelloCommandTree {
         ),
         CLICommandSpec(
             name: "bench",
-            usage: "upcello bench [<model-or-tier>] [--model <path|tier>] [--runs N] [--warmup N] [--profile] [--resolution WxH] [--scale 1|2|4] [--strip-512] [--no-pso-cache] [--json]",
+            usage: "upcello bench [<model-or-tier>] [--model <path|studio>] [--runs N] [--warmup N] [--profile] [--save-baseline path] [--compare path [--max-regression-pct pct]] [--resolution WxH] [--scale 1|2|4] [--strip-512] [--no-pso-cache] [--json]",
             summary: "Measure MTL4Archive PSO startup and Metal 4.1 GPU inference latency",
             options: [
-                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|studio|reference>", summary: "UPCM v1 file or installed tier ID"),
+                CLIOptionSpec(flags: ["-m", "--model"], valueHint: "<path|studio>", summary: "Studio UPCM v1 file or installed Studio ID"),
                 CLIOptionSpec(flags: ["--runs", "--iterations"], valueHint: "<N>", summary: "Number of timed runs (default: 3)"),
                 CLIOptionSpec(flags: ["--warmup"], valueHint: "<N>", summary: "Number of unmeasured warmup runs before timing (default: 1)"),
                 CLIOptionSpec(flags: ["--profile"], valueHint: nil, summary: "Capture per-kernel Metal 4 MTL4CounterHeap GPU timestamps and hotspot table"),
@@ -382,5 +382,50 @@ public enum UpcelloCommandTree {
         default:
             return nil
         }
+    }
+}
+
+/// Shared fields of saved CLI runs and the curated single-tile Mac receipts.
+/// Historical profiles omit some counters, so only decode the values used in deltas.
+public struct CLIBenchmarkBaseline: Codable, Sendable {
+    struct Profile: Codable, Sendable {
+        struct Bucket: Codable, Sendable {
+            let id: String
+            let gpuMilliseconds: Double
+        }
+        let buckets: [Bucket]
+    }
+    let deviceName: String
+    let tierID: UInt32
+    let heapMiB: UInt64
+    let strip512Mode: Bool
+    let workload: String?
+    let tilesPerRun: Int?
+    let runs: Int
+    let warmupRuns: Int
+    let meanVaeEncMs: Double
+    let meanDitMs: Double
+    let meanVaeDecMs: Double
+    let meanTotalMs: Double
+    let kernelProfile: Profile?
+
+    public static func decode(_ data: Data) throws -> Self {
+        let decoder = JSONDecoder()
+        if let envelope = try? decoder.decode(CLIEnvelope<Self>.self, from: data) {
+            guard envelope.ok, envelope.command == "bench", let result = envelope.result else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return result
+        }
+        return try decoder.decode(Self.self, from: data)
+    }
+
+    public func matches(
+        device: String, tier: UInt32, heap: UInt64, workload: String, tiles: Int, runs: Int, warmups: Int
+    ) -> Bool {
+        deviceName == device && tierID == tier && heapMiB == heap && strip512Mode == (heap == 512)
+            && (self.workload ?? "tile-1024") == workload && (tilesPerRun ?? 1) == tiles
+            && self.runs == runs && warmupRuns == warmups
+            && [meanVaeEncMs, meanDitMs, meanVaeDecMs, meanTotalMs].allSatisfy { $0.isFinite && $0 > 0 }
     }
 }

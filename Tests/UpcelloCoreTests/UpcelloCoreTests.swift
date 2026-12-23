@@ -94,12 +94,50 @@ struct UpcelloCoreTests {
         #expect(critical.shouldPauseAtTileBoundary)
     }
 
-    @Test("ModelCatalog exposes 2 canonical pre-baked tiers on PowerBeef02/Upcello-Models")
+    @Test("ModelCatalog exposes only Studio on PowerBeef02/Upcello-Models")
     func modelCatalogEntries() {
         #expect(ModelCatalog.hostingRepo == "PowerBeef02/Upcello-Models")
-        #expect(ModelCatalog.entries.count == 2)
+        #expect(ModelCatalog.entries.count == 1)
         #expect(ModelCatalog.entry(for: .studio).activationHeapMiB == 768)
-        #expect(ModelCatalog.entry(for: .reference).activationHeapMiB == 768)
+        #expect(ComputeTier.allCases == [.studio])
+        #expect(ModelCatalog.entry(id: "reference") == nil)
+        #expect(ModelCatalog.entry(id: "kandinsky-sr2-reference") == nil)
+        #expect(ModelCatalog.entry(id: "Studio")?.tier == .studio)
+    }
+
+    @Test("Swift catalog and CLI version match tracked product data")
+    func catalogMatchesFiles() throws {
+        struct Catalog: Decodable {
+            struct Entry: Decodable {
+                let id: String
+                let filename: String
+                let bytes: UInt64
+                let sha256: String
+                let downloadURL: URL
+                let activationHeapMiB: Int
+                let mobileStripActivationHeapMiB: Int
+            }
+            let hostingRepo: String
+            let models: [Entry]
+        }
+        struct Facts: Decodable { let version: String }
+        let config = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("config")
+        let decoder = JSONDecoder()
+        let facts = try decoder.decode(Facts.self, from: Data(contentsOf: config.appendingPathComponent("public-product-facts.json")))
+        #expect(UpcelloCLIRunner.productVersion == facts.version)
+        let catalog = try decoder.decode(Catalog.self, from: Data(contentsOf: config.appendingPathComponent("model-catalog.json")))
+        #expect(catalog.hostingRepo == ModelCatalog.hostingRepo)
+        #expect(catalog.models.count == ModelCatalog.entries.count)
+        for model in catalog.models {
+            let entry = try #require(ModelCatalog.entry(id: model.id))
+            #expect(entry.filename == model.filename)
+            #expect(entry.approximateBytes == model.bytes)
+            #expect(entry.sha256 == model.sha256)
+            #expect(entry.downloadURL == model.downloadURL)
+            #expect(entry.activationHeapMiB == model.activationHeapMiB)
+            #expect(entry.mobileStripActivationHeapMiB == model.mobileStripActivationHeapMiB)
+        }
     }
 
     @Test("CLI doctor payload reflects injected hardware floor accurately")
@@ -196,5 +234,43 @@ struct UpcelloCoreTests {
         #expect(UpcelloImageFormat.infer(from: URL(fileURLWithPath: "/tmp/a.JPG")) == .jpeg)
         #expect(UpcelloImageFormat.infer(from: URL(fileURLWithPath: "/tmp/a.heic")) == .heic)
         #expect(UpcelloImageFormat.infer(from: URL(fileURLWithPath: "/tmp/a.tiff")) == .tiff)
+    }
+}
+
+extension UpcelloCoreTests {
+    @Test("Benchmark comparison reads curated Mac receipts and rejects mismatched runs",
+          arguments: ["studio", "reference"])
+    func benchmarkReceipts(tier: String) throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let url = root.appendingPathComponent("benchmarks/baselines/m6-\(tier)-1.1.0.json")
+        let data = try Data(contentsOf: url)
+        let baseline = try CLIBenchmarkBaseline.decode(data)
+        let tierID: UInt32 = tier == "studio" ? 2 : 3
+        func matches(_ b: CLIBenchmarkBaseline, device: String = "Apple M6", heap: UInt64 = 768,
+                     workload: String = "tile-1024", runs: Int = 3) -> Bool {
+            b.matches(device: device, tier: tierID, heap: heap, workload: workload, tiles: 1, runs: runs, warmups: 1)
+        }
+        #expect(matches(baseline))
+        #expect(!matches(baseline, device: "Apple M5"))
+        #expect(!matches(baseline, heap: 512))
+        #expect(!matches(baseline, workload: "image-256x256-x4"))
+        #expect(!matches(baseline, runs: 5))
+        let wrapped = CLIEnvelope(ok: true, command: "bench", result: baseline)
+        let decoded = try CLIBenchmarkBaseline.decode(JSONEncoder().encode(wrapped))
+        #expect(matches(decoded))
+        let failed = CLIEnvelope(ok: false, command: "bench", result: baseline)
+        #expect(throws: (any Error).self) {
+            try CLIBenchmarkBaseline.decode(JSONEncoder().encode(failed))
+        }
+    }
+
+    @Test("Invalid bench options return usage errors before opening a model", arguments: [
+        ["--max-regression-pct", "5"], ["--compare", "none", "--max-regression-pct", "nan"],
+        ["--runs", "0"], ["--warmup", "-1"], ["--resolution", "12xno"], ["--compare", "--profile"]
+    ])
+    func invalidBenchOptions(options: [String]) async {
+        let status = await UpcelloCLIRunner.run(arguments: ["upcello", "bench"] + options)
+        #expect(status == UpcelloExitCode.usageError.rawValue)
     }
 }

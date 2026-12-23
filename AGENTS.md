@@ -6,6 +6,14 @@
 
 ---
 
+## Current development scope
+
+Studio is the production engine for Mac, iPhone, iPad, CLI and MCP. The [current M6 baseline](benchmarks/STUDIO_ONLY_M6.md) covers Studio with FP16 DiT queries and keys on macOS 27.3. The v1.1.0 table below is historical. Keep the [roadmap](docs/ROADMAP.md) current when a measured optimization lands.
+
+- Profile the four W8A8 projections and activation quantizers separately. Include scale reductions and activation packing when comparing fused kernels. Preserve per-token and per-channel scale order, symmetric saturation, nearest-even rounding, BF16 residual boundaries and the exact GELU.
+- Save the control executable with its matching Metal library and Swift package bundle before rebuilding. Use [the measurement procedure](docs/DEVELOPMENT.md#studio-performance-changes) for paired timing, sustained exports and exact image comparisons. Judge a scheduling change against the same heap on the same device.
+- Keep device-specific schedules gated to the measured hardware and OS. A generic iOS build only checks compilation. Track missing device and thermal evidence explicitly.
+
 ## 1. Repository & Module Map
 
 ```text
@@ -18,12 +26,12 @@ Upcello/
 ├── benchmarks/                         # HISTORY.md, QUALITY_REPORT.md, baselines/*.json
 ├── scripts/
 │   ├── regenerate_project.sh           # Runs xcodegen generate
-│   ├── dev.sh                          # regenerate | metal-check | runtime-test | build | test | smoke | check
+│   ├── dev.sh                          # doctor | bootstrap | quick | lint | test | check | verify | live-test | bench
 │   ├── release_macos.sh                # Developer ID sign + asc notarize + App & CLI DMGs
 │   ├── release_ios.sh                  # Release archive + signed App Store IPA + conformance audit
 │   ├── verify_ios_release_artifacts.py # Strict App Store / Mach-O / PrivacyInfo / SSOT gate
 │   ├── ios_device_verify.sh            # Physical iPhone/iPad XCTest + XCUITest + quality suite
-│   ├── quality_eval.sh                 # Deterministic oracle / photo / compare parity runner
+│   ├── quality_eval.sh                 # Explicit fetch | prepare | oracle | photo | compare | seams
 │   ├── generate_readme_art.py          # Deterministic README SVG & zero-em-dash generator (--check)
 │   ├── generate_app_icons.py           # Sculpted 3D satin 'U' icon generator
 │   └── create_dmg.sh                   # Compressed UDZO DMG builder
@@ -53,20 +61,21 @@ Upcello/
 
 ---
 
-## 2. Antigravity MCP Servers, Plugins & Skills Playbook
+## 2. Codex development workflow
 
-Always prefer the specialized MCP servers and skills configured in Antigravity over ad-hoc shell probing or guesswork:
+Read [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for command selection, artifact locations, and troubleshooting. Use the repository skill `$upcello-verify` for Metal, benchmark and image QC work. Run `./scripts/dev.sh doctor` to check local prerequisites. Keep changes project-scoped. No user-specific paths, device IDs, credentials, private photos or weights in tracked settings.
 
-| Task / Phase | Tool / Skill to Use | How to Apply It in Upcello |
-|---|---|---|
-| **Apple Platform & OS 27 Guidance** | **`axiom` MCP** (`axiom_search_skills` -> `axiom_read_skill` with `sections` filter) | Consult before writing Swift 6 concurrency (`axiom-concurrency--swift-concurrency`), strict memory safety (`apple-diag-strict-memory-safety`), Metal 4 (`axiom-graphics--metal-migration-ref`), HDR/EDR (`axiom-graphics--hdr-color-ref`), iOS background GPU tasks (`axiom-integration--background-processing-ref`), storage backup exclusion (`axiom-data--storage-management-ref`), and macOS/iOS Liquid Glass (`axiom-design--liquid-glass`, `apple-guide-swiftui-implementing-liquid-glass-design`, `axiom-macos--*`). |
-| **Authoritative Apple Docs & WWDC** | **`sosumi` MCP** (`searchAppleDocumentation`, `fetchAppleDocumentation`, `fetchAppleVideoTranscript`) | Verify Metal 4 / `MTL4Archive` / `MPPTensorOps*`, ImageIO Gain Maps, `BGContinuedProcessingTaskRequest`, and SwiftUI 27 APIs directly against Apple docs. Cross-check conformance conditions in SDK headers/`.swiftinterface` when exact types matter. |
-| **Xcode Build, Test & Simulator** | **`mobilebuildmcp` MCP** (`session_show_defaults`, `session_set_defaults`, `build_sim`, `test_sim`, `snapshot_ui`, `screenshot`, `manage-workflows`) | Use instead of raw `xcodebuild`/`simctl` for iOS Simulator runs, UI snapshots, screenshots, and macOS/SwiftPM workflows. Always call `session_show_defaults` first. |
-| **Memory, Leaks & Performance Profiling** | **`memorydetective` MCP** + **`axiom` `xcprof`/`xclog`/`xcsym`** | Verify the strict **512 MiB iOS Unified Heap** ceiling (`analyzeMemoryFootprint`, `analyzeAllocations`), zero retain cycles (`findCycles`), launch latency (`analyzeAppLaunch`), UI frame pacing (`analyzeAnimationHitches`), Instruments traces (`axiom_xcprof_record`/`analyze`/`compare`), and crash symbolication (`axiom_xcsym_*`). |
-| **Native macOS GUI Verification** | **`cua-driver` MCP** + `cua-driver` skill | Launch and drive `UpcelloMac` via accessibility tokens (`list_windows`, `get_window_state`, `run_steps`, `verify_state`) to verify darkroom canvas, loupe, batch queue, and settings UI. |
-| **UI Craft, Polish & Accessibility** | **`impeccable` skill** + **`axiom` audit agents** (`liquid-glass-auditor`, `accessibility-auditor`, `swiftui-performance-analyzer`, `concurrency-auditor`, `security-privacy-scanner`) | Run `impeccable` craft checks (honoring Upcello's pinned `-ello` tokens - never override brand palette) and Axiom specialized auditors before milestone sign-off. |
-| **App Store Conformance & Shipping** | **`ios-app-store-conformance` skill** + **`scripts/verify_ios_release_artifacts.py`** + **`asc` plugin** (`/opt/homebrew/bin/asc`) | Run both `scripts/verify_ios_release_artifacts.py --ipa ... --check-toolchain` (via `./scripts/release_ios.sh`) and `audit_ios_release_bundle.py` on compiled Release `.app`/`.xcarchive`/`.ipa` before every TestFlight or App Store upload (`0` blocking findings). Use `asc` for notarization (`asc-notarization`), TestFlight (`asc-testflight-orchestration`), metadata (`asc-metadata-sync`), and review health (`asc-submission-health`). Always confirm explicitly with the user before `asc publish`/`submit`/`release` or destructive ASC mutations. |
-| **Model Hosting (`PowerBeef02/Upcello-Models`)** | **`huggingface` MCP** (`hf_whoami`, `hub_repo_details`, `hf_fs`) | Inspect and publish verified `.upcello` containers only after end-to-end parity gates pass and user confirms upload. |
+**Respect the user's inference boundary.** When asked to pause before inference, stop before any real model execution and ask for confirmation. Download permission covers download and integrity checks only. This includes automatic test, UI, benchmark, MCP, PyTorch oracle and physical-device inference paths. Model-free fixture conversion and image comparisons are independent. Never run two multi-GB inference processes concurrently.
+
+| Task | Preferred Codex tools and evidence |
+|---|---|
+| Apple platforms | Use Axiom `axiom_search_skills` then `axiom_read_skill` with relevant sections before concurrency, strict memory safety, Metal, HDR, background tasks, storage or UI work. Verify API signatures with Sosumi and local SDK headers or Swift interfaces. |
+| Interactive builds, tests and UI | MobileBuildMCP `session_show_defaults` first, then set the project, target scheme and **Release**. Prefer its macOS, simulator, SwiftPM, UI automation and device tools when present. Use the checked-in scripts for composite gates, offline Metal compilation, fixture staging, signing and repeatable command-line verification. Use Codex Computer Use for native Mac UI inspection when needed. The simulator cannot qualify real GPU or thermal behavior. |
+| Quality and profiling | Use Axiom testing, concurrency, accessibility, security and performance guidance, Impeccable for UI craft within the pinned palette, MemoryDetective for footprint, leaks, hitches and traces, and Axiom xcprof/xclog/axsym for profiling and symbolication. Distinguish placement heap from process footprint. Keep Metal validation and profiling separate from timing. |
+| Distribution | Use the `ios-app-store-conformance` skill and both IPA scanners in `scripts/release_ios.sh`. Use the installed asc CLI and asc skills for readiness, notarization, TestFlight and metadata. Confirm explicitly before uploads, notarization, publishing, submitting, releasing or destructive ASC changes. |
+| Models | Use Hugging Face `hf_whoami`, `hf_repo_info` and `hf_repo_paths_info` for repository inspection. Local fetch uses the catalog URLs and verifies size and SHA-256. Publish only after parity passes and the user confirms upload. |
+
+The project `.codex/config.toml` extends the installed MobileBuildMCP workflows. Discover actual tool availability in each session. Avoid adding redundant MCP servers or weakening the sandbox. Never start a release during a routine developer check.
 
 ---
 
@@ -99,7 +108,7 @@ Every item below was **empirically verified on live Apple M6 & Apple A19 Pro sil
    - `tensor_blockwise` on `int8_t` weights **hangs the GPU**.
    - Always use **unscaled `int8_t × int8_t -> int32_t`** (SmoothQuant `W8A8`) with FP32 per-token (`actScale[m]`) × per-channel (`chScale[n]`) dequantization in the register epilogue, or native **`bfloat × bfloat -> float`** (`Reference`).
 2. **Exact Zero-Copy `INT4` Buffer Slicing & Residency Sizing (`macOS 27.2`, Smoke & `verify-upcm`):**
-   - Although shipping DiT tiers (`Studio` and `Reference`) use `INT8` and `BF16` exclusively, `UpcelloSmokeKernels` and `UPCMContainer.mm` (`verify-upcm --w4`) exercise `Int4` tensors: `MTLTensorBufferAttachments` **doubles non-zero `offset`** on `MTLTensorPlaneTypeData` for `Int4` tensors.
+   - Although Studio uses `INT8` DiT weights and offline Reference uses `BF16`, `UpcelloSmokeKernels` and `UPCMContainer.mm` (`verify-upcm --w4`) exercise `Int4` tensors: `MTLTensorBufferAttachments` **doubles non-zero `offset`** on `MTLTensorPlaneTypeData` for `Int4` tensors.
    - Therefore, any `Int4` tensor must align `data_offset` to **16 KiB (`vm.pagesize`)** and bind a zero-copy `[device newBufferWithBytesNoCopy:(mapped + data_offset) length:subLen ...]` at **`offset = 0`** with `subLen = alignUp(K * N / 2, 16384)` (never `fileSize - dataOff`, which inflates `MTLResidencySet` virtual bytes and fails with `MTL4CommandQueueErrorDomain error 1`).
 3. **`reduce_rows` Cooperative Tensor Is RANK 1 (`midx[0]`, NEVER `midx[1]`):**
    - `op.get_row_reduction_destination_cooperative_tensor<...>()` produces a **rank-1** cooperative tensor (`Extents::rank() == 1`, verified in `MPPTensorOpsMatMul2dImpl.h`).
@@ -138,14 +147,16 @@ Every item below was **empirically verified on live Apple M6 & Apple A19 Pro sil
 
 ---
 
-## 6. Two-Tier `UPCM` v1 Contract & Measured Baselines
+## 6. Studio production contract and historical `UPCM` v1 measurements
+
+Studio is the only production model. Keep `config/model-catalog.json` and the public facts Studio-only. Reference is available for local macOS QC via `./scripts/build_offline_qc.sh` and `tools/quality-harness/reference-model.json`. Never enable `UPCELLO_OFFLINE_QC` in app or distribution builds. Follow [the development guide](docs/DEVELOPMENT.md) for separate controls and serial checks.
 
 Never fabricate or extrapolate benchmarks in `README.md`, docs, or `benchmarks/HISTORY.md` - publish only measured real-silicon numbers.
 
 | Tier (`UPCM` v1, `v1.1.0`) | Disk Size | Quantization Scheme | Activation Heap | Verified End-to-End `1024²` Tile (`VAE Enc + 50-Blk DiT + VAE Dec`, vs. Golden BF16) |
 |---|---:|---|---:|---|
-| **`kandinsky-sr2-studio`** *(Universal Default)* | `4.20 GB` | All 50 blocks SmoothQuant `W8A8` (`i8 × i8 -> i32`) + Hybrid `INT8` SageAttention; asymmetric 255-level `INT8` `up1..3` VAE Dec (rest lossless BF16) | `512 MiB` (12 GB iOS) / `768 MiB` (16 GB+) | **Mac M6 (`768M`):** `2,493 ms` mean (`2,485 ms` best, `22.58` TF) · `44.26 dB` PSNR · `0.9974` MS-SSIM · `0.567` ΔE₀₀ · **Mac M6 (`512M` strip):** `2,512 ms` mean (`2,509 ms` best) · `44.18 dB` (`45.38 dB` vs 768M) · **iPhone 17 Pro (`512M` strip):** `6,828 ms` mean (`6,549 ms` best, `8.59` TF best) · `44.63 dB` PSNR · `0.9975` MS-SSIM · `0.563` ΔE₀₀ · `670.7 MiB` dirty RAM (`46.03 dB` vs 768M, `219.7 ms` cold / `2.37 ms` warm PSO) |
-| **`kandinsky-sr2-reference`** *(Optional)* | `8.13 GB` | Lossless pre-baked `BF16` (`26` baked timesteps); lossless BF16 VAE | `768 MiB` | **Mac M6:** `3,729 ms` mean (`3,718 ms` best, `15.09` TF) · `48.53 dB` PSNR · `0.9986` MS-SSIM · `0.414` ΔE₀₀ (`0.000000` bit-exact `512M` vs `768M`) |
+| **`kandinsky-sr2-studio`** *(Production)* | `4.20 GB` | All 50 blocks SmoothQuant `W8A8` (`i8 × i8 -> i32`) + Hybrid `INT8` SageAttention; asymmetric 255-level `INT8` `up1..3` VAE Dec (rest lossless BF16) | `512 MiB` (12 GB iOS) / `768 MiB` (16 GB+) | **Mac M6 (`768M`):** `2,493 ms` mean (`2,485 ms` best, `22.58` TF) · `44.26 dB` PSNR · `0.9974` MS-SSIM · `0.567` ΔE₀₀ · **Mac M6 (`512M` strip):** `2,512 ms` mean (`2,509 ms` best) · `44.18 dB` (`45.38 dB` vs 768M) · **iPhone 17 Pro (`512M` strip):** `6,828 ms` mean (`6,549 ms` best, `8.59` TF best) · `44.63 dB` PSNR · `0.9975` MS-SSIM · `0.563` ΔE₀₀ · `670.7 MiB` dirty RAM (`46.03 dB` vs 768M, `219.7 ms` cold / `2.37 ms` warm PSO) |
+| **`kandinsky-sr2-reference`** *(Offline QC)* | `8.13 GB` | Lossless pre-baked `BF16` (`26` baked timesteps); lossless BF16 VAE | `768 MiB` | **Mac M6:** `3,729 ms` mean (`3,718 ms` best, `15.09` TF) · `48.53 dB` PSNR · `0.9986` MS-SSIM · `0.414` ΔE₀₀ (`0.000000` bit-exact `512M` vs `768M`) |
 
 ---
 
@@ -158,7 +169,7 @@ Never fabricate or extrapolate benchmarks in `README.md`, docs, or `benchmarks/H
    - Enforce `URLResourceValues.isExcludedFromBackup = true` on `Models/`, `MTL4Archive` PSO caches, and intermediate checkpoints **at creation AND on every app launch**.
 3. **Pre-Release Conformance Gate (`verify_ios_release_artifacts.py` + `ios-app-store-conformance`):**
    - Before any TestFlight/App Store build, run `./scripts/release_ios.sh` (which runs `scripts/verify_ios_release_artifacts.py --ipa build/ios-release/export/Upcello.ipa --check-toolchain`) AND `audit_ios_release_bundle.py --ipa build/ios-release/export/Upcello.ipa --deny-prefix UPCELLO_DEBUG_ --deny-prefix UPCELLO_TEST_ --check-toolchain`, confirming **0 blocking findings** (no `/Users/` paths, no `_dlopen`, no leaked debug flags, valid `PrivacyInfo.xcprivacy`, valid entitlements without `get-task-allow`, non-beta GA Xcode toolchain).
-   - On-device ML downloads: display exact upfront download size (`4.20 GB` / `8.13 GB`, `Guideline 4.2.3(ii)`), pause/resume, cellular confirmation, and SHA-256 verification.
+   - On-device ML downloads: display exact upfront download size (`4.20 GB` Studio, `Guideline 4.2.3(ii)`), pause/resume, cellular confirmation, and SHA-256 verification.
 
 ---
 
@@ -172,34 +183,14 @@ Never fabricate or extrapolate benchmarks in `README.md`, docs, or `benchmarks/H
 
 ---
 
-## 9. Essential Commands & Quality Gates
+## 9. Essential commands and quality gates
 
-Before committing or marking any milestone complete, verify all applicable gates:
+Before committing or marking a milestone complete, run the applicable gates and disclose skipped, failed or blocked checks. Run from the repository root. `./scripts/dev.sh bootstrap` provisions the locked Python 3.12 environment when needed.
 
-```sh
-# 1. Regenerate Xcode project after any project.yml change
-./scripts/regenerate_project.sh
-
-# 2. Verify MSL 4.1 shaders compile cleanly with -Werror
-./scripts/dev.sh metal-check
-
-# 3. Run SwiftPM Metal 4.1 runtime tests (real Apple10 GPU)
-./scripts/dev.sh runtime-test
-
-# 4. Run full Release build + macOS tests + iOS generic arm64 build + CLI smoke
-./scripts/dev.sh check
-
-# 5. Run Python model-packer test suite & README deterministic SVG / zero-em-dash check
-tools/model-packer/.venv/bin/pytest tools/model-packer/tests
-python3 scripts/generate_readme_art.py --check
-
-# 6. Verify real UPCM containers with Metal Debug Layer enabled
-MTL_DEBUG_LAYER=1 ./build/DerivedData/Build/Products/Release/upcello verify-upcm Models/packed/kandinsky-sr2-studio.upcello --w8 blk.0.ff.in.weight
-
-# 7. Build & audit signed iOS App Store IPA (or notarized macOS DMGs)
-./scripts/release_ios.sh
-./scripts/release_macos.sh --skip-notarize
-```
+- `./scripts/dev.sh quick` checks the lock, shell syntax, README artwork, packer and image harness. `./scripts/dev.sh lint` runs ShellCheck and Ruff.
+- `./scripts/dev.sh verify` combines quick and `check`. The latter regenerates XcodeGen, runs `metal-check` and `runtime-test`, builds the CLI, tests UpcelloMac, builds generic iOS and runs CLI doctor and kernel smoke. The two live model tests are opt-in. Compile iOS test targets separately with `./scripts/dev.sh ios-test-build`.
+- For authorized model verification use `./scripts/dev.sh live-test` for serial Studio export and checkpoint tests, then `./scripts/quality_eval.sh oracle` for parity and `./scripts/dev.sh bench` for repeated timings. For separate container validation use `MTL_DEBUG_LAYER=1 ./build/DerivedData/Build/Products/Release/upcello verify-upcm Models/packed/kandinsky-sr2-studio.upcello --w8 blk.0.ff.in.weight`.
+- For a requested release run the relevant signing workflow, `./scripts/release_ios.sh` or `./scripts/release_macos.sh --skip-notarize`. Inspect both iOS audit results. Keep distribution actions separate from local builds.
 
 ---
 
@@ -209,5 +200,5 @@ MTL_DEBUG_LAYER=1 ./build/DerivedData/Build/Products/Release/upcello verify-upcm
 - [`docs/MODEL_SPEC.md`](docs/MODEL_SPEC.md) - Exact `Kandinsky-ImageSR-2.0` + FLUX.1 VAE specification
 - [`docs/RUNTIME_ENGINE.md`](docs/RUNTIME_ENGINE.md) - Metal 4.1 runtime, live M6/A19 Pro truth matrix, kernels & `UPCM` v1 container
 - [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) - `-ello` design tokens, darkroom UX flows, HDR pipeline & CLI/MCP contract
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) - Phased milestones `M0-M6` and exit criteria
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) - Phased milestones `M0-M7` and exit criteria
 - [`docs/APP_STORE_REVIEW_NOTES.md`](docs/APP_STORE_REVIEW_NOTES.md) - Pasteable App Store Review Notes packet (`< 4,000` bytes)

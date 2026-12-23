@@ -173,7 +173,7 @@ struct StudioView: View {
     @ViewBuilder
     private var modelReadinessControl: some View {
         if store.hasReadyModel {
-            let tierName = ModelCatalog.entry(id: store.selectedTierID)?.displayName ?? "Studio"
+            let tierName = ModelCatalog.entry(id: store.studioID)?.displayName ?? "Studio"
             Button {
                 store.openSettings(category: .modelsStorage)
             } label: {
@@ -200,7 +200,7 @@ struct StudioView: View {
             .buttonStyle(.plain)
         } else {
             Button {
-                store.openSettings(category: .modelsStorage, highlightTier: store.recommendedTierID)
+                store.openSettings(category: .modelsStorage, highlightTier: store.studioID)
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.down.circle.fill")
@@ -356,7 +356,7 @@ struct StudioView: View {
 
     private var floatingControlDock: some View {
         VStack(spacing: 10) {
-            // Top Row: Adaptive Pre-Flight Ribbon + Model Switcher + Collapse + Close Document
+            // Top Row: Adaptive Pre-Flight Ribbon + Studio Status + Collapse + Close Document
             dockTopRow
 
             if store.isProcessing && store.totalTiles > 0 {
@@ -409,7 +409,7 @@ struct StudioView: View {
 
             if !store.hasReadyModel {
                 Button {
-                    store.openSettings(category: .modelsStorage, highlightTier: store.recommendedTierID)
+                    store.openSettings(category: .modelsStorage, highlightTier: store.studioID)
                 } label: {
                     Text("Install model →")
                         .upcelloType(.badge)
@@ -421,45 +421,22 @@ struct StudioView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("studio_installModelButton")
-                .help("Open Settings to download an on-device UPCM v1 model")
+                .help("Open Settings to download Studio")
             }
 
-            // Quick Model Tier Switcher (single native trailing chevron — zero double-chevron glitch)
             HStack(spacing: 6) {
                 Circle()
                     .fill(store.hasReadyModel ? UpcelloTheme.Brand.prism : UpcelloTheme.Brand.gold)
                     .frame(width: 6, height: 6)
-                Menu {
-                    ForEach(ModelCatalog.entries) { entry in
-                        let installed = store.isTierInstalled(entry.id)
-                        Button {
-                            if installed {
-                                store.selectedTierID = entry.id
-                            } else {
-                                store.openSettings(category: .modelsStorage, highlightTier: entry.id)
-                            }
-                        } label: {
-                            if store.selectedTierID == entry.id && installed {
-                                Label(entry.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(installed ? entry.displayName : "\(entry.displayName) (Download…)")
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("Manage Models…") {
-                        store.openSettings(category: .modelsStorage)
-                    }
-                } label: {
-                    Text(ModelCatalog.entry(id: store.selectedTierID)?.displayName ?? "Studio")
-                        .upcelloType(.badge)
-                        .foregroundStyle(UpcelloTheme.Text.secondary)
+                Button("Studio") {
+                    store.openSettings(category: .modelsStorage)
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+                .buttonStyle(.plain)
+                .upcelloType(.badge)
+                .foregroundStyle(UpcelloTheme.Text.secondary)
                 .disabled(store.isProcessing)
-                .accessibilityIdentifier("studio_modelPicker")
-                .help("Switch active model tier")
+                .accessibilityIdentifier("studio_manageModel")
+                .help("Manage Studio")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)

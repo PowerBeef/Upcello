@@ -27,6 +27,19 @@
 
 namespace upcello {
 
+// Each binary accepts exactly one layout. Reference is built only by the
+// local macOS quality harness, never selected from a file or preference.
+#if defined(UPCELLO_OFFLINE_QC)
+#if !TARGET_OS_OSX
+#error "The offline quality tool requires macOS"
+#endif
+constexpr bool kOfflineReference = true;
+#else
+constexpr bool kOfflineReference = false;
+#endif
+constexpr uint32_t kRequiredTier = kOfflineReference ? 3u : 2u;
+constexpr uint32_t kProjectionDType = kOfflineReference ? 121u : 45u;
+
 constexpr NSUInteger kPageAlign = 16384u;
 constexpr uint32_t kModelDim = 2560u;
 constexpr uint32_t kFFDim = 10240u;
@@ -102,15 +115,6 @@ struct VaeMatmulParams {
     uint32_t M;
     uint32_t N;
     uint32_t addResidual;
-    uint32_t reserved;
-};
-
-struct VaeUpsampleParams {
-    uint32_t srcW;
-    uint32_t srcH;
-    uint32_t C;
-    int32_t  dstYStart;
-    uint32_t dstRows;
     uint32_t reserved;
 };
 
@@ -332,7 +336,6 @@ inline void encodeBarrierKind(id<MTL4ComputeCommandEncoder> enc, BarrierKind kin
 }
 
 struct LinearWeightBinding {
-    uint32_t dtype;
     uint32_t K;
     uint32_t N;
     id<MTLTensor> weightTensor;
@@ -471,6 +474,8 @@ struct UpcelloMetal4EngineOpaque {
     id<MTL4Archive> loadedArchive = nil;
     MTL4CompilerTaskOptions *lookupTaskOpts = nil;
     bool supportsApple11 = false;
+    bool useInt8QK = false;
+    bool useMacDiTSchedule = false;
     bool initialStrip512 = false;
     bool vaePSOs768Ready = false;
     bool vaePSOs512Ready = false;
@@ -483,8 +488,9 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLBuffer> mmapBuf = nil;
     int upcmFd = -1;
     size_t fileSize = 0;
+    uint64_t payloadStart = 0;
     size_t pageAlignedSize = 0;
-    uint32_t tierId = 0;
+    static constexpr uint32_t tierId = upcello::kRequiredTier;
     uint32_t numBlocks = 0;
     uint32_t numBakedTimesteps = 0;
     std::vector<float> bakedTimesteps;
@@ -512,6 +518,7 @@ struct UpcelloMetal4EngineOpaque {
     dispatch_queue_t prefetchQueue = nil;
     std::shared_ptr<std::atomic<bool>> prefetchCancelled = std::make_shared<std::atomic<bool>>(false);
     uint64_t prefetchedSlabsMask = 0ull; // Bitmask: 0=vaeEnc, 1=ditShared, 2=vaeDec, 8+chunkIdx=DiT chunk
+    bool prefetchAllOnSubmit = false;
 
     // Timeout retirement & sub-second CB cancellation state
     bool poisonedByTimeout = false;
@@ -588,7 +595,7 @@ struct UpcelloMetal4EngineOpaque {
 
     // Strip-tiling buffers inside [256..512 MiB) & [384..496 MiB)
     id<MTLBuffer> vaeUp1Strip = nil;        // [64  .. 200 MiB) (136 MiB: 130 rows x 512 x 512 BF16)
-    id<MTLBuffer> vaeStrip384 = nil;        // [384 .. 420 MiB) (36 MiB: sUpIn)
+    id<MTLBuffer> vaeStrip384 = nil;        // [384 .. 420 MiB) (36 MiB: folded upsample or final GN scratch)
     id<MTLBuffer> vaeStrip420 = nil;        // [420 .. 456 MiB) (36 MiB: sT0)
     id<MTLBuffer> vaeStrip456 = nil;        // [456 .. 476 MiB) (20 MiB: sH1)
     id<MTLBuffer> vaeStrip476 = nil;        // [476 .. 496 MiB) (20 MiB: sOut)
@@ -624,7 +631,6 @@ struct UpcelloMetal4EngineOpaque {
     // Compiled DiT Metal 4.1 PSOs
     id<MTLComputePipelineState> psoPatchify = nil;
     id<MTLComputePipelineState> psoAdaLNQuant = nil;
-    id<MTLComputePipelineState> psoQuantTokens = nil;
     id<MTLComputePipelineState> psoMatmulW8A8 = nil;
     id<MTLComputePipelineState> psoMatmulBF16 = nil;
     id<MTLComputePipelineState> psoQKRopeSplit = nil;
@@ -644,14 +650,12 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLComputePipelineState> psoVaeConvS1_512 = nil;
     id<MTLComputePipelineState> psoVaeConvS1_1024 = nil;
     id<MTLComputePipelineState> psoVaeConvS1_512x130 = nil;
-    id<MTLComputePipelineState> psoVaeConvS1_1024x68 = nil;
     id<MTLComputePipelineState> psoVaeConvS1_1024x66 = nil;
     id<MTLComputePipelineState> psoVaeConvS2_256 = nil;
     id<MTLComputePipelineState> psoVaeConvS2_512 = nil;
     id<MTLComputePipelineState> psoVaeConvS2_1024 = nil;
     id<MTLComputePipelineState> psoVaeConv1x1 = nil;
     id<MTLComputePipelineState> psoVaeLinear = nil;
-    id<MTLComputePipelineState> psoVaeUpsample2x = nil;
     id<MTLComputePipelineState> psoVaeGatherStrip = nil;
     id<MTLComputePipelineState> psoVaeSplitQKV512 = nil;
     id<MTLComputePipelineState> psoVaeMidFlashAttn = nil;
@@ -678,15 +682,12 @@ struct UpcelloMetal4EngineOpaque {
     os_log_t signpostLog = nil;
 
     // === Phase 1C DiT fields ===
-    id<MTLTensor> tenHBF16_7680 = nil;
-    id<MTLComputePipelineState> psoW8A8QKV = nil;
     id<MTLComputePipelineState> psoW8A8AttnOut = nil;
-    id<MTLComputePipelineState> psoW8A8FFIn = nil;
-    id<MTLComputePipelineState> psoW8A8FFOut = nil;
-    id<MTLComputePipelineState> psoBF16QKV = nil;
+#if defined(UPCELLO_OFFLINE_QC)
     id<MTLComputePipelineState> psoBF16AttnOut = nil;
     id<MTLComputePipelineState> psoBF16FFIn = nil;
     id<MTLComputePipelineState> psoBF16FFOut = nil;
+#endif
 
     // === Phase 2 DiT/Attn fields ===
     struct BlockInvSmoothOffsets {
@@ -700,15 +701,13 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLTensor> tenHI8_FF_10240 = nil;
     id<MTLComputePipelineState> psoQuantTokens2560 = nil;
     id<MTLComputePipelineState> psoW8A8QKVFused = nil;
+#if defined(UPCELLO_OFFLINE_QC)
     id<MTLComputePipelineState> psoBF16QKVFused = nil;
+#endif
     id<MTLComputePipelineState> psoW8A8FFInG256 = nil;
     id<MTLComputePipelineState> psoW8A8FFOutG256 = nil;
 
     // === Phase 3 DiT/Attn fields ===
-    id<MTLTensor> tenQ_i8 = nil; // aliases bufQ[0..10M) (0 B extra heap)
-    id<MTLTensor> tenK_i8 = nil; // aliases bufK[0..10M) (0 B extra heap)
-    id<MTLComputePipelineState> psoW8A8QKVFusedA3a = nil;
-    id<MTLComputePipelineState> psoFlashAttnD128A3a = nil;
     id<MTLComputePipelineState> psoW8A8FFInG512 = nil;
     id<MTLComputePipelineState> psoW8A8FFOutG512 = nil;
 
@@ -734,7 +733,8 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLBuffer> vaeBuf512_Down0Main = nil;     // [256 .. 496 MiB) (240 MiB: 960x1024x128 BF16)
     id<MTLBuffer> vaeBuf512_Down0Act34 = nil;    // [496 .. 505 MiB) (9 MiB: 34x1024x128 BF16)
     id<MTLBuffer> vaeBuf512_Down0Act18 = nil;    // [496 .. 501 MiB) (5 MiB: 18x1024x128 BF16)
-    id<MTLBuffer> vaeBuf512_Down0Tmp16 = nil;    // [506 .. 510 MiB) (4 MiB: 16x1024x128 BF16)
+    id<MTLBuffer> vaeBuf512_Down0Tmp16 = nil;    // [501 .. 505 MiB) (4 MiB: 16x1024x128 BF16)
+    id<MTLBuffer> vaeBufGNPartials_506 = nil;    // [506 .. 510 MiB) Reference strip decoder only
     id<MTLBuffer> vaeBuf512_Down0TailAct = nil;  // [256 .. 265 MiB) (9 MiB: 34x1024x128 BF16)
 
     // V1: 768 MiB strict-BF16 1.00x up2.up + up3.res0 buffers (non-nil iff heap >= 768 MiB)
@@ -768,7 +768,6 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLComputePipelineState> psoVaeConvS1_512_ep[3][2] = {};
     id<MTLComputePipelineState> psoVaeConvS1_512x34_ep[3][2] = {};
     id<MTLComputePipelineState> psoVaeConvS1_1024_ep[2][2] = {};
-    id<MTLComputePipelineState> psoVaeConvS1_1024x68_ep[1][2] = {};
     id<MTLComputePipelineState> psoVaeConvS1_1024x66_ep[2][2] = {};
     id<MTLComputePipelineState> psoVaeConvS1_1024x34_ep[2][2] = {};
     id<MTLComputePipelineState> psoVaeConvS1_1024x18_ep[1][2] = {};
@@ -799,7 +798,7 @@ struct UpcelloMetal4EngineOpaque {
     id<MTLBuffer> vaeBufGNPartials_768_548 = nil;// [548 .. 552 MiB) (768M down0 & up3.res1..2)
 
     // === Phase 3 VAE fields ===
-    // V5 (Studio-only tierId != 3): On-init per-output-channel symmetric INT8 VAE Conv3x3 (asymmetric 255-level SiLU)
+    // V5 (Studio only): On-init per-output-channel symmetric INT8 VAE Conv3x3 (asymmetric 255-level SiLU)
     // + Studio-only per-token INT8 Q@K^T Mid-Block FlashAttention (lossless BF16 P@V, 0 extra heap bytes!)
     struct VaeInt8WeightEntry {
         id<MTLTensor> weightTensorI8 = nil;
@@ -1141,6 +1140,14 @@ inline void prefetchMmapRangeAsync(
     });
 }
 
+// Called on the engine's serial submission path. Defer file-wide advice until
+// actual GPU use. The existing queue checks cancellation every 32 MiB.
+inline void prefetchWeightsForFirstCommit(UpcelloMetal4EngineOpaque *eng) {
+    if (!eng->prefetchAllOnSubmit) return;
+    eng->prefetchAllOnSubmit = false;
+    prefetchMmapRangeAsync(eng, 0u, eng->fileSize);
+}
+
 inline void prefetchDiTBlockRangeAsync(
     UpcelloMetal4EngineOpaque *eng,
     uint32_t startBlk,
@@ -1380,6 +1387,7 @@ inline bool submitEngineCB(
     }];
 
     id<MTL4CommandBuffer> cbs[1] = {eng->cmdBufs[slot]};
+    prefetchWeightsForFirstCommit(eng);
     [eng->queue commit:cbs count:1 options:opts];
 
     auto &inflight = eng->inFlightSlots[slot];
@@ -1447,6 +1455,7 @@ inline bool commitAndWaitEngine(
         dispatch_semaphore_signal(sem);
     }];
     id<MTL4CommandBuffer> cbs[1] = {eng->cmdBuf};
+    prefetchWeightsForFirstCommit(eng);
     [eng->queue commit:cbs count:1 options:opts];
     long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC));
     if (timedOut != 0) {

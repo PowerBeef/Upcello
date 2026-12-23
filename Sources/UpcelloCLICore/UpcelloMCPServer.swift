@@ -307,7 +307,7 @@ public enum UpcelloMCPServer {
                 domain: "UpcelloMCP",
                 code: 403,
                 userInfo: [
-                    NSLocalizedDescriptionKey: "Access denied: MCP 'model' parameter only accepts registered catalog tier IDs (studio, reference).",
+                    NSLocalizedDescriptionKey: "Access denied: MCP 'model' parameter only accepts registered catalog tier IDs (studio).",
                 ]
             )
         }
@@ -317,8 +317,8 @@ public enum UpcelloMCPServer {
     private static func toolSchemas() -> [[String: Any]] {
         let modelSchema: [String: Any] = [
             "type": "string",
-            "enum": ["studio", "reference", "kandinsky-sr2-studio", "kandinsky-sr2-reference"],
-            "description": "Optional catalog tier ID (studio|reference)",
+            "enum": ["studio", "kandinsky-sr2-studio"],
+            "description": "Optional catalog tier ID (studio)",
         ]
         return [
             [
@@ -328,7 +328,7 @@ public enum UpcelloMCPServer {
             ],
             [
                 "name": "upcello_list_models",
-                "description": "List Upcello UPCM v1 model tiers (studio, reference) and local install status.",
+                "description": "List Upcello Studio model and local install status.",
                 "inputSchema": ["type": "object", "properties": [String: Any](), "additionalProperties": false],
             ],
             [

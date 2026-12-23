@@ -38,7 +38,7 @@ There is no account, no credits and no cloud. Your photographs, RAW files, color
 - **×4 Upscale.** Quadruple width and height (`16×` total pixels, up to `8192 × 8192`) for large prints, tight wildlife crops and detailed artwork.
 - **Creativity 0 to 8.** Slide from `0` (Faithful) when small lettering and geometry must stay strict, through `4` (Balanced) for natural texture, up to `8` (Reimagined) when a tiny source needs richer fine detail. No text prompts or random seeds are needed.
 
-Every sample below was upscaled `4×` (`384 × 256` to `1536 × 1024`) on a 16 GB Apple M6 using the default **Studio** model at **Creativity 4**, with no external sharpening or retouching:
+Every sample below was upscaled `4×` (`384 × 256` to `1536 × 1024`) on a 16 GB Apple M6 using the **Studio** model at **Creativity 4**, with no external sharpening or retouching:
 
 <img src="docs/images/sample-portrait-4x.png" width="100%" alt="Before and after 4x super-resolution of a watchmaker portrait, with 2x loupe insets showing natural skin texture, beard hair, tweed weave and engraved brass.">
 <p align="center"><sub><b>Portrait &amp; fine craft</b> · Natural skin pores, individual whiskers, tweed weave and engraved brass without plastic smoothing</sub></p>
@@ -69,6 +69,8 @@ Upcello treats your photographs like a real darkroom should. The inspection canv
 
 ## How it performs
 
+The [current M6 validation](benchmarks/STUDIO_ONLY_M6.md) compares Studio with the previous tuned build. The release charts below retain historical timings for both weight formats. Reference is now a separate [offline quality check](docs/DEVELOPMENT.md#verify-reference-heap-parity) for developers.
+
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/performance-narrow.svg">
   <img src="docs/readme/performance.svg" width="100%" alt="Upcello 1.1.0 on an Apple M6, 16 GB: 2.5 seconds to upscale a 1024x1024 tile (2.49 s mean on Studio W8A8), 24.3x faster than Python MPS on the same 4.6B model, and 44.3 dB fidelity vs the upstream BF16 oracle.">
@@ -97,7 +99,7 @@ Compared against other local upscalers on the same 16 GB Mac, Upcello hits a swe
 
 On a physical **iPhone 17 Pro (`Apple A19 Pro`, 12 GB, iOS 27.2.1)** running **`v1.1.0`** with the full **Studio (`4.20 GB`, SmoothQuant `W8A8`)** container over Upcello's `512 MiB` strip-tiled placement heap, a `1024 × 1024` tile finishes in **6.55 s best (`6.83 s` mean, `8.59` eff. TFLOPS best)** with **670.7 MiB** peak dirty memory (`5.34 GiB` free headroom), **219.7 ms** cold PSO compile, and **2.37 ms** warm `MTL4Archive` startup. Quality matches upstream PyTorch `BF16` to **44.63 dB PSNR / 0.9975 MS-SSIM (`0.563` ΔE₀₀, `97.8% < 2.0`)** and desktop Mac M6 Studio `512M` to **45.33 dB PSNR (`0.479` ΔE₀₀)**, while a sustained 25-tile **4K (`4096 × 4096`)** soak completes in **242.34 s GPU (`247.65 s` wall, `-96.2 s` faster than `v1.0.1`)** at `953.2 MiB` peak dirty RAM (`nominal` to `fair` thermal, zero timeouts).
 
-### What improved in `v1.1.0` (100% compatible with existing `.upcello` models)
+### What improved in `v1.1.0`
 
 All `v1.1.0` engine optimizations stay **100% compatible with existing `UPCM` v1 `.upcello` model containers** (no model re-download required):
 
@@ -125,6 +127,8 @@ In CIE colorimetry, a CIEDE2000 color difference below `1.0` is imperceptible to
 
 ## Install and requirements
 
+This source tree uses **Studio** for every export, preview and batch on Mac, iPhone and iPad. The command line and MCP use the same model. The hardware determines the activation heap size. Existing Studio weights work unchanged.
+
 **On a Mac.** [Download Upcello 1.1.0](https://github.com/PowerBeef/Upcello/releases/download/v1.1.0/Upcello-1.1.0-macos27.dmg), drag **Upcello** to **Applications** and open it. Then open **Settings > Models & Storage** and click **Download** next to **Studio (`4.20 GB`)**.
 
 **In Terminal.** Open **Settings > CLI & MCP** inside the Mac app and click **Install CLI**, or install the signed standalone [command-line disk image](https://github.com/PowerBeef/Upcello/releases/download/v1.1.0/Upcello-1.1.0-macos27-cli.dmg). From a new Terminal window, verify your hardware, download the Studio model and upscale a photo:
@@ -135,23 +139,31 @@ upcello models install studio
 upcello upscale photo.png -o photo_4x.png --scale 4 --creativity 4
 ```
 
-`upcello` shares the Mac app's installed models, compiled `MTL4Archive` shader cache and exclusive `EngineHostLease`, and supports `--json` and `--ndjson` for scripts. To connect Claude Code, Cursor or Antigravity to Upcello's sandboxed MCP server (use `~/.local/bin/upcello` if installed with `--prefix ~/.local`):
+`upcello` shares the Mac app's Studio installation, compiled `MTL4Archive` shader cache and exclusive `EngineHostLease`, and supports `--json` and `--ndjson` for scripts. For Codex, use a dedicated image folder and absolute paths in your trusted project's `.codex/config.toml`. Replace the example paths with your installed CLI and folder.
+
+```toml
+[mcp_servers.upcello]
+command = "/usr/local/bin/upcello"
+args = ["mcp", "--allow-dir", "/Users/<you>/Pictures/Upcello"]
+```
+
+For Claude Code, use the equivalent command (adjust the CLI path for a `~/.local` install).
 
 ```sh
-claude mcp add --scope user upcello -- /usr/local/bin/upcello mcp --allow-dir ~/Pictures
+claude mcp add --scope user upcello -- /usr/local/bin/upcello mcp --allow-dir ~/Pictures/Upcello
 ```
 
 **On iPhone and iPad.** The native iOS and iPadOS 27 Pocket Studio (`UpcelloiOS` `v1.1.0`, Share Extension, Widgets & Live Activities, GPU background tasks, and bit-exact per-tile thermal checkpoints) is complete and verified on physical iPhone 17 Pro (`A19 Pro`), with TestFlight awaiting Apple Beta Review. → [Roadmap](docs/ROADMAP.md) · [All releases](https://github.com/PowerBeef/Upcello/releases)
 
-| Platform | Requirements | Models |
+| Platform | Requirements | Model |
 | --- | --- | --- |
-| Mac | macOS 27.0 or newer, Apple Silicon M5 or newer (`Apple10+`), 16 GB of memory | **Studio (`4.20 GB`)** default; **Reference (`8.13 GB`)** optional |
+| Mac | macOS 27.0 or newer, Apple Silicon M5 or newer (`Apple10+`), 16 GB of memory | **Studio (`4.20 GB`)** |
 | Command line & MCP | macOS 27.0 or newer, Apple Silicon M5 or newer (`Apple10+`), 16 GB of memory | Shared with the Mac app |
-| iPhone & iPad *(TestFlight in review)* | iOS / iPadOS 27.0 or newer, A19 Pro or M5 (`Apple10+`), 12 GB+ of memory | **Studio (`4.20 GB`)** default (`512 MiB` strip heap on 12 GB); **Reference (`8.13 GB`)** optional on 16 GB+ |
+| iPhone & iPad *(TestFlight in review)* | iOS / iPadOS 27.0 or newer, A19 Pro or M5 (`Apple10+`), 12 GB+ of memory | **Studio (`4.20 GB`)** with the `512 MiB` strip heap on 12 GB devices |
 
-Models are never bundled inside the app download. Each `.upcello` container downloads once from [`PowerBeef02/Upcello-Models`](https://huggingface.co/PowerBeef02/Upcello-Models) over 4 parallel HTTP Range streams with pause/resume, SHA-256 verification, and automatic exclusion from iCloud and Time Machine backups.
+Studio downloads separately as one `.upcello` container from [`PowerBeef02/Upcello-Models`](https://huggingface.co/PowerBeef02/Upcello-Models) over 4 parallel HTTP Range streams with pause/resume, SHA-256 verification, and automatic exclusion from iCloud and Time Machine backups.
 
-<img src="docs/screenshots/upcello-settings-models.png" width="100%" alt="Upcello Settings, Models & Storage showing 2 of 2 models installed (Studio Recommended 4.20 GB and Reference 8.13 GB), SHA-256 verification and iCloud/Time Machine backup exclusion.">
+Upgrading from a two-model build? Existing Reference files and history stay on disk. Install Studio if needed. Start a new export from the original photo for any unfinished Reference job.
 
 > [!NOTE]
 > Generative super-resolution reconstructs fine texture from the visual cues left in a low-resolution source. On tiny faces, dense small typography or scanned documents where strict literal fidelity matters most, slide **Creativity** down toward `0` (Faithful) and inspect a 1-Tile Preview (`P`) before exporting.
@@ -169,13 +181,13 @@ One engine serves every host. `EngineHostLease` coordinates exclusive GPU access
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/numbers-narrow.svg">
-  <img src="docs/readme/numbers.svg" width="100%" alt="Upcello by the numbers: 4.6B parameters, 56.3T FLOPs per 1024x1024 tile, 512 MiB mobile placement heap with 0.000000 strip diff on Reference BF16, 2.4 ms iPhone / 7.2 ms Mac warm shader startup (mode-filtered MTL4Archive v3), Swift 6 strict memory safety, and zero lines of Python at runtime.">
+  <img src="docs/readme/numbers.svg" width="100%" alt="Historical v1.1.0 results: 4.6B parameters, 56.3T FLOPs per 1024x1024 tile, 512 MiB mobile placement heap with 0.000000 strip diff on Reference BF16, 2.4 ms iPhone / 7.2 ms Mac warm shader startup (mode-filtered MTL4Archive v3), Swift 6 strict memory safety, and zero lines of Python at runtime.">
 </picture>
 
 <table>
 <tr>
 <td width="56" valign="top"><img src="docs/readme/icons/metal4.svg" width="40" height="40" alt=""></td>
-<td><b>Written directly for Apple10+ GPU Neural Accelerators.</b> Custom Metal 4.1 kernels drive static-<code>K</code> wide SmoothQuant <code>int8 × int8</code> matmuls at <code>32.00 TOPS</code>, Apple10/Apple11 hybrid DiT dispatch, Studio Hybrid <code>INT8</code> SageAttention (<code>15.39 TF</code>), lossless <code>BF16</code> matmuls, folded <code>2×2</code> VAE upsamplers, 8-SIMD Split-KV VAE FlashAttention (<code>16.98 TF</code>), and asymmetric 255-level SiLU <code>INT8</code> <code>MPPTensorOpsConvolution2d</code> on <code>up1..3</code>.</td>
+<td><b>Written directly for Apple10+ GPU Neural Accelerators.</b> Custom Metal 4.1 kernels drive static-<code>K</code> wide SmoothQuant <code>int8 × int8</code> matmuls at <code>32.00 TOPS</code>, Apple10/Apple11 hybrid DiT dispatch, Studio <code>FP16</code> Q/K on Apple10 devices and on Apple11 Macs running macOS 27.3 or later, hybrid <code>INT8</code> Q/K on earlier Apple11 Macs and Apple11 mobile devices, lossless <code>BF16</code> matmuls, folded <code>2×2</code> VAE upsamplers, 8-SIMD Split-KV VAE FlashAttention (<code>16.98 TF</code>), and asymmetric 255-level SiLU <code>INT8</code> <code>MPPTensorOpsConvolution2d</code> on <code>up1..3</code>.</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/prebake.svg" width="40" height="40" alt=""></td>
@@ -183,7 +195,7 @@ One engine serves every host. `EngineHostLease` coordinates exclusive GPU access
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/heap.svg" width="40" height="40" alt=""></td>
-<td><b><code>512 MiB</code> placement heap for mobile silicon.</b> Decoding a <code>1024²</code> FLUX.1 VAE tile normally peaks at <code>1,280 MiB</code>. Upcello aliases both DiT and VAE buffers inside one <code>512 MiB</code> placement <code>MTLHeap</code> (peaking at <code>496 MiB</code>) using parallel Chan's GroupNorm and strip-tiled kernels (<code>0.00000000</code> bit-exact vs <code>768 MiB</code> on lossless <code>Reference</code> BF16; zero-recompute group-64 INT8 strip caching at <code>45.38 dB</code> on M6 and <code>46.03 dB</code> on iPhone 17 Pro vs <code>768 MiB</code> on <code>v1.1.0</code> Studio).</td>
+<td><b><code>512 MiB</code> placement heap for mobile silicon.</b> Decoding a <code>1024²</code> FLUX.1 VAE tile normally peaks at <code>1,280 MiB</code>. Upcello aliases both DiT and VAE buffers inside one <code>512 MiB</code> placement <code>MTLHeap</code> (peaking at <code>496 MiB</code>) using parallel Chan's GroupNorm and strip-tiled kernels (<a href="benchmarks/REFERENCE_HEAP_M6.md">Reference heap parity on M6</a>, zero-recompute group-64 INT8 strip caching at <code>45.38 dB</code> on M6 and <code>46.03 dB</code> on iPhone 17 Pro vs <code>768 MiB</code> on <code>v1.1.0</code> Studio).</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/icons/tiling.svg" width="40" height="40" alt=""></td>
@@ -206,13 +218,13 @@ You need **Xcode 27.2 or newer** (with the Metal 4.1 Toolchain) and `xcodegen` o
 ```sh
 git clone https://github.com/PowerBeef/Upcello.git
 cd Upcello
+./scripts/dev.sh doctor
 ./scripts/dev.sh check
-./scripts/release_macos.sh
 ```
 
 `project.yml` is the single source of truth for the Xcode project, `./scripts/dev.sh check` compiles all four Metal 4.1 shader libraries with `-Werror`, builds macOS and iOS targets in Release, and runs the test and GPU smoke suites.
 
-→ [Architecture](docs/ARCHITECTURE.md) · [Model Spec](docs/MODEL_SPEC.md) · [Runtime Engine](docs/RUNTIME_ENGINE.md) · [Design System](docs/DESIGN_SYSTEM.md) · [Benchmarks](benchmarks/HISTORY.md) · [Quality Report](benchmarks/QUALITY_REPORT.md) · [Roadmap](docs/ROADMAP.md)
+→ [Development, Codex setup and quality gates](docs/DEVELOPMENT.md) · [Architecture](docs/ARCHITECTURE.md) · [Model Spec](docs/MODEL_SPEC.md) · [Runtime Engine](docs/RUNTIME_ENGINE.md) · [Design System](docs/DESIGN_SYSTEM.md) · [Benchmarks](benchmarks/HISTORY.md) · [Quality Report](benchmarks/QUALITY_REPORT.md) · [Roadmap](docs/ROADMAP.md)
 
 ## License and acknowledgements
 

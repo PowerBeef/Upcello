@@ -31,7 +31,7 @@ static inline float dit_exact_gelu(float x) {
 constant uint32_t kDitEpilogueMode [[function_constant(0)]]; // 0=store, 1=gelu, 2=res+xattn, 3=res
 constant bool     kDitHasBias      [[function_constant(1)]]; // true for QKV & AttnOut
 constant uint32_t kDitStaticK      [[function_constant(2)]]; // 2560 or 10240 (0=dynamic fallback)
-constant uint32_t kDitSwizzleMode  [[function_constant(3)]]; // 0=2D_lin, 1=1D_Ngrp4, 2=1D_Ngrp2
+constant uint32_t kDitSwizzleMode  [[function_constant(3)]]; // 0=2D, 1=Ngrp4, 2=Ngrp2
 
 // ============================================================================
 // K5a: Asymmetric Patchify (pT=1, pH=2, pW=2, C=16) + visual_embeddings.in_layer
@@ -266,63 +266,13 @@ kernel void dit_quantize_tokens_2560(
 }
 
 // ============================================================================
-// K1b: Standalone Per-Token Dynamic Quantizer (SmoothQuant W8A8, general K)
-//      Vectorized bfloat4 + pre-inverted inv_smooth_scale + metal::pack<char>
-// ============================================================================
-// Grid: threadgroups = (4096, 1, 1), threadsPerThreadgroup = (256, 1, 1)
-kernel void dit_quantize_tokens(
-    device const bfloat* in_bf16          [[buffer(0)]], // [4096, inStride] BF16
-    device const float*  inv_smooth_scale [[buffer(1)]], // [K] FP32 (1.0 / smooth_scale)
-    device int8_t*       out_i8           [[buffer(2)]], // [4096, outStride] int8
-    device float*        act_scale        [[buffer(3)]], // [4096] FP32
-    constant K1Params&   params           [[buffer(4)]], // dim=2560/10240, inStride/outStride=2560/10368
-    uint tgid [[threadgroup_position_in_grid]],
-    uint tid  [[thread_index_in_threadgroup]],
-    uint sg   [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    threadgroup float sg_max[8];
-    const uint s = tgid;
-    const uint K4 = params.dim >> 2;
-    device const bfloat4*       inRow4  = reinterpret_cast<device const bfloat4*>(in_bf16 + s * params.inStride);
-    device const packed_float4* invSq_4 = reinterpret_cast<device const packed_float4*>(inv_smooth_scale);
-    device packed_char4*        outRow4 = reinterpret_cast<device packed_char4*>(out_i8 + s * params.outStride);
-
-    float local_max = 0.0f;
-    for (uint d4 = tid; d4 < K4; d4 += 256u) {
-        const float4 vs = float4(inRow4[d4]) * float4(invSq_4[d4]);
-        const float4 av = fabs(vs);
-        local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
-    }
-    local_max = simd_max(local_max);
-    if (lane == 0u) sg_max[sg] = local_max;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u) {
-        const float m = (lane < 8u) ? sg_max[lane] : 0.0f;
-        const float row_max = simd_max(m);
-        if (lane == 0u) {
-            const float sc = max(row_max, 1e-8f) * (1.0f / 127.0f);
-            sg_max[0] = 1.0f / sc;
-            act_scale[s] = sc;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_sc = sg_max[0];
-    for (uint d4 = tid; d4 < K4; d4 += 256u) {
-        const float4 vs = float4(inRow4[d4]) * float4(invSq_4[d4]);
-        outRow4[d4] = metal::pack<char, rounding_mode::to_nearest_even, saturation_mode::symmetric_saturate>(vs * inv_sc).as_storage_type();
-    }
-}
-
-// ============================================================================
 // K2: Specialized Apple10/11 Neural Accelerator `matmul2d` Projections (D1 + D6)
 //     - Static K extents (`2560`, `10240`) for OS 27.0 `_v2` specialization
 //     - Wide `32x256 4sg` / `64x128 4sg` / `64x256 8sg` tiles + de-aliased `10368` stride
 //     - Function-constant epilogue specialization (zero runtime branches / dead GELU elim)
 //     - Cooperative `cBf.store(tC)` for write-only projections (`QKV`, `FF_In`)
 //     - Minimal TG-cached scales/gates for `FF_Out` (`W8A8` 2.1 KiB, `BF16` 1.0 KiB)
-//     - 1D N-group=4 L2/SLC tile swizzle for `W8A8 FF_In`, native 2D raster for others
+//     - 1D scheduling for W8A8 FF_In and selected BF16 FF_Out projections
 // ============================================================================
 struct K2Params {
     uint32_t N;
@@ -337,7 +287,6 @@ static inline uint2 dit_compute_tile_mn(uint2 tgid, uint32_t N, uint32_t M) {
         return tgid;
     }
     // 1D N-group L2/SLC schedule (grid = (tilesN * tilesM, 1, 1)):
-    // swz1 -> kGroupN=4, swz2 -> kGroupN=2
     const uint32_t kGroupN = (kDitSwizzleMode == 2u) ? 2u : 4u;
     const uint32_t tilesN = N / NT;
     const uint32_t tilesM = M / MT;
@@ -348,75 +297,6 @@ static inline uint2 dit_compute_tile_mn(uint2 tgid, uint32_t N, uint32_t M) {
     const uint32_t firstN = groupIdx * kGroupN;
     const uint32_t widthN = min(kGroupN, tilesN - firstN);
     return uint2(firstN + (inGroup % widthN), inGroup / widthN);
-}
-
-// ---- W8A8 Write-Only Projections (`QKV`: ep0+bias, `FF_In`: ep1 GELU) ----
-template <int MT, int NT, int NSG, size_t KEXT>
-static inline void dit_w8a8_store_core(
-    tensor<device int8_t, dextents<int32_t, 2>> A_i8,
-    tensor<device int8_t, dextents<int32_t, 2>> B_i8,
-    tensor<device bfloat, dextents<int32_t, 2>> C_ten,
-    device const float* actScale,
-    device const float* chScale,
-    device const bfloat* bias,
-    constant K2Params& params,
-    uint2 tgid)
-{
-    const uint2 tm = dit_compute_tile_mn<uint32_t(MT), uint32_t(NT)>(tgid, params.N, params.M);
-    const uint32_t mBase = tm.y * uint32_t(MT);
-    const uint32_t nBase = tm.x * uint32_t(NT);
-
-    constexpr auto desc = matmul2d_descriptor(
-        MT, NT, static_cast<int>(KEXT),
-        false, true, false, matmul2d_descriptor::mode::multiply
-    );
-    matmul2d<desc, execution_simdgroups<NSG>> op;
-
-    auto tA = A_i8.slice<KEXT, MT>(0, static_cast<int32_t>(mBase));
-    auto tB = B_i8.slice<KEXT, NT>(0, static_cast<int32_t>(nBase));
-    auto tC = C_ten.slice<NT, MT>(static_cast<int32_t>(nBase), static_cast<int32_t>(mBase));
-
-    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
-    op.run(tA, tB, cT);
-
-    auto cBf = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), bfloat>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            const uint32_t n = nBase + uint32_t(idx[0]);
-            const uint32_t m = mBase + uint32_t(idx[1]);
-            float v = float(cT[i]) * actScale[m] * chScale[n];
-            if (kDitHasBias) {
-                v += float(bias[n]);
-            }
-            if (kDitEpilogueMode == 1u) {
-                cBf[i] = bfloat(dit_exact_gelu(float(bfloat(v))));
-            } else {
-                cBf[i] = bfloat(v);
-            }
-        }
-    }
-    cBf.store(tC);
-}
-
-kernel void dit_matmul_w8a8_32x256_store(
-    tensor<device int8_t, dextents<int32_t, 2>> A_i8     [[buffer(0)]],
-    tensor<device int8_t, dextents<int32_t, 2>> B_i8     [[buffer(1)]],
-    tensor<device bfloat, dextents<int32_t, 2>> C_ten    [[buffer(2)]],
-    device const float*                         actScale [[buffer(3)]],
-    device const float*                         chScale  [[buffer(4)]],
-    device const bfloat*                        bias     [[buffer(5)]],
-    constant K2Params&                          params   [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]])
-{
-    if (kDitStaticK == 2560u) {
-        dit_w8a8_store_core<32, 256, 4, 2560>(A_i8, B_i8, C_ten, actScale, chScale, bias, params, tgid);
-    } else if (kDitStaticK == 10240u) {
-        dit_w8a8_store_core<32, 256, 4, 10240>(A_i8, B_i8, C_ten, actScale, chScale, bias, params, tgid);
-    } else {
-        dit_w8a8_store_core<32, 256, 4, dynamic_extent>(A_i8, B_i8, C_ten, actScale, chScale, bias, params, tgid);
-    }
 }
 
 // ---- W8A8 Residual Projection (`AttnOut`: 64x128 4sg, ep2 bias+gate+xattn, 0B TG) ----
@@ -490,284 +370,6 @@ kernel void dit_matmul_w8a8_64x128_res(
         dit_w8a8_res_core<64, 128, 4, 10240>(A_i8, B_i8, C_raw, actScale, chScale, bias, gate, xattnBias, params, tgid);
     } else {
         dit_w8a8_res_core<64, 128, 4, dynamic_extent>(A_i8, B_i8, C_raw, actScale, chScale, bias, gate, xattnBias, params, tgid);
-    }
-}
-
-// ---- W8A8 Residual Projection with TG-Cached Scales/Gate (`FF_Out`: 32x256 4sg, ep3, 2.1 KiB TG) ----
-template <size_t KEXT>
-static inline void dit_w8a8_ffout_tg_core(
-    tensor<device int8_t, dextents<int32_t, 2>> A_i8,
-    tensor<device int8_t, dextents<int32_t, 2>> B_i8,
-    device bfloat* C_raw,
-    device const float* actScale,
-    device const float* chScale,
-    device const float* gate,
-    constant K2Params& params,
-    uint2 tgid,
-    uint tid,
-    threadgroup float* tgAct,
-    threadgroup float* tgCh,
-    threadgroup float* tgGate)
-{
-    const uint2 tm = dit_compute_tile_mn<32u, 256u>(tgid, params.N, params.M);
-    const uint32_t mBase = tm.y * 32u;
-    const uint32_t nBase = tm.x * 256u;
-
-    constexpr auto desc = matmul2d_descriptor(
-        32, 256, static_cast<int>(KEXT),
-        false, true, false, matmul2d_descriptor::mode::multiply
-    );
-    matmul2d<desc, execution_simdgroups<4>> op;
-
-    auto tA = A_i8.slice<KEXT, 32>(0, static_cast<int32_t>(mBase));
-    auto tB = B_i8.slice<KEXT, 256>(0, static_cast<int32_t>(nBase));
-
-    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), int32_t>();
-    op.run(tA, tB, cT);
-
-    // Cooperatively cache actScale[32], chScale[256], gate[256] (2,176 B total TG memory)
-    if (tid < 32u) {
-        tgAct[tid] = actScale[mBase + tid];
-    }
-    tgCh[tid] = chScale[nBase + tid];
-    tgCh[tid + 128u] = chScale[nBase + tid + 128u];
-    tgGate[tid] = gate[nBase + tid];
-    tgGate[tid + 128u] = gate[nBase + tid + 128u];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint32_t outStride = params.outStride;
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            const uint32_t ln = uint32_t(idx[0]);
-            const uint32_t lm = uint32_t(idx[1]);
-            const float v = float(cT[i]) * tgAct[lm] * tgCh[ln];
-            const uint32_t off = (mBase + lm) * outStride + (nBase + ln);
-            const float x0 = float(C_raw[off]);
-            C_raw[off] = bfloat(x0 + tgGate[ln] * float(bfloat(v)));
-        }
-    }
-}
-
-kernel void dit_matmul_w8a8_32x256_res_tg(
-    tensor<device int8_t, dextents<int32_t, 2>> A_i8     [[buffer(0)]],
-    tensor<device int8_t, dextents<int32_t, 2>> B_i8     [[buffer(1)]],
-    device bfloat*                              C_raw    [[buffer(2)]],
-    device const float*                         actScale [[buffer(3)]],
-    device const float*                         chScale  [[buffer(4)]],
-    device const float*                         gate     [[buffer(5)]],
-    constant K2Params&                          params   [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]])
-{
-    threadgroup float tgAct[32];
-    threadgroup float tgCh[256];
-    threadgroup float tgGate[256];
-    if (kDitStaticK == 10240u) {
-        dit_w8a8_ffout_tg_core<10240>(A_i8, B_i8, C_raw, actScale, chScale, gate, params, tgid, tid, tgAct, tgCh, tgGate);
-    } else if (kDitStaticK == 2560u) {
-        dit_w8a8_ffout_tg_core<2560>(A_i8, B_i8, C_raw, actScale, chScale, gate, params, tgid, tid, tgAct, tgCh, tgGate);
-    } else {
-        dit_w8a8_ffout_tg_core<dynamic_extent>(A_i8, B_i8, C_raw, actScale, chScale, gate, params, tgid, tid, tgAct, tgCh, tgGate);
-    }
-}
-
-// ---- BF16 Write-Only Projections (`QKV`: ep0+bias, `FF_In`: ep1 GELU, 32x256 4sg) ----
-template <int MT, int NT, int NSG, size_t KEXT>
-static inline void dit_bf16_store_core(
-    tensor<device bfloat, dextents<int32_t, 2>> A_bf16,
-    tensor<device bfloat, dextents<int32_t, 2>> B_bf16,
-    tensor<device bfloat, dextents<int32_t, 2>> C_ten,
-    device const bfloat* bias,
-    constant K2Params& params,
-    uint2 tgid)
-{
-    const uint2 tm = dit_compute_tile_mn<uint32_t(MT), uint32_t(NT)>(tgid, params.N, params.M);
-    const uint32_t mBase = tm.y * uint32_t(MT);
-    const uint32_t nBase = tm.x * uint32_t(NT);
-
-    constexpr auto desc = matmul2d_descriptor(
-        MT, NT, static_cast<int>(KEXT),
-        false, true, false, matmul2d_descriptor::mode::multiply
-    );
-    matmul2d<desc, execution_simdgroups<NSG>> op;
-
-    auto tA = A_bf16.slice<KEXT, MT>(0, static_cast<int32_t>(mBase));
-    auto tB = B_bf16.slice<KEXT, NT>(0, static_cast<int32_t>(nBase));
-    auto tC = C_ten.slice<NT, MT>(static_cast<int32_t>(nBase), static_cast<int32_t>(mBase));
-
-    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    op.run(tA, tB, cT);
-
-    auto cBf = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), bfloat>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            const uint32_t n = nBase + uint32_t(idx[0]);
-            float v = cT[i];
-            if (kDitHasBias) {
-                v += float(bias[n]);
-            }
-            if (kDitEpilogueMode == 1u) {
-                cBf[i] = bfloat(dit_exact_gelu(float(bfloat(v))));
-            } else {
-                cBf[i] = bfloat(v);
-            }
-        }
-    }
-    cBf.store(tC);
-}
-
-kernel void dit_matmul_bf16_32x256_store(
-    tensor<device bfloat, dextents<int32_t, 2>> A_bf16 [[buffer(0)]],
-    tensor<device bfloat, dextents<int32_t, 2>> B_bf16 [[buffer(1)]],
-    tensor<device bfloat, dextents<int32_t, 2>> C_ten  [[buffer(2)]],
-    device const bfloat*                        bias   [[buffer(3)]],
-    constant K2Params&                          params [[buffer(4)]],
-    uint2 tgid [[threadgroup_position_in_grid]])
-{
-    if (kDitStaticK == 2560u) {
-        dit_bf16_store_core<32, 256, 4, 2560>(A_bf16, B_bf16, C_ten, bias, params, tgid);
-    } else if (kDitStaticK == 10240u) {
-        dit_bf16_store_core<32, 256, 4, 10240>(A_bf16, B_bf16, C_ten, bias, params, tgid);
-    } else {
-        dit_bf16_store_core<32, 256, 4, dynamic_extent>(A_bf16, B_bf16, C_ten, bias, params, tgid);
-    }
-}
-
-// ---- BF16 Residual Projection (`AttnOut`: 32x256 4sg, ep2 bias+gate+xattn, 0B TG) ----
-template <int MT, int NT, int NSG, size_t KEXT>
-static inline void dit_bf16_res_core(
-    tensor<device bfloat, dextents<int32_t, 2>> A_bf16,
-    tensor<device bfloat, dextents<int32_t, 2>> B_bf16,
-    device bfloat* C_raw,
-    device const bfloat* bias,
-    device const float* gate,
-    device const float* xattnBias,
-    constant K2Params& params,
-    uint2 tgid)
-{
-    const uint2 tm = dit_compute_tile_mn<uint32_t(MT), uint32_t(NT)>(tgid, params.N, params.M);
-    const uint32_t mBase = tm.y * uint32_t(MT);
-    const uint32_t nBase = tm.x * uint32_t(NT);
-
-    constexpr auto desc = matmul2d_descriptor(
-        MT, NT, static_cast<int>(KEXT),
-        false, true, false, matmul2d_descriptor::mode::multiply
-    );
-    matmul2d<desc, execution_simdgroups<NSG>> op;
-
-    auto tA = A_bf16.slice<KEXT, MT>(0, static_cast<int32_t>(mBase));
-    auto tB = B_bf16.slice<KEXT, NT>(0, static_cast<int32_t>(nBase));
-
-    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    op.run(tA, tB, cT);
-
-    const uint32_t outStride = params.outStride;
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            const uint32_t n = nBase + uint32_t(idx[0]);
-            const uint32_t m = mBase + uint32_t(idx[1]);
-            float v = cT[i];
-            if (kDitHasBias) {
-                v += float(bias[n]);
-            }
-            const float x0 = float(C_raw[m * outStride + n]);
-            const bfloat x1 = bfloat(x0 + gate[n] * float(bfloat(v)));
-            if (kDitEpilogueMode == 2u) {
-                C_raw[m * outStride + n] = bfloat(float(x1) + xattnBias[n]);
-            } else {
-                C_raw[m * outStride + n] = x1;
-            }
-        }
-    }
-}
-
-kernel void dit_matmul_bf16_32x256_res(
-    tensor<device bfloat, dextents<int32_t, 2>> A_bf16    [[buffer(0)]],
-    tensor<device bfloat, dextents<int32_t, 2>> B_bf16    [[buffer(1)]],
-    device bfloat*                              C_raw     [[buffer(2)]],
-    device const bfloat*                        bias      [[buffer(3)]],
-    device const float*                         gate      [[buffer(4)]],
-    device const float*                         xattnBias [[buffer(5)]],
-    constant K2Params&                          params    [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]])
-{
-    if (kDitStaticK == 2560u) {
-        dit_bf16_res_core<32, 256, 4, 2560>(A_bf16, B_bf16, C_raw, bias, gate, xattnBias, params, tgid);
-    } else if (kDitStaticK == 10240u) {
-        dit_bf16_res_core<32, 256, 4, 10240>(A_bf16, B_bf16, C_raw, bias, gate, xattnBias, params, tgid);
-    } else {
-        dit_bf16_res_core<32, 256, 4, dynamic_extent>(A_bf16, B_bf16, C_raw, bias, gate, xattnBias, params, tgid);
-    }
-}
-
-// ---- BF16 Residual Projection with TG-Cached Gate (`FF_Out`: 64x256 8sg, ep3, 1.0 KiB TG) ----
-template <size_t KEXT>
-static inline void dit_bf16_ffout_tg_core(
-    tensor<device bfloat, dextents<int32_t, 2>> A_bf16,
-    tensor<device bfloat, dextents<int32_t, 2>> B_bf16,
-    device bfloat* C_raw,
-    device const float* gate,
-    constant K2Params& params,
-    uint2 tgid,
-    uint tid,
-    threadgroup float* tgGate)
-{
-    const uint2 tm = dit_compute_tile_mn<64u, 256u>(tgid, params.N, params.M);
-    const uint32_t mBase = tm.y * 64u;
-    const uint32_t nBase = tm.x * 256u;
-
-    constexpr auto desc = matmul2d_descriptor(
-        64, 256, static_cast<int>(KEXT),
-        false, true, false, matmul2d_descriptor::mode::multiply
-    );
-    matmul2d<desc, execution_simdgroups<8>> op;
-
-    auto tA = A_bf16.slice<KEXT, 64>(0, static_cast<int32_t>(mBase));
-    auto tB = B_bf16.slice<KEXT, 256>(0, static_cast<int32_t>(nBase));
-
-    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    op.run(tA, tB, cT);
-
-    // 256 threads load 256 gate floats in 1 coalesced vector transaction (1,024 B TG memory)
-    tgGate[tid] = gate[nBase + tid];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint32_t outStride = params.outStride;
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            const uint32_t ln = uint32_t(idx[0]);
-            const uint32_t lm = uint32_t(idx[1]);
-            const uint32_t off = (mBase + lm) * outStride + (nBase + ln);
-            const float x0 = float(C_raw[off]);
-            C_raw[off] = bfloat(x0 + tgGate[ln] * float(bfloat(cT[i])));
-        }
-    }
-}
-
-kernel void dit_matmul_bf16_64x256_res_tg(
-    tensor<device bfloat, dextents<int32_t, 2>> A_bf16 [[buffer(0)]],
-    tensor<device bfloat, dextents<int32_t, 2>> B_bf16 [[buffer(1)]],
-    device bfloat*                              C_raw  [[buffer(2)]],
-    device const float*                         gate   [[buffer(3)]],
-    constant K2Params&                          params [[buffer(4)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]])
-{
-    threadgroup float tgGate[256];
-    if (kDitStaticK == 10240u) {
-        dit_bf16_ffout_tg_core<10240>(A_bf16, B_bf16, C_raw, gate, params, tgid, tid, tgGate);
-    } else if (kDitStaticK == 2560u) {
-        dit_bf16_ffout_tg_core<2560>(A_bf16, B_bf16, C_raw, gate, params, tgid, tid, tgGate);
-    } else {
-        dit_bf16_ffout_tg_core<dynamic_extent>(A_bf16, B_bf16, C_raw, gate, params, tgid, tid, tgGate);
     }
 }
 
@@ -1406,6 +1008,16 @@ kernel void dit_matmul_w8a8_qkv_fused_a3a(
     }
 }
 
+// Q/K/V each have 20 heads. In the flat grid, visit four adjacent weight
+// panels per token tile, then reuse those panels across all 64 token tiles.
+static inline uint2 dit_qkv_tile(uint2 pos, uint2 grid) {
+    if (grid.y != 1u) return pos;
+    constexpr uint heads = 4u;
+    constexpr uint rows = 4096u / 64u;
+    const uint firstHead = pos.x / (heads * rows) * heads;
+    return uint2(firstHead + pos.x % heads, (pos.x / heads) % rows);
+}
+
 kernel void dit_matmul_w8a8_qkv_fused(
     tensor<device int8_t, dextents<int32_t, 2>> A_i8     [[buffer(0)]],
     tensor<device int8_t, dextents<int32_t, 2>> B_i8     [[buffer(1)]],
@@ -1419,11 +1031,13 @@ kernel void dit_matmul_w8a8_qkv_fused(
     device const bfloat*                        kNormW   [[buffer(9)]],
     device const float*                         ropeTab  [[buffer(10)]],
     constant uint64_t*                          ropeOffs [[buffer(11)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 pos  [[threadgroup_position_in_grid]],
+    uint2 grid [[threadgroups_per_grid]],
     uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]])
 {
+    const uint2 tgid = dit_qkv_tile(pos, grid);
     constexpr uint32_t kStrideH = 136u;
     threadgroup bfloat tgHead[32 * 136]; // 8,704 B (8.5 KiB)
     threadgroup float  tgAct[64];
@@ -1506,94 +1120,9 @@ kernel void dit_matmul_w8a8_qkv_fused(
     }
 }
 
-kernel void dit_matmul_bf16_qkv_fused(
-    tensor<device bfloat, dextents<int32_t, 2>> A_bf16   [[buffer(0)]],
-    tensor<device bfloat, dextents<int32_t, 2>> B_bf16   [[buffer(1)]],
-    tensor<device bfloat, dextents<int32_t, 2>> V_hm_ten [[buffer(2)]],
-    device half*                                Q_hm     [[buffer(3)]],
-    device half*                                K_hm     [[buffer(4)]],
-    device const bfloat*                        bias     [[buffer(5)]],
-    device const bfloat*                        qNormW   [[buffer(6)]],
-    device const bfloat*                        kNormW   [[buffer(7)]],
-    device const float*                         ropeTab  [[buffer(8)]],
-    constant uint64_t*                          ropeOffs [[buffer(9)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  sg   [[simdgroup_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]])
-{
-    constexpr uint32_t kStrideH = 136u;
-    threadgroup bfloat tgHead[32 * 136]; // 8.5 KiB
-    threadgroup float  tgBias[128];
-
-    const uint32_t mBase = tgid.y * 64u;
-    const uint32_t nBase = tgid.x * 128u;
-
-    constexpr auto desc = matmul2d_descriptor(
-        64, 128, 2560,
-        false, true, false, matmul2d_descriptor::mode::multiply
-    );
-    matmul2d<desc, execution_simdgroups<4>> op;
-
-    auto tA = A_bf16.slice<2560, 64>(0, static_cast<int32_t>(mBase));
-    auto tB = B_bf16.slice<2560, 128>(0, static_cast<int32_t>(nBase));
-    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    op.run(tA, tB, cT);
-
-    tgBias[tid] = float(bias[nBase + tid]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tgid.x >= 40u) {
-        const uint32_t head = tgid.x - 40u;
-        auto tV_out = V_hm_ten.slice<128, 64>(0, static_cast<int32_t>(head * 4096u + mBase));
-        auto cBf = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), bfloat>();
-        #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-            if (cT.is_valid_element(i)) {
-                auto idx = cT.get_multidimensional_index(i);
-                cBf[i] = bfloat(cT[i] + tgBias[uint32_t(idx[0])]);
-            }
-        }
-        cBf.store(tV_out);
-        return;
-    }
-
-    device const uint8_t* ropeBase = reinterpret_cast<device const uint8_t*>(ropeTab);
-    device const float* ropeCosH = reinterpret_cast<device const float*>(ropeBase + ropeOffs[0]);
-    device const float* ropeSinH = reinterpret_cast<device const float*>(ropeBase + ropeOffs[1]);
-    device const float* ropeCosW = reinterpret_cast<device const float*>(ropeBase + ropeOffs[2]);
-    device const float* ropeSinW = reinterpret_cast<device const float*>(ropeBase + ropeOffs[3]);
-
-    const bool isQ = (tgid.x < 20u);
-    const uint32_t head = isQ ? tgid.x : (tgid.x - 20u);
-    device const bfloat* normW = isQ ? qNormW : kNormW;
-    device half* dstBase = isQ ? Q_hm : K_hm;
-
-    #pragma clang loop unroll(full)
-    for (uint32_t hb = 0u; hb < 2u; ++hb) {
-        const uint32_t lmLo = hb * 32u;
-        const uint32_t lmHi = lmLo + 32u;
-        #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-            if (cT.is_valid_element(i)) {
-                auto idx = cT.get_multidimensional_index(i);
-                const uint32_t lm = uint32_t(idx[1]);
-                if (lm >= lmLo && lm < lmHi) {
-                    const uint32_t ln = uint32_t(idx[0]);
-                    tgHead[(lm - lmLo) * kStrideH + ln] = bfloat(cT[i] + tgBias[ln]);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        dit_qkv_fused_qk_epilogue_4sg(
-            tgHead, normW, ropeCosH, ropeSinH, ropeCosW, ropeSinW,
-            dstBase, head, mBase, lmLo, isQ, sg, lane
-        );
-        if (hb == 0u) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-}
+#if defined(UPCELLO_OFFLINE_QC)
+#include "../OfflineQC/ReferenceProjections.h"
+#endif
 
 // ============================================================================
 // K4 (Phase 2A / A2): Cooperative 64x128 4-SG FlashAttention (Bk=128, FP16 QK -> BF16 P -> FP32 O)
@@ -1601,15 +1130,15 @@ kernel void dit_matmul_bf16_qkv_fused(
 //   - Homogeneous half*half->half opQK (10-bit scores, |S*scale*log2e| <= 117.7 << 65,504)
 //     and homogeneous bfloat*bfloat->float opPV (Apple10 & Apple11 safe; Reference 48.52 dB!)
 //   - Aliases single 16 KiB threadgroup uint16_t tgBufRaw[64*128] for half S -> bfloat P in-place
-//   - Grid: (S / 64 = 64, H = 20, 1) = 1,280 TGs, threadsPerThreadgroup = (128, 1, 1)
+//   - Grid: (64, 20, 1) or (1280, 1, 1), threadsPerThreadgroup = (128, 1, 1)
 // ============================================================================
-kernel void dit_flash_attention_d128(
+template <bool LinearHeads>
+kernel void dit_flash_attention_impl(
     tensor<device half,   dextents<int32_t, 2>> Q_all [[buffer(0)]], // [128, H*S] FP16 pre-scaled by scale*log2(e)
     tensor<device half,   dextents<int32_t, 2>> K_all [[buffer(1)]], // [128, H*S] FP16
     tensor<device bfloat, dextents<int32_t, 2>> V_all [[buffer(2)]], // [128, H*S] BF16
     tensor<device bfloat, dextents<int32_t, 2>> O_ten [[buffer(3)]], // [2560, S] token-major BF16
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]])
 {
@@ -1618,14 +1147,15 @@ kernel void dit_flash_attention_d128(
     constexpr int32_t Bk = 128;
     constexpr float kLazyThresh = 2.0f;
 
-    const int32_t head = int32_t(tgid.y);
-    const int32_t qTokBase = int32_t(tgid.x) * Bq;
+    constexpr uint rows = S / Bq;
+    const int32_t head = int32_t(LinearHeads ? tgid.x / rows : tgid.y);
+    const int32_t qTokBase = int32_t(tgid.x % rows) * Bq;
     const int32_t qBase = head * S + qTokBase;
     const int32_t kvHeadBase = head * S;
 
     threadgroup uint16_t tgBufRaw[Bq * Bk]; // 16,384 B: half S -> in-place bfloat P
     threadgroup float    tgA[Bq];           //    256 B: per-row rescale alpha / final invL
-    threadgroup uint32_t tgFlag[1];         //      4 B: any-row rescale flag
+    threadgroup uint32_t tgFlag[4];         // One writer per SIMD group.
 
     threadgroup half*   tgS = reinterpret_cast<threadgroup half*>(tgBufRaw);
     threadgroup bfloat* tgP = reinterpret_cast<threadgroup bfloat*>(tgBufRaw);
@@ -1670,13 +1200,12 @@ kernel void dit_flash_attention_d128(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         sT.store(tS_tg);
-        if (tid == 0u) {
-            tgFlag[0] = 0u;
-        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         bool sgAny = false;
-        #pragma clang loop unroll(full)
+        // Keep the M6 softmax loop smaller without changing the order of row updates.
+        constexpr int unrollRows = LinearHeads ? 4 : 16;
+        #pragma clang loop unroll_count(unrollRows)
         for (uint rr = 0u; rr < 16u; ++rr) {
             const uint r = sg * 16u + rr;
             const float4 v = float4(reinterpret_cast<threadgroup const half4*>(tgS + r * 128u)[lane]);
@@ -1702,12 +1231,12 @@ kernel void dit_flash_attention_d128(
                 lRow = lRow * alpha + lsum;
             }
         }
-        if (lane == 0u && sgAny) {
-            tgFlag[0] = 1u;
+        if (lane == 0u) {
+            tgFlag[sg] = uint(sgAny);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tgFlag[0] != 0u) {
+        if ((tgFlag[0] | tgFlag[1] | tgFlag[2] | tgFlag[3]) != 0u) {
             #pragma clang loop unroll(full)
             for (uint16_t i = 0; i < oAcc.get_capacity(); ++i) {
                 if (oAcc.is_valid_element(i)) {
@@ -1719,6 +1248,8 @@ kernel void dit_flash_attention_d128(
         opPV.run(tP_tg, vSlice, oAcc);
     }
 
+    // Finish all reads of the final rescale factors before reusing tgA for invL.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane < 16u) {
         tgA[sg * 16u + lane] = 1.0f / max(lRow, 1e-20f);
     }
@@ -1734,6 +1265,11 @@ kernel void dit_flash_attention_d128(
     }
     oBf.store(tO);
 }
+
+template [[host_name("dit_flash_attention_d128")]]
+kernel decltype(dit_flash_attention_impl<false>) dit_flash_attention_impl<false>;
+template [[host_name("dit_flash_attention_d128_linear")]]
+kernel decltype(dit_flash_attention_impl<true>) dit_flash_attention_impl<true>;
 
 // ============================================================================
 // Phase 3B (A3a): Studio-Only Hybrid INT8 SageAttention (4 x 1-SG 16x64, 0 TG Barriers!)

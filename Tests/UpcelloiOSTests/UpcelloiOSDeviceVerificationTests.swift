@@ -166,6 +166,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
         throw XCTSkip("Requires physical Apple10+ device.")
         #else
         let modelURL = try await resolveStudioModelURL()
+        _ = try await ModelStore.shared.verifyInstalledModel(id: ComputeTier.studio.rawValue)
         let engine = UpcelloInferenceEngine()
         await engine.unloadModel()
 
@@ -178,17 +179,9 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
 
         await engine.setProfilingEnabled(true)
 
-        // Load exact PyTorch oracle bicubic input if staged, else synthesize deterministic 1024^2 RGB
-        let usedGoldenOracleInput: Bool
-        let rgbInNCHW: [Float]
-        if let oracleInputURL = Self.findStagedInput(named: "golden_bicubic.f32") {
-            rgbInNCHW = try UpcelloTensorIO.readFloat32File(at: oracleInputURL)
-            XCTAssertEqual(rgbInNCHW.count, 3 * 1024 * 1024)
-            usedGoldenOracleInput = true
-        } else {
-            rgbInNCHW = Self.makeDeterministicNCHW1024()
-            usedGoldenOracleInput = false
-        }
+        let oracleInputURL = try XCTUnwrap(Self.findStagedInput(named: "golden_bicubic.f32"))
+        let rgbInNCHW = try UpcelloTensorIO.readFloat32File(at: oracleInputURL)
+        XCTAssertEqual(rgbInNCHW.count, 3 * 1024 * 1024)
 
         // x4, creativity 4 -> exact baked timestep
         let timestep = CreativityLevel.balanced.timestep(for: .x4)
@@ -400,7 +393,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             timestampISO8601: ISO8601DateFormatter().string(from: Date()),
             deviceName: hw.deviceName,
             modelTierID: ComputeTier.studio.rawValue,
-            usedGoldenOracleInput: usedGoldenOracleInput,
+            usedGoldenOracleInput: true,
             forceStrip512MiB: true,
             firstLoadStats: firstLoad,
             warmLoadStats: warmLoad,
@@ -428,7 +421,10 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
         throw XCTSkip("Requires physical Apple10+ device.")
         #else
         let modelURL = try await resolveStudioModelURL()
-        let inputURL = try resolveOrCreateMultiTileSamplePhoto()
+        let inputURL = try XCTUnwrap(Self.findStagedInput(named: "wildlife_384x256.png"))
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(inputURL as CFURL, nil))
+        let inputProps = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        _ = try XCTUnwrap(inputProps[kCGImagePropertyGPSDictionary], "GPS fixture must contain location data")
 
         let pngOutURL = Self.outputsDirURL.appendingPathComponent("ios_wildlife_x4_studio.png")
         let heicOutURL = Self.outputsDirURL.appendingPathComponent("ios_wildlife_x4_studio.heic")
@@ -624,7 +620,7 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
         throw XCTSkip("Requires physical Apple10+ device.")
         #else
         let modelURL = try await resolveStudioModelURL()
-        let inputURL = try resolveOrCreate4KSoakInput()
+        let inputURL = try XCTUnwrap(Self.findStagedInput(named: "wildlife_1024x1024.png"))
         let outURL = Self.outputsDirURL.appendingPathComponent("ios_4k_25tile_studio.png")
 
         struct TileTelemetryPoint: Codable {
@@ -838,65 +834,6 @@ final class UpcelloiOSDeviceVerificationTests: XCTestCase {
             metadataPolicy: .default
         )
         return fallback
-    }
-
-    private func resolveOrCreate4KSoakInput() throws -> URL {
-        if let staged = Self.findStagedInput(named: "wildlife_1024x1024.png") {
-            return staged
-        }
-        let fallback = Self.inputsDirURL.appendingPathComponent("synthetic_1024x1024.png")
-        let w = 1024
-        let h = 1024
-        var rgb = [Float](repeating: 0, count: w * h * 3)
-        for y in 0..<h {
-            for x in 0..<w {
-                let p = (y * w + x) * 3
-                let fx = Float(x) / Float(w - 1)
-                let fy = Float(y) / Float(h - 1)
-                let grid = ((x / 32 + y / 32) % 2 == 0) ? Float(0.15) : Float(0.0)
-                rgb[p + 0] = min(1, 0.15 + 0.65 * fx + grid)
-                rgb[p + 1] = min(1, 0.15 + 0.65 * fy + grid * 0.5)
-                rgb[p + 2] = min(1, 0.25 + 0.5 * (1.0 - fx) + grid * 0.8)
-            }
-        }
-        let meta = UpcelloSourceMetadata(
-            width: w,
-            height: h,
-            originalBitDepth: 8,
-            hasAlpha: false,
-            colorSpaceICCData: nil,
-            colorSpaceName: CGColorSpace.displayP3 as String,
-            properties: nil
-        )
-        try UpcelloImageIO.encode(
-            rgbHWC: rgb,
-            width: w,
-            height: h,
-            alphaPlane: nil,
-            metadata: meta,
-            to: fallback,
-            format: .png,
-            bitDepth: 8,
-            metadataPolicy: .default
-        )
-        return fallback
-    }
-
-    private static func makeDeterministicNCHW1024() -> [Float] {
-        let s = 1024
-        let plane = s * s
-        var nchw = [Float](repeating: 0, count: 3 * plane)
-        for y in 0..<s {
-            let fy = Float(y) / Float(s - 1)
-            for x in 0..<s {
-                let fx = Float(x) / Float(s - 1)
-                let idx = y * s + x
-                nchw[idx] = fx
-                nchw[plane + idx] = fy
-                nchw[2 * plane + idx] = 0.5 * (1.0 - fx) + 0.5 * fy
-            }
-        }
-        return nchw
     }
 
     private static func nchwToHWC(_ nchw: [Float], width: Int, height: Int) -> [Float] {

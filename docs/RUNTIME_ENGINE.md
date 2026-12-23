@@ -6,6 +6,12 @@
 
 ---
 
+## Studio production build and offline Reference control
+
+The runtime compiles for one UPCM layout at a time. The normal build requires Studio (tier 2) and binds four W8A8 projections per block with FP32 channel scales and SmoothQuant input scales. Device capabilities still determine the query/key precision and grid geometry. Heap selection remains independent of the model, with both 512 and 768 MiB paths supported. Compare each Studio output with its own heap baseline because the strip cache changes rounding.
+
+`./scripts/build_offline_qc.sh` sets `UPCELLO_OFFLINE_QC` for Swift, Objective-C++ and Metal in a separate macOS build directory. That tool accepts tier 3 only. Its BF16 projection header is excluded from the production Swift package resources. Use [these verification commands](DEVELOPMENT.md#verify-reference-heap-parity) for all Reference measurements. Historical tables describe the measured build at the time.
+
 ## 1. Execution Partitioning Decision: Unified Metal 4.1 Engine (v1) + Gated ANE Research Track (v1.1)
 
 1. **Default Unified Metal 4.1 GPU Engine (`MTL4ComputeCommandEncoder` + `MetalPerformancePrimitives`):**
@@ -25,7 +31,7 @@ Compiled with `MTLCompileOptions.languageVersion = .version4_1`, lowered via `MT
 | Left (`A`) | Right (`B`, `transpose_right=true`) | Acc (`cT`) | `UE8M0` blk-32 Applied? | Live M6 Runtime Behavior | Measured M6 Latency & Throughput | Upcello Verdict |
 |---|---|---|---|---|---:|---|
 | **`int8_t`** | **`int8_t` (unscaled)** | **`int32_t`** | No *(per-tok/ch FP32 epilogue)* | **BIT-EXACT** | **`2.16 ms` · `24.82 TOPS`** (up to **`32.00 TOPS`** static-`K` QKV in `v1.1.0`) | **PRIMARY Universal `Studio` (all 50 blocks across Mac, iPhone & iPad: `44.26 - 44.63 dB` PSNR / `0.9974 - 0.9975` MS-SSIM / `0.56 - 0.57` ΔE₀₀)** |
-| **`bfloat`** | **`bfloat`** | **`float`** | N/A | **BIT-EXACT** | **`4.55 ms` · `11.80 TFLOPS`** | **`Reference` lossless tier (`48.53 dB` PSNR) + FlashAttn + VAE** |
+| **`bfloat`** | **`bfloat`** | **`float`** | N/A | **BIT-EXACT** | **`4.55 ms` · `11.80 TFLOPS`** | **`Reference` offline QC (`48.53 dB` PSNR) + FlashAttn + VAE** |
 | `int8_t` | `int4b_format` (unscaled) | `int32_t` | No | BIT-EXACT | `2.06 ms` · `26.00 TOPS` | **Removed Tier** (`36.1 dB` / `1.13 ΔE₀₀` fell short of Studio; 12 GB iPhone runs `Studio W8A8` smoothly at `613.7 MiB` dirty RAM) |
 | `bfloat` | `int4b_format` + `UE8M0` | `float` | YES | BIT-EXACT | `5.26 ms` · `10.21 TFLOPS` | **Hardware Smoke Probe Only** (`UpcelloSmokeKernels.metal` / `verify-upcm --w4`) |
 | `half` | `metal_fp8_e4m3_format` + `UE8M0` | `float` | YES | Exact | `5.04 ms` · `10.65 TFLOPS` | **Rejected** (`2.33×` slower than `i8×i8`, FP16 overflow risk) |
@@ -42,7 +48,13 @@ Compiled with `MTLCompileOptions.languageVersion = .version4_1`, lowered via `MT
 - `MTL4CommandQueue`, 2-slot double-buffered `MTL4CommandAllocator` + `MTL4CommandBuffer` (`1.54 ms` host overhead on M6), `MTL4ComputeCommandEncoder` (using `setArgumentTable:` - *no* `atStages:`), `MTL4ArgumentTable` (`setAddress:atIndex:`, `setResource:atBufferIndex:` for `MTLTensor.gpuResourceID`), `MTLResidencySet`, `MTL4Compiler` + mode-filtered persistent `MTL4Archive` (`upcello-mtl4archive-v3`, `115.5 ms` cold / `7.2 ms` warm on M6 Studio `768M`; `219.7 ms` cold / `2.37 ms` warm on iPhone 17 Pro `512M`), `MTL4CounterHeap` per-kernel GPU timestamps, and `MTL4ComputePipelineDescriptor.requiredThreadsPerThreadgroup` (mandatory for `cooperative_tensor`).
 - **Aliased Heap & Unified Compute/Blit Barriers:** `barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias`.
 - **Watchdog-Safe Chunking:** Production 50-block DiT splits across **4 CBs (`13` blocks/CB: `0..12`, `13..25`, `26..38`, `39..49`)**; a full `1024²` tile submits **`13` CBs** on the `768 MiB` heap (`3` VAE Enc + `4` DiT + `6` VAE Dec) and **`15` CBs** on the `512 MiB` strip heap (`4` VAE Enc + `4` DiT + `7` VAE Dec), keeping every CB well below iOS/macOS GPU watchdog limits.
-- **Hardware Note on `Int4` Offset Doubling (`UPCMContainer.mm` / `smoke`):** Although shipping DiT tiers use `INT8` and `BF16` exclusively, `verify-upcm --w4` and `UpcelloSmokeKernels` test `Int4(UE8M0)` where `MTLTensorBufferAttachments` doubles non-zero `offset` on `MTLTensorPlaneTypeData`; binding `newBufferWithBytesNoCopy:` at a `16 KiB`-aligned `offset = 0` with exact tensor byte length avoids both offset doubling and `MTLResidencySet` over-sizing.
+- **Hardware Note on `Int4` Offset Doubling (`UPCMContainer.mm` / `smoke`):** Although Studio uses INT8 projection weights and the offline control uses BF16, `verify-upcm --w4` and `UpcelloSmokeKernels` test `Int4(UE8M0)` where `MTLTensorBufferAttachments` doubles non-zero `offset` on `MTLTensorPlaneTypeData`; binding `newBufferWithBytesNoCopy:` at a `16 KiB`-aligned `offset = 0` with exact tensor byte length avoids both offset doubling and `MTLResidencySet` over-sizing.
+
+#### First submission on macOS
+
+The queue's weight residency set covers the entire UPCM container. Even a first command that only clears the tiling ring can wait for those pages. On Apple11 Macs running macOS 27.3 or later, the engine requests a read-only `MAP_SHARED` mapping for the immutable weight file. The descriptor stays `O_RDONLY`, the mapping stays `PROT_READ`, and the model store installs new files by replacement. Never modify a mapped model in place.
+
+The first synchronous or overlapping submission starts one sequential `F_RDADVISE` pass on the existing background queue. It uses 32 MiB requests and checks cancellation between requests. The engine suppresses the individual slab hints in this mode. If the shared mapping fails, the engine retains the private mapping and sliding-window advice used on other systems. The Metal allocation, residency set, tile order and shader arithmetic stay the same.
 
 ### 3.2 Live-Compiled & Numerically Validated MSL 4.1 `dit_matmul_w8a8` Contract (`K2`)
 
@@ -88,26 +100,44 @@ kernel void dit_matmul_w8a8(
 
 ### 3.3 Full Fused Kernel Suite (`K1-K7`, `36` Engine PSOs)
 
+On Apple11 Macs running macOS 27.3 or later, the FP16 Q/K path uses three dispatch changes. The engine selects them together at model load. See the [M6 measurements](../benchmarks/M6_DIT_KERNELS.md).
+
+| Stage | Mac dispatch | Work per threadgroup |
+|---|---|---|
+| Studio and Reference fused QKV | 3,840 × 1, four adjacent head projections per token tile | 64 tokens × 128 channels, 128 threads |
+| Studio and Reference FlashAttention | 1,280 × 1, all 64 query tiles of one head together | 64 queries × 128 keys per iteration, 128 threads |
+| Reference BF16 `ff.out` | 320 × 1, two adjacent 256-column panels per token tile | 128 tokens × 256 channels, 512 threads |
+
+The fused QKV kernels distinguish flat and 2D grids with `threadgroups_per_grid`. FlashAttention uses a separate specialization that unrolls four softmax rows at a time. Reference selects the 16-SIMD-group matrix kernel and sets function constant 3 to mode 2. Only the first 256 threads load the gate, and all 512 threads participate in the barrier. The K dimension remains 10,240. Studio retains its grouped INT8 feed-forward projections.
+
+Other devices keep the 60 × 64 QKV grid, 64 × 20 attention grid and 10 × 64 Reference output grid. The INT8 Q/K kernels are independent of the new schedule.
+
+The FP16 Q/K DiT attention kernel shares a tile across four SIMD groups. Each group publishes its own rescale flag before the threadgroup barrier. All four flags inform the rescale decision. A final barrier protects the transition from row rescale factors to inverse normalization sums.
+
 - **`K1` (`dit_adaln_quant`) & `K1b` (`dit_quantize_tokens`):** `K1` runs fused FP32 `LayerNorm(eps=1e-5)` + pre-baked `AdaLN` `(scale + 1, shift)` + SmoothQuant `/ smoothScale[d]` + dynamic per-token `absmax / 127` `int8_t` quantization (`actScale[4096]`). `K1b` quantizes intermediate BF16 tokens before `attn.out` and `ff.out`.
 - **`K2` (`dit_matmul_w8a8` & `dit_matmul_bf16`, 4 Epilogues, Apple10/Apple11 Hybrid Dispatch):** Static-`K` wide GEMM specializations (`32.00 TOPS` QKV, `30.35 TOPS` FFN-in on M6) with `G=512` FFN and Apple10/Apple11 hybrid dispatch (`484bc06`): `mode 0` linear (+ bias for fused `QKV [4096, 7680]`), `mode 1` `attn.out` (fusing `out_bias`, `sa_gate * attn_out + residual` rounded to `bfloat`, then `+ xattn_bias_table[t_idx]` rounded to `bfloat` - saving `2.0 GB` DRAM traffic per tile), `mode 2` `ff.in` (rounding linear output to `bfloat` before exact Abramowitz-Stegun `erf` GELU), `mode 3` `ff.out` (`ff_gate * ff_out + residual`).
 - **`K3` (`dit_qk_rmsnorm_rope_split`):** Fused `QKV + RMSNorm + 3D RoPE` (`eps = 1.1920929e-7`, rounded to `bfloat`, interleaved FP32 3D RoPE from the `24 KiB` table), writing head-major `Q_hm`, `K_hm`, `V_hm` `[20, 4096, 128]`.
-- **`K4` (`dit_flash_attention_d128` & `vae_mid_flash_attention_d512`):** Studio Hybrid `INT8` SageAttention (`Q@K^T` `int8 × int8 -> int32`, lossless `BF16` `P@V`, `8.75 KiB` TG with zero inner threadgroup barriers, `15.39 TF` on M6) + lossless BF16 FlashAttention for `Reference`; 8-SIMD-group Split-KV VAE FlashAttention (`D = 512`, `S = 16,384`, `16.98 TF` enc / `16.84 TF` dec on M6, zero `512 MiB` score matrix).
+- **`K4` (DiT and VAE FlashAttention).** Studio uses FP16 queries and keys for DiT on Apple10 and on Apple11 Macs running macOS 27.3 or later. Earlier Apple11 Macs and Apple11 mobile devices retain hybrid INT8 Q/K. The fused projection, tensor views, attention kernel and scale bindings share one selection in `upcello_dit_uses_int8_qk`. The archive key includes the selected precision. Studio still uses W8A8 projection weights and the Apple11 G=512 feed-forward kernels. Reference uses the BF16 projection and writes FP16 Q/K. Both paths retain BF16 V and BF16 P×V. VAE attention uses eight SIMD groups. Reference uses four split-KV chunks on either heap. Studio uses eight chunks in strip mode and four on the larger heap.
 - **`K5` (`dit_patchify_in_layer` & `dit_out_unpatchify_flow`):** `K5a` packs `(pT=1, pH=2, pW=2, C=16)` + `in_layer`; final `AdaLN` runs via `K1` (`mode 0`) followed by `K5b`, which runs `out_layer`, unpacks **`(C=16, pT=1, pH=2, pW=2)`**, and fuses `(z_lq - t * pred) / 0.3611` (**no `shift_factor`**).
-- **`K6` (FLUX.1 VAE Kernels):** Native `bfloat` `mpp::tensor_ops::convolution2d` (`NHWC`/`HWIO`, **`19.34 TFLOPS` BF16** on Apple M6) with compile-time `(SRC_W, SRC_H)` zero-clipping, algebraically folded `2×2` VAE upsamplers (`5/9` fewer upsampler MACs), Studio-only asymmetric 255-level SiLU `INT8` `MPPTensorOpsConvolution2d` on `up1..3` (keeping `Reference`, `conv_in`, `conv_out`, and all encoder/upsampler layers 100% lossless `BF16`), centered `set_offsets` (`(x0, y0)` for S1 `pad=1`, `(2*x0+1, 2*y0+1)` for asymmetric `Downsample2D` `(0,1,0,1)`), deterministic two-stage parallel Chan's `GroupNorm(32, eps=1e-6)`, Split-KV FlashAttention `D=512`, and `16 × 64`-row strip-tiling (`0.00000000` bit-exact diff on `Reference` BF16; `45.38 dB` M6 / `46.03 dB` iPhone 17 Pro on `Studio` with zero-recompute group-64 `INT8` strip caching).
+- **`K6` (FLUX.1 VAE Kernels):** Native `bfloat` `mpp::tensor_ops::convolution2d` (`NHWC`/`HWIO`, **`19.34 TFLOPS` BF16** on Apple M6) with compile-time `(SRC_W, SRC_H)` zero-clipping, algebraically folded `2×2` VAE upsamplers (`5/9` fewer upsampler MACs), Studio-only asymmetric 255-level SiLU `INT8` `MPPTensorOpsConvolution2d` on `up1..3` (keeping `Reference`, `conv_in`, `conv_out`, and all encoder/upsampler layers 100% lossless `BF16`), centered `set_offsets` (`(x0, y0)` for S1 `pad=1`, `(2*x0+1, 2*y0+1)` for asymmetric `Downsample2D` `(0,1,0,1)`), deterministic two-stage parallel Chan's `GroupNorm(32, eps=1e-6)`, Split-KV FlashAttention `D=512`, and `16 × 64`-row strip-tiling with zero-recompute group-64 `INT8` strip caching for Studio. See [the M6 parity results](../benchmarks/REFERENCE_HEAP_M6.md) for Reference checks.
 - **`K7` (`5` Tiling & Bicubic Kernels):** Keys Bicubic (`a = -0.75`, `align_corners = false`, 1:1 bypass at `×1`) + periodic Hann row-streaming circular `1024 × W_out × 4 × FP32` ring (`<= 128 MiB` at 8K), finalizing and clearing completed rows in `<= 256`-row chunks. Also runs GPU Keys Bicubic for oversized input caps, alpha planes, and ISO 21496-1 HDR Gain Maps.
 
 ---
 
-## 4. Exact `512 MiB` iOS Activation Heap & Bit-Accurate Strip-Tiled VAE
+## 4. `512 MiB` iOS Activation Heap and Strip-Tiled VAE
 
 All DiT and VAE activations share a single aliased placement `MTLHeap` (`MTLStorageModePrivate`, `MTLHeapTypePlacement`):
 
-- **`512 MiB` Strip-Tiled Mode (12 GB iPhone / iPad Default, Peak `496.0 MiB`):**
-  1. `encoder.down_blocks.0.resnets.{0,1}` (`1024² × 128`): 2-pass `16 × 64`-row strip ResNet (exact global Chan's GroupNorm stats in Pass 1, haloed `1024 × 66`/`68` convs in Pass 2).
-  2. `decoder.up_blocks.1.up` (`256² -> 512² × 512`): `4 × 128`-row strip upsample + conv.
-  3. `decoder.up_blocks.2.up + up_blocks.3.resnets.0` (`512² × 256 -> 1024² × 128`): exact 3-pass `16 × 64`-row strip-tiling with a `0.5 MiB` 2-row boundary save buffer (`bufStripBoundary`), peaking at offset **`496.0 MiB`** (`16.0 MiB` slack under `512 MiB`).
-  4. `decoder.up_blocks.3.resnets.{1,2}` (`1024² × 128`): 2-pass `16 × 64`-row strip ResNet.
-- **`768 MiB` Desktop / 16 GB+ Mode:** Runs `encoder.down_blocks.0.resnets.{0,1}` and `decoder.up_blocks.3.resnets.{1,2}` in single-pass full `1024²` resolution while keeping the compact `up1.up` and `up2.up + up3.res0` strip fusion. Lossless `Reference` (`BF16`) matches `512 MiB` mode to **`max_abs_diff = 0.0` (`100.00%` bit-exact)** across all `3,145,728` output floats; `v1.1.0` `Studio` uses zero-recompute group-64 `INT8` strip caching (`45.38 dB` on M6 / `46.03 dB` on iPhone 17 Pro vs. `768 MiB`).
+- **512 MiB strip mode.** The strict BF16 high-resolution blocks cache 960 rows in 240 MiB. The remaining 64 rows are recomputed after their global statistics have been collected. Reference uses a three-pass, 16-strip schedule for the final upsampler and first 1024² decoder ResNet. Studio uses a separate group-64 INT8 strip cache. The placement capacity and process footprint are distinct measurements.
+- **768 MiB desktop mode.** The last upsampler can write a full 512 MiB tensor. High-resolution ResNets use alternating scratch buffers. This schedule defines the target Reference bytes.
+
+### Reference numerical order
+
+Both heaps use the same four-way split-KV reduction and folded 2×2 upsampling phases. For a 64-row output strip, the middle upsampling pass generates 68 rows and selects the central 66 for the convolution halo. The final decoder convolutions emit GroupNorm partials in absolute 16 × 8 tile order. This preserves reduction order even when one heap crosses a strip boundary or recomputes the tail.
+
+The 512 MiB decoder places 8,192 blocks × 32 groups × 16 bytes of partials at [506, 510) MiB. A 16-row temporary uses [501, 505) MiB after the 34-row activation retires. Before rows 960–1023 overwrite the partials, the engine copies the first 952 output rows' statistics to the retired cache at [384, 388) MiB. The last 72 output rows append to the same sequence. Alias barriers cover both dispatch and blit stages. No additional placement heap is needed.
+
+Run [Reference heap parity](DEVELOPMENT.md#verify-reference-heap-parity) to check the raw outputs on target hardware. Studio's lossy strip cache has a separate quality standard.
 
 ---
 
@@ -129,7 +159,7 @@ See [`benchmarks/HISTORY.md`](../benchmarks/HISTORY.md) for full real-silicon re
 | **`kandinsky-sr2-studio`** *(iPhone 17 Pro 12 GB, Default)* | `3.91 GiB` (`4.20 GB`, clean mmap) | `512 MiB` (Strip) | **`670.7 MiB`** dirty (`5.34 GiB` free) | **`6.83 s`** / **`6.55 s`** (`8.24` / `8.59 TF`) | **`44.63 dB`** · `0.9975` (`0.563` ΔE₀₀) |
 | **`kandinsky-sr2-studio`** *(Mac M6 16 GB, Default)* | `3.91 GiB` (`4.20 GB`, clean mmap) | `768 MiB` (Full) | `5.1 GB` working set · **`935.6 MiB`** dirty RSS | **`2.49 s`** / **`2.48 s`** (`22.58` / `22.65 TF`) | **`44.26 dB`** · `0.9974` (`0.567` ΔE₀₀) |
 | **`kandinsky-sr2-studio`** *(Mac M6 16 GB, Strip)* | `3.91 GiB` (`4.20 GB`, clean mmap) | `512 MiB` (Strip) | **`934.2 MiB`** dirty RSS (`+19 ms` vs 768M) | **`2.51 s`** / **`2.51 s`** (`22.40 TF`) | **`44.18 dB`** · `0.9974` (`0.571` ΔE₀₀) |
-| **`kandinsky-sr2-reference`** *(Mac M6 16 GB, Optional)* | `7.57 GiB` (`8.13 GB`, clean mmap) | `768 MiB` (Full) | `9.0 GB` working set · **`887.9 MiB`** dirty RSS | **`3.73 s`** / **`3.72 s`** (`15.09 TF`) | **`48.53 dB`** · `0.9986` (`0.414` ΔE₀₀) |
+| **`kandinsky-sr2-reference`** *(Mac M6 16 GB, Offline QC)* | `7.57 GiB` (`8.13 GB`, clean mmap) | `768 MiB` (Full) | `9.0 GB` working set · **`887.9 MiB`** dirty RSS | **`3.73 s`** / **`3.72 s`** (`15.09 TF`) | **`48.53 dB`** · `0.9986` (`0.414` ΔE₀₀) |
 
 ---
 

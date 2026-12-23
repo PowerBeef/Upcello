@@ -1,0 +1,21 @@
+{
+  "id": "kandinsky-sr2-reference",
+  "tier": "kandinsky-sr2-reference",
+  "displayName": "Reference",
+  "filename": "kandinsky-sr2-reference.upcello",
+  "bytes": 8128036864,
+  "approximateBytes": 8128036864,
+  "sha256": "fd9c87a57433bde5f2b1a76348f3ac6f80732a2b7c9409e98f87be655eb5f67e",
+  "downloadURL": "https://huggingface.co/PowerBeef02/Upcello-Models/resolve/main/kandinsky-sr2-reference.upcello",
+  "activationHeapMiB": 768,
+  "mobileStripActivationHeapMiB": 768,
+  "quantization": "Pre-baked lossless BF16 (26 baked timesteps: x1, x2, x4); FP32 pre-baked tables; BF16 FLUX.1 VAE",
+  "verifiedAppleM6": {
+    "meanTileMs": 3729.27,
+    "bestTileMs": 3718.44,
+    "e2ePsnrDb": 48.53,
+    "e2eMsSsim": 0.99863,
+    "meanDeltaE2000": 0.414
+  },
+  "purpose": "Offline image quality verification only"
+}

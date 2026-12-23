@@ -85,6 +85,16 @@ struct M5iOSCheckpointAndPolicyTests {
         #expect(listed.first?.emittedRows == 4)
         #expect(listed.first?.pauseReason == "thermal_critical")
 
+        let encoded = try JSONEncoder().encode(manifest)
+        let legacyJSON = String(decoding: encoded, as: UTF8.self)
+            .replacingOccurrences(of: "kandinsky-sr2-studio", with: "kandinsky-sr2-reference")
+        let legacy = try JSONDecoder().decode(TileCheckpointManifest.self, from: Data(legacyJSON.utf8))
+        do {
+            _ = try store.loadResumeState(for: legacy)
+            Issue.record("A Reference checkpoint must never resume with Studio.")
+        } catch TileCheckpointError.unsupportedModel {
+            // The original job must still be intact after a rejected resume.
+        }
         let resume = try store.loadResumeState(for: try #require(listed.first))
         #expect(resume.completedTiles == 2)
         #expect(resume.emittedRows == 4)
@@ -285,19 +295,16 @@ struct M5iOSCheckpointAndPolicyTests {
 
     // MARK: - 4. Live Apple10+ Metal 4.1 Multi-Tile Bit-Exact Checkpoint Pause & Resume Proof
 
-    @Test("Live Metal 4.1 512 MiB strip-tiled multi-tile checkpoint pause -> disk reload -> resume is bit-exact (0.000000 diff)")
+    @Test("Live Metal 4.1 512 MiB strip-tiled multi-tile checkpoint pause -> disk reload -> resume is bit-exact (0.000000 diff)",
+          .enabled(if: ProcessInfo.processInfo.environment["UPCELLO_RUN_LIVE_CHECKPOINT_TEST"] == "1",
+                   "Run scripts/dev.sh live-test with Studio installed"))
     func liveMetal4MultiTileCheckpointResumeBitExact() async throws {
-        guard ProcessInfo.processInfo.environment["UPCELLO_RUN_LIVE_CHECKPOINT_TEST"] == "1" else {
-            return
-        }
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let studioURL = repoRoot.appendingPathComponent("Models/packed/kandinsky-sr2-studio.upcello")
-        guard FileManager.default.fileExists(atPath: studioURL.path) else {
-            return
-        }
+        try #require(FileManager.default.fileExists(atPath: studioURL.path), "Missing Studio in Models/packed")
 
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("upcello-m5-live-cp-\(UUID().uuidString)", isDirectory: true)

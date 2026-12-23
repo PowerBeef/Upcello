@@ -24,27 +24,10 @@ public enum UpscaleFactor: Int, Codable, Sendable, CaseIterable {
 
 public enum ComputeTier: String, Codable, Sendable, CaseIterable {
     case studio = "kandinsky-sr2-studio"
-    case reference = "kandinsky-sr2-reference"
 
-    public var displayName: String {
-        switch self {
-        case .studio: "Studio"
-        case .reference: "Reference"
-        }
-    }
-
-    public var downloadSizeGB: Double {
-        switch self {
-        case .studio: 4.20
-        case .reference: 8.13
-        }
-    }
-
-    public var activationHeapMiB: Int {
-        switch self {
-        case .studio, .reference: 768
-        }
-    }
+    public var displayName: String { "Studio" }
+    public var downloadSizeGB: Double { 4.20 }
+    public var activationHeapMiB: Int { 768 }
 }
 
 public struct CreativityLevel: RawRepresentable, Hashable, Codable, Sendable {

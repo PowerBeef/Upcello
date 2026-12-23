@@ -1,61 +1,43 @@
 #!/usr/bin/env bash
-# Reproducible Upcello Image Quality, Upstream Parity & Benchmark Verification Runner.
+# Local parity and image quality workflows. No automatic downloads.
 set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-cd "$PROJECT_DIR"
-
-PYTHON_BIN="tools/model-packer/.venv/bin/python"
+cd "$(dirname "$0")/.."
+PYTHON_BIN="$PWD/tools/model-packer/.venv/bin/python"
 if [[ ! -x "$PYTHON_BIN" ]]; then
-    PYTHON_BIN="$(command -v python3)"
+    echo "Missing packer environment. Run ./scripts/dev.sh bootstrap" >&2
+    exit 1
 fi
-
-CLI_BIN="${UPCELLO_CLI_BIN:-$PROJECT_DIR/build/DerivedData/Build/Products/Release/upcello}"
-require_cli() {
-    if [[ ! -x "$CLI_BIN" ]]; then
-        echo "Error: upcello CLI not found at $CLI_BIN. Build first with ./scripts/dev.sh build." >&2
-        exit 1
-    fi
-}
-
-MODE="${1:-oracle}"
+CLI_BIN="${UPCELLO_CLI_BIN:-$PWD/build/DerivedData/Build/Products/Release/upcello}"
+QC_BIN="$PWD/build/OfflineQC/Build/Products/Release/upcello-reference-qc"
+HARNESS=tools/quality-harness
+MODE="${1:-help}"
 shift || true
-
 case "$MODE" in
-    oracle)
-        require_cli
-        OUT_DIR="${1:-golden-dumps/quality-audit-1.0}"
-        "$PYTHON_BIN" tools/quality-harness/upcello_quality_eval.py audit-tiers \
-            --cli "$CLI_BIN" \
-            --models-dir Models/packed \
-            --tiers studio,reference \
-            --bicubic-f32 golden-dumps/golden_bicubic.f32 \
-            --bicubic-in golden-dumps/e2e_bicubic_in.png \
-            --golden-ref golden-dumps/e2e_pytorch_golden.png \
-            --out-dir "$OUT_DIR"
+    prepare) exec "$PYTHON_BIN" "$HARNESS/fixtures.py" "$@" ;;
+    fetch) exec "$PYTHON_BIN" "$HARNESS/fetch_models.py" "$@" ;;
+    compare|seams) exec "$PYTHON_BIN" "$HARNESS/upcello_quality_eval.py" "$MODE" "$@" ;;
+    reference) exec "$PYTHON_BIN" "$HARNESS/reference_qc.py" --cli "$QC_BIN" "$@" ;;
+    attention) exec "$PYTHON_BIN" "$HARNESS/attention_qc.py" --reference-cli "$QC_BIN" --cli "$CLI_BIN" "$@" ;;
+    sustained) exec "$PYTHON_BIN" "$HARNESS/sustained.py" --reference-cli "$QC_BIN" --cli "$CLI_BIN" "$@" ;;
+    oracle|photo)
+        [[ -x "$CLI_BIN" ]] || { echo "Missing $CLI_BIN. Run ./scripts/dev.sh cli" >&2; exit 1; }
+        args=(--reference-cli "$QC_BIN" --cli "$CLI_BIN" --models-dir "${UPCELLO_MODELS_DIR:-Models/packed}" --tiers "${UPCELLO_TIERS:-studio}")
+        if [[ "$MODE" == oracle ]]; then
+            [[ $# -le 1 ]] || { echo "Usage: $0 oracle [out-dir]" >&2; exit 2; }
+            out="${1:-golden-dumps/quality-oracle}"
+            "$PYTHON_BIN" "$HARNESS/fixtures.py" --out-dir "$out/inputs"
+            args+=(--bicubic-f32 "$out/inputs/golden_bicubic.f32" --bicubic-in "$out/inputs/golden_bicubic.f32" --golden-ref "$out/inputs/golden_tile_rgb.f32")
+        else
+            [[ $# -ge 1 && $# -le 4 ]] || { echo "Usage: $0 photo <image> [out-dir] [scale] [creativity]" >&2; exit 2; }
+            out="${2:-golden-dumps/quality-photo}"
+            args+=(--input-image "$1" --scale "${3:-4}" --creativity "${4:-4}")
+        fi
+        if [[ "${UPCELLO_STRIP_512:-0}" == 1 ]]; then args+=(--strip-512); fi
+        exec "$PYTHON_BIN" "$HARNESS/upcello_quality_eval.py" audit-tiers "${args[@]}" --out-dir "$out"
         ;;
-    photo)
-        require_cli
-        [[ $# -ge 1 ]] || { echo "Usage: $0 photo <image> [out-dir] [scale] [creativity]" >&2; exit 2; }
-        INPUT_IMG="$1"
-        OUT_DIR="${2:-golden-dumps/quality-photo-audit}"
-        SCALE="${3:-4}"
-        CREATIVITY="${4:-4}"
-        "$PYTHON_BIN" tools/quality-harness/upcello_quality_eval.py audit-tiers \
-            --cli "$CLI_BIN" \
-            --models-dir Models/packed \
-            --tiers studio,reference \
-            --input-image "$INPUT_IMG" \
-            --scale "$SCALE" \
-            --creativity "$CREATIVITY" \
-            --out-dir "$OUT_DIR"
+    help|-h|--help)
+        echo "Usage: $0 {prepare|fetch|oracle|photo|attention|reference|sustained|compare|seams} ..."
+        echo "Oracle, photo, attention, reference and sustained run model inference. See docs/DEVELOPMENT.md."
         ;;
-    compare)
-        "$PYTHON_BIN" tools/quality-harness/upcello_quality_eval.py compare "$@"
-        ;;
-    *)
-        echo "Usage: $0 [oracle [out-dir] | photo <image> [out-dir] [scale] [creativity] | compare ...]" >&2
-        exit 2
-        ;;
+    *) echo "Usage: $0 {prepare|fetch|oracle|photo|attention|reference|sustained|compare|seams} ..." >&2; exit 2 ;;
 esac

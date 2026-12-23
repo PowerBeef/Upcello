@@ -232,13 +232,13 @@ struct IOSRootView: View {
             } label: {
                 HStack(spacing: 10) {
                     Circle()
-                        .fill(store.isSelectedModelInstalled ? UpcelloTheme.Status.healthy : UpcelloTheme.Status.guarded)
+                        .fill(store.isStudioInstalled ? UpcelloTheme.Status.healthy : UpcelloTheme.Status.guarded)
                         .frame(width: 8, height: 8)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(ModelCatalog.entry(id: store.selectedTierID)?.displayName ?? "Model")
+                        Text(ModelCatalog.entry(id: store.studioID)?.displayName ?? "Model")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(UpcelloTheme.Text.primary)
-                        Text(store.isSelectedModelInstalled ? "On-Device Ready" : "Tap to Download")
+                        Text(store.isStudioInstalled ? "On-Device Ready" : "Tap to Download")
                             .font(.caption2)
                             .foregroundStyle(UpcelloTheme.Text.tertiary)
                     }

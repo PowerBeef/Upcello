@@ -15,7 +15,7 @@ Rather than wrapping a generic Python/PyTorch stack or carrying compatibility fa
 
 1. **In-Process Actor Runtime (Zero XPC, Zero Python):** One Swift 6 actor (`UpcelloInferenceEngine`) inside `Packages/UpcelloRuntime` powers `UpcelloMac`, `UpcelloiOS`, and the `upcello` CLI/MCP binary identically.
 2. **Pre-Baked, Page-Aligned `.upcello` (`UPCM` v1) Containers:** Offline pre-baking collapses 596M FP32 AdaLN modulation parameters across the model's 26 fixed timesteps (`×1`, `×2`, `×4`) into a `93.72 MB` FP32 table (**`-2.29 GB`** vs. unbaked AdaLN with **`0.000000` error**), prunes dead VAE `logvar` channels, pre-transposes Conv2d weights to `HWIO` for `MetalPerformancePrimitives`, and aligns every region and DiT block slab to `16 KiB` (`vm.pagesize`, `128 B` per tensor) for zero-copy `mmap` -> `MTLDevice.makeBuffer(bytesNoCopy:)`.
-3. **Unified Metal 4.1 Compute Pipeline (v1) + Gated Hybrid ANE VAE Research Track (v1.1):** All 56.28 TFLOPs/tile execute on Apple10 GPU Neural Accelerators in overflow-free SmoothQuant `W8A8` (`Studio`) or lossless `BF16` (`Reference`) inside a single aliased placement `MTLHeap` (`512 MiB` on 12 GB iOS/iPadOS via bit-exact `16 × 64`-row strip-tiling peaking at `496.0 MiB`, `768 MiB` on 16 GB+ macOS/iPadOS) and a `<= 128 MiB` row-streaming FP32 Hann ring buffer. Zero private `_ANEClient` APIs.
+3. **Unified Metal 4.1 Compute Pipeline (v1) + Gated Hybrid ANE VAE Research Track (v1.1):** All 56.28 TFLOPs/tile execute on Apple10 GPU Neural Accelerators using Studio with SmoothQuant `W8A8` projections inside a single aliased placement `MTLHeap` (`512 MiB` on 12 GB iOS/iPadOS via `16 × 64`-row strip-tiling peaking at `496.0 MiB`, `768 MiB` on 16 GB+ macOS/iPadOS) and a `<= 128 MiB` row-streaming FP32 Hann ring buffer. Zero private `_ANEClient` APIs.
 4. **Color-Neutral GPU Darkroom Viewport:** `MetalViewportView` (`MTKView` / `CAMetalLayer` in Display P3 on a strictly neutral `#0D0E12` surround with `GatedGlassModifier` suspending backdrop blur during GPU compute) renders real-time GPU Keys Bicubic (`a = -0.75`) / Nearest before-and-after Split-Curtain Wipe, 1:1 physical Retina pixel / 200% / 400% zoom, and live `Brand.gold` active tile progress brackets.
 
 ---
@@ -82,13 +82,13 @@ graph TD
 | `UpcelloShare` | `app-extension` | iOS 27.0+ | `com.patricedery.upcello.share` | Streaming `CGImageSource` metadata reader -> App Group `Inbox/` (`< 120 MB` cap) |
 | `UpcelloWidgets` | `app-extension` | iOS 27.0+ | `com.patricedery.upcello.widgets` | Home Screen / Lock Screen widgets & Dynamic Island Live Activity |
 | `UpcelloCLI` | `tool` | macOS 27.0+ | `com.patricedery.upcello.cli` | Signed notarized `.dmg` (`install.sh`); shares models, `MTL4Archive` PSO cache & `EngineHostLease` with Mac app |
-| `Packages/UpcelloRuntime` | Local SwiftPM | iOS + macOS | `UpcelloEngine` (`CUpcelloMetal4` + `UpcelloKernels`) | Custom Metal 4.1 / MSL 4.1 inference runtime + `UpcelloRuntimeTests` (5 GPU tests) |
+| `Packages/UpcelloRuntime` | Local SwiftPM | iOS + macOS | `UpcelloEngine` (`CUpcelloMetal4` + `UpcelloKernels`) | Custom Metal 4.1 / MSL 4.1 inference runtime + `UpcelloRuntimeTests` |
 | `UpcelloPolicies` | `framework.static` | iOS + macOS | `com.patricedery.upcello.policies` | Pure value-type policies & `TileGridPlanner` |
 | `UpcelloCore` | `framework.static` | iOS + macOS | `com.patricedery.upcello.core` | Imaging, HDR Gain Map, Parallel PNG, `ModelStore`, `UpcelloTileCheckpointStore`, SwiftData `UpcelloSchemaV1` |
 | `UpcelloUI` | `framework.static` | iOS + macOS | `com.patricedery.upcello.ui` | `-ello` design tokens, `GatedGlassModifier`, `AmbientBackdrop`, Display P3 Metal viewport |
 | `UpcelloDesktopCore` | `framework.static` | macOS | `com.patricedery.upcello.desktop-core` | Cross-process `EngineHostLease` (`flock`), Batch Queue, Watch Folder, MCP client config |
 | `UpcelloCLICore` | `framework.static` | macOS | `com.patricedery.upcello.cli-core` | Declarative `UpcelloCommandTree`, `UpcelloCLIRunner`, v1 JSON/NDJSON contract, stdio MCP server |
-| `UpcelloCoreTests` / `UpcelloMacUITests` / `UpcelloiOSTests` / `UpcelloiOSUITests` | `bundle.unit-test` / `bundle.ui-testing` | macOS + iOS | `com.patricedery.upcello.{core.tests,mac.uitests,ios.tests,ios.uitests}` | 40 macOS unit/integration tests, macOS XCUITests, physical iPhone hardware/4K soak suite, iOS XCUITests |
+| `UpcelloCoreTests` / `UpcelloMacUITests` / `UpcelloiOSTests` / `UpcelloiOSUITests` | `bundle.unit-test` / `bundle.ui-testing` | macOS + iOS | `com.patricedery.upcello.{core.tests,mac.uitests,ios.tests,ios.uitests}` | macOS unit/integration tests, macOS XCUITests, physical iPhone hardware/4K soak suite, iOS XCUITests |
 
 ---
 
@@ -101,12 +101,15 @@ graph TD
 
 ### Canonical Pre-Baked Model Catalog (`huggingface.co/PowerBeef02/Upcello-Models`)
 
-Reproducible offline packaging via `tools/model-packer/` turns a pinned upstream commit of `kandinskylab/Kandinsky-ImageSR-2.0` (`rev 7b97cf49816622f60b1b5282dab0e1d24b553171`) into 2 immutable, chunk-SHA-256-verified `.upcello` (`UPCM` v1) containers:
+Reproducible offline packaging via `tools/model-packer/` turns a pinned upstream commit of `kandinskylab/Kandinsky-ImageSR-2.0` (`rev 7b97cf49816622f60b1b5282dab0e1d24b553171`) into the production Studio container and a separate offline BF16 control. Only Studio appears in the product catalog.
 
-| Catalog ID | UI Name | Auto-Selected On | Download Size | Activation Heap | Metal Working Set / Dirty RAM | Verified Parity vs. PyTorch BF16 |
+| Catalog ID | UI Name | Supported Devices | Download Size | Activation Heap | Metal Working Set / Dirty RAM | Verified Parity vs. PyTorch BF16 |
 |---|---|---|---:|---:|---:|---|
-| `kandinsky-sr2-studio` | **Studio** *(Default)* | All supported Macs (`16 GB+`), iPhones (`12 GB`) & iPads (`12 GB+`) | **`4.20 GB`** (`3.91 GiB`) | `512 MiB` (12 GB iOS) / `768 MiB` (16 GB+) | **`4.68 GiB`** Metal (`0.83 GiB` RSS Mac / **`613.7 MiB`** dirty iOS) | `43.90 - 43.98 dB PSNR` / `0.9973 MS-SSIM` (`0.57` ΔE₀₀) |
-| `kandinsky-sr2-reference` | **Reference** *(Optional)* | Optional Pro Mac / 16 GB+ iPad (`>= 24 GB` rec.) | **`8.13 GB`** (`7.57 GiB`) | `768 MiB` | **`8.34 GiB`** Metal (`0.82 GiB` RSS Mac) | `48.15 dB PSNR` / `0.9986 MS-SSIM` (`0.42` ΔE₀₀, BF16) |
+| `kandinsky-sr2-studio` | **Studio** | All supported Macs (`16 GB+`), iPhones (`12 GB`) & iPads (`12 GB+`) | **`4.20 GB`** (`3.91 GiB`) | `512 MiB` (12 GB iOS) / `768 MiB` (16 GB+) | **`4.68 GiB`** Metal (`0.83 GiB` RSS Mac / **`613.7 MiB`** dirty iOS) | `43.90 - 43.98 dB PSNR` / `0.9973 MS-SSIM` (`0.57` ΔE₀₀) |
+
+The Mac and mobile apps, CLI and MCP all use Studio. The native loader checks the UPCM header, catalog identity, 50 blocks, 26 timesteps and every transformer projection before use, including files passed by path. Saved model preferences no longer select an engine. Old history stays readable, and a Reference checkpoint cannot be resumed with different weights.
+
+The [offline QC build](DEVELOPMENT.md#verify-reference-heap-parity) accepts only Reference. Its BF16 transformer kernels live outside the production shader resources. The two executables share the image pipeline and use separate compiled shader libraries.
 
 ---
 

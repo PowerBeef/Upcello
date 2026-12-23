@@ -161,7 +161,7 @@ struct IOSStudioCanvasView: View {
                         .frame(maxWidth: 340)
                 }
 
-                if !store.hasAnyInstalledModel {
+                if !store.isStudioInstalled {
                     Button {
                         store.showOnboardingSheet = true
                     } label: {

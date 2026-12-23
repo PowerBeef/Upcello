@@ -45,6 +45,9 @@ typedef struct {
 
 UpcelloHardwareProbeResult upcello_probe_hardware(void);
 
+/// Shared by pipeline selection, tensor bindings, the archive key and benchmark receipts.
+bool upcello_dit_uses_int8_qk(uint32_t tierId, bool supportsApple11);
+
 UpcelloMetal4SmokeReport upcello_run_metal4_smoke(
     const char *mslSourceUTF8,
     bool runBenchmarks

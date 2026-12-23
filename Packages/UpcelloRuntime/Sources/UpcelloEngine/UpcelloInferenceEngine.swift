@@ -417,6 +417,7 @@ public actor UpcelloInferenceEngine {
         hasher.update(data: Data((hw.supportsApple11 ? "1" : "0").utf8))
         hasher.update(data: Data("|tier=".utf8))
         hasher.update(data: Data(String(tierID).utf8))
+        hasher.update(data: Data("|qk=\(hw.ditQKPrecision(tierID: tierID))".utf8))
         hasher.update(data: Data("|strip512=".utf8))
         hasher.update(data: Data((initialStrip512 ? "1" : "0").utf8))
         hasher.update(data: Data("|".utf8))

@@ -817,7 +817,6 @@ DEFINE_VAE_CONV3X3(vae_conv3x3_s1_512x512,   512,  512,  1)
 DEFINE_VAE_CONV3X3(vae_conv3x3_s1_512x34,    512,  34,   1)
 DEFINE_VAE_CONV3X3(vae_conv3x3_s1_1024x1024, 1024, 1024, 1)
 
-DEFINE_VAE_CONV3X3(vae_conv3x3_s1_1024x68,   1024, 68,   1)
 DEFINE_VAE_CONV3X3(vae_conv3x3_s1_1024x66,   1024, 66,   1)
 DEFINE_VAE_CONV3X3(vae_conv3x3_s1_1024x34,   1024, 34,   1)
 DEFINE_VAE_CONV3X3(vae_conv3x3_s1_1024x18,   1024, 18,   1)
@@ -1136,37 +1135,7 @@ kernel void vae_linear_bf16(
 }
 
 // ----------------------------------------------------------------------------
-// V8: Nearest 2x Upsample (Full Tensor OR Arbitrary Strip for 512 MiB Heap!)
-//     & Strip Row-Copy Helper (with 1-2 saved boundary rows for in-place strips!)
-// ----------------------------------------------------------------------------
-struct VaeUpsampleParams {
-    uint32_t srcW;
-    uint32_t srcH;
-    uint32_t C;
-    int32_t  dstYStart; // Signed global Y start in virtual 2*srcH output space (out-of-range rows emit 0.0!)
-    uint32_t dstRows;   // Number of rows to emit into dst_nhwc[0..dstRows)
-    uint32_t reserved;
-};
-
-kernel void vae_upsample_nearest_2x(
-    device const bfloat*       src_nhwc [[buffer(0)]], // [srcH, srcW, C]
-    device bfloat*             dst_nhwc [[buffer(1)]], // [dstRows, 2*srcW, C]
-    constant VaeUpsampleParams& P       [[buffer(2)]],
-    uint3 gid [[thread_position_in_grid]])             // (c, dstX, localY)
-{
-    const uint dstW = P.srcW * 2u;
-    if (gid.x >= P.C || gid.y >= dstW || gid.z >= P.dstRows) return;
-    const int32_t gy = P.dstYStart + int32_t(gid.z);
-    const uint dstIdx = (gid.z * dstW + gid.y) * P.C + gid.x;
-    if (gy < 0 || gy >= int32_t(P.srcH * 2u)) {
-        dst_nhwc[dstIdx] = bfloat(0.0f);
-        return;
-    }
-    const uint sy = uint(gy) >> 1;
-    const uint sx = gid.y >> 1;
-    dst_nhwc[dstIdx] = src_nhwc[(sy * P.srcW + sx) * P.C + gid.x];
-}
-
+// V8: Gather halo rows before overwriting a Reference strip in place.
 struct VaeStripGatherParams {
     uint32_t W;
     uint32_t totalH;

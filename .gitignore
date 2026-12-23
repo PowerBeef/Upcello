@@ -28,6 +28,10 @@ xcuserdata/
 *.mlpackage
 *.metallib
 *.metalarchive
+*.xcresult/
+*.trace/
+*.gputrace/
+*.memgraph
 Models/
 golden-dumps/
 
@@ -36,6 +40,7 @@ golden-dumps/
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
 *.egg-info/
 
 # Misc & local tooling

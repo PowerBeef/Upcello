@@ -125,6 +125,7 @@ xattr -cr "$APP_OUT"
 # Static hygiene check: verify zero forbidden private APIs or debug env hooks in release binaries
 echo "==> Running release binary hygiene check (Guideline 2.5.1 / 2.5.2 / 2.5.19)..."
 for bin in "$APP_OUT/Contents/MacOS/Upcello" "$APP_OUT/Contents/Helpers/upcello"; do
+    bash scripts/check_studio_build.sh "$bin" "$APP_OUT/Contents/Resources/default.metallib"
     if nm -u "$bin" 2>/dev/null | grep -E "_ANEClient|_dlopen" >/dev/null; then
         echo "ERROR: Forbidden private/dynamic symbol found in $bin" >&2
         exit 1
@@ -314,13 +315,18 @@ Quick Install:
 
 Essential Commands:
   upcello doctor                              # Verify Apple10+ Metal 4.1 hardware & lease health
-  upcello models list                         # Inspect Studio / Reference tiers
-  upcello models install studio               # Download & SHA-256 verify Studio tier (4.20 GB)
+  upcello models list                         # Inspect the local Studio installation
+  upcello models install studio               # Download & SHA-256 verify Studio (4.20 GB)
   upcello upscale photo.png -o photo_4x.png   # 4x super-resolution (supports --scale 1|2|4)
   upcello bench --model studio --profile      # Hardware MTL4CounterHeap kernel benchmark
   upcello mcp --allow-dir ~/Pictures          # Start sandboxed stdio MCP server for AI agents
 
-Claude Desktop / Cursor / Antigravity MCP Config:
+Codex project MCP config (.codex/config.toml, use a dedicated image folder):
+  [mcp_servers.upcello]
+  command = "/usr/local/bin/upcello"
+  args = ["mcp", "--allow-dir", "/Users/<you>/Pictures/Upcello"]
+
+JSON MCP clients (Claude Desktop / Cursor / Antigravity):
   {
     "mcpServers": {
       "upcello": {

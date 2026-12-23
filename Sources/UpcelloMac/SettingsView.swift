@@ -148,13 +148,11 @@ struct SettingsView: View {
                     ? "Verifying \(name) SHA-256 (\(pct)%)"
                     : "Downloading \(name) · \(pct)% (\(Self.formatSpeed(prog.bytesPerSecond)))"
             }
-            let installed = store.installedModelCount
-            if installed == 0 {
+            if !store.hasReadyModel {
                 return "No model installed yet · Download Studio (4.20 GB) to start upscaling"
             }
-            let activeName = ModelCatalog.entry(id: store.selectedTierID)?.displayName ?? "Studio"
             let used = store.storageSummary.map { Self.formatBytes($0.installedBytes) } ?? ""
-            return "\(activeName) active · \(installed) of \(ModelCatalog.entries.count) installed" + (used.isEmpty ? "" : " · \(used)")
+            return "Studio ready" + (used.isEmpty ? "" : " · \(used)")
 
         case .exportColor:
             let color = store.useSRGBReference ? "Strict sRGB Reference" : "Wide Gamut Preserve"
@@ -366,7 +364,7 @@ struct SettingsView: View {
             HStack(alignment: .center, spacing: 14) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text("\(store.installedModelCount) of \(ModelCatalog.entries.count) models installed")
+                        Text(store.hasReadyModel ? "Studio ready" : "Download Studio")
                             .upcelloType(.rowTitle)
                             .foregroundStyle(UpcelloTheme.Text.primary)
                         if installedBytes > 0 {
@@ -387,7 +385,7 @@ struct SettingsView: View {
 
                 if !store.hasReadyModel && store.downloadingTierID == nil {
                     Button("Download Studio") {
-                        store.downloadModel(id: store.recommendedTierID)
+                        store.downloadModel(id: store.studioID)
                     }
                     .buttonStyle(UpcelloSettingsActionButtonStyle(tint: UpcelloTheme.Brand.prism, prominence: .primary))
                     .accessibilityIdentifier("settings_downloadRecommendedButton")
@@ -407,10 +405,7 @@ struct SettingsView: View {
     }
 
     private func modelCatalogRow(entry: ModelCatalogEntry, status: InstalledModelStatus?) -> some View {
-        let isSelected = (store.selectedTierID == entry.id)
-        let isRecommended = (entry.id == store.recommendedTierID)
         let isDownloadingThis = (store.downloadingTierID == entry.id)
-        let isQueued = store.downloadQueue.contains(entry.id)
         let isVerifyingThis = (store.verifyingTierID == entry.id)
         let isHighlighted = (store.highlightedTierID == entry.id)
 
@@ -430,24 +425,11 @@ struct SettingsView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
-                // Radio Selection Toggle
-                Button {
-                    guard isInstalled else { return }
-                    store.selectedTierID = entry.id
-                } label: {
-                    Image(systemName: (isSelected && isInstalled) ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(
-                            (isSelected && isInstalled)
-                                ? UpcelloTheme.Brand.prism
-                                : UpcelloTheme.Text.tertiary.opacity(isInstalled ? 0.9 : 0.35)
-                        )
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
-                .disabled(!isInstalled || store.isAnyGPUWorkActive)
-                .accessibilityIdentifier("settings_modelSelect_\(entry.id)")
-                .help(isInstalled ? "Use \(entry.displayName) for upscaling" : "Download \(entry.displayName) first to select it")
+                Image(systemName: isInstalled ? "checkmark.circle.fill" : "arrow.down.circle")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(isInstalled ? UpcelloTheme.Brand.prism : UpcelloTheme.Text.tertiary)
+                    .frame(width: 24, height: 24)
+                    .accessibilityHidden(true)
 
                 // 2-Line Structured Model Details
                 VStack(alignment: .leading, spacing: 3) {
@@ -455,15 +437,6 @@ struct SettingsView: View {
                         Text(entry.displayName)
                             .upcelloType(.rowTitle)
                             .foregroundStyle(UpcelloTheme.Text.primary)
-
-                        if isRecommended {
-                            Text("Recommended")
-                                .upcelloType(.badge)
-                                .foregroundStyle(UpcelloTheme.Brand.prism)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(UpcelloTheme.Brand.prism.opacity(0.14), in: Capsule(style: .continuous))
-                        }
 
                         if isInstalled {
                             Text(isManagedInstalled ? "Installed" : "Workspace")
@@ -475,7 +448,7 @@ struct SettingsView: View {
                         }
                     }
 
-                    Text("\(Self.formatBytes(entry.approximateBytes)) · \(entry.activationHeapMiB) MiB heap · \(Self.tierMeasuredCaption(entry.id))")
+                    Text("\(Self.formatBytes(entry.approximateBytes)) · \(entry.activationHeapMiB) MiB heap · SmoothQuant W8A8")
                         .upcelloType(.rowMeta)
                         .foregroundStyle(UpcelloTheme.Text.secondary)
                         .monospacedDigit()
@@ -489,7 +462,6 @@ struct SettingsView: View {
                     isInstalled: isInstalled,
                     isManagedInstalled: isManagedInstalled,
                     isDownloadingThis: isDownloadingThis,
-                    isQueued: isQueued,
                     isVerifyingThis: isVerifyingThis,
                     partialPair: partialPair
                 )
@@ -575,7 +547,6 @@ struct SettingsView: View {
         isInstalled: Bool,
         isManagedInstalled: Bool,
         isDownloadingThis: Bool,
-        isQueued: Bool,
         isVerifyingThis: Bool,
         partialPair: (UInt64, UInt64)?
     ) -> some View {
@@ -585,18 +556,8 @@ struct SettingsView: View {
             }
             .buttonStyle(UpcelloSettingsActionButtonStyle(tint: UpcelloTheme.Status.guarded, prominence: .secondary, width: 92))
             .accessibilityIdentifier("settings_modelPause_\(entry.id)")
-        } else if isQueued {
-            Button("Queued ×") {
-                store.cancelQueuedDownload(id: entry.id)
-            }
-            .buttonStyle(UpcelloSettingsActionButtonStyle(tint: UpcelloTheme.Brand.silver, prominence: .secondary, width: 92))
         } else if isInstalled {
             Menu {
-                if store.selectedTierID != entry.id {
-                    Button("Set Active Tier") {
-                        store.selectedTierID = entry.id
-                    }
-                }
                 if isManagedInstalled {
                     Button("Verify SHA-256") {
                         Task { await store.verifyModel(id: entry.id) }
@@ -998,17 +959,6 @@ struct SettingsView: View {
         .padding(.vertical, 10)
         .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 0.75))
-    }
-
-    private static func tierMeasuredCaption(_ id: String) -> String {
-        switch id {
-        case ComputeTier.studio.rawValue:
-            "44.3 dB PSNR · SmoothQuant W8A8"
-        case ComputeTier.reference.rawValue:
-            "48.5 dB PSNR · Lossless Pre-Baked BF16"
-        default:
-            "Metal 4.1 UPCM v1"
-        }
     }
 
     private static func formatBytes(_ bytes: UInt64) -> String {

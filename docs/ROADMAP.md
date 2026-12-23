@@ -1,5 +1,7 @@
 # Upcello Engineering Roadmap (`M0 -> M7`)
 
+Studio is the sole production model across all supported devices. Reference remains available for offline QC. The completed milestones below preserve the history of earlier builds.
+
 Each milestone ends in a deterministic, real-silicon verification gate. No milestone merges unverified performance claims or simulator-only approximations.
 
 ---
@@ -46,7 +48,7 @@ Each milestone ends in a deterministic, real-silicon verification gate. No miles
 
 ## M5 - iOS / iPadOS 27 Pocket Studio & Physical Device Hardening *(Verified Live on Physical iPhone 17 Pro)*
 - [x] Build `UpcelloiOS` (`Apple10` + 12 GB `DeviceProfile` floor -> `UnsupportedDeviceView` below floor; canvas-first + concentric slide-over drawer on iPhone; adaptive `NavigationSplitView` + Apple Pencil hover reticle + hardware keyboard shortcuts on M5+ iPad Pro)
-- [x] Build single-screen transparent model onboarding (`4.2.3(ii)` exact `4.20 GB / 8.13 GB` disclosure + `512 MiB` strip heap badge on 12 GB devices + cellular/Low Data consent), `IOSBottomEdgeExportSheet` (`ShareLink` / Save to Photos `.addOnly` / Save to Files `.fileExporter`), Taptic Engine `IOSHaptics`, and `AppIntents` / Shortcuts (`UpscaleImageIntent`, `CheckUpcelloStatusIntent`)
+- [x] Build single-screen transparent model onboarding (`4.2.3(ii)` exact `4.20 GB` Studio disclosure + `512 MiB` strip heap badge on 12 GB devices + cellular/Low Data consent), `IOSBottomEdgeExportSheet` (`ShareLink` / Save to Photos `.addOnly` / Save to Files `.fileExporter`), Taptic Engine `IOSHaptics`, and `AppIntents` / Shortcuts (`UpscaleImageIntent`, `CheckUpcelloStatusIntent`)
 - [x] Build `UpcelloShare` (`CGImageSource` streaming under 120 MB cap into App Group `Inbox/`), `UpcelloWidgets` (Status Widget + Dynamic Island / Lock Screen Live Activity), and `IOSBackgroundUpscaleCoordinator` (`BGContinuedProcessingTaskRequest`, `requiredResources = .gpu`, `strategy = .queue`, `try await BGTaskScheduler.shared.submitTaskRequest`, per-tile `task.progress` + `updateTitle`)
 - [x] Implement bit-exact per-tile disk checkpointing (`upcello_engine_upscale_rgb_image_resumable`, shared-memory Hann ring snapshot/restore, `Guideline 2.23` backup-excluded `UpcelloTileCheckpointStore`) + live `ThermalPolicy` `.serious` pacing (140 ms cooldown) & `.critical` auto-pause/resume
 - **Exit Gate (Verified on Physical iPhone 17 Pro, A19 Pro 12 GB, iOS 27.2.1):**
@@ -62,7 +64,21 @@ Each milestone ends in a deterministic, real-silicon verification gate. No miles
 - [x] Ship public **Upcello `v1.1.0` (build `110`) for macOS & CLI** on GitHub Releases ([`v1.1.0`](https://github.com/PowerBeef/Upcello/releases/tag/v1.1.0)): Developer ID signed, Apple-notarized, stapled, and Gatekeeper-accepted `Upcello-1.1.0-macos27.dmg` (`4.3 MB`) and `Upcello-1.1.0-macos27-cli.dmg` (`1.3 MB`) plus `Upcello-1.1.0-realtime-demo.mp4` and `SHA256SUMS.txt`; personal `v1.1.0` iOS build installed directly on physical iPhone 17 Pro
 - **Exit Gate (Passed):** `v1.1.0` macOS & CLI DMGs notarized (`7368dc87-7543-42de-8840-93be53fc3293` / `d15b9511-b240-4c83-8a3a-30f8b9af66ab`), stapled, Gatekeeper-accepted, and published; live mounted CLI, bundled helper, precompiled `.metallib` smoke, and MCP stdio checks passed; `9cc0ff7` README SVG alignment verified and pushed.
 
-## M7 - iOS Distribution & Post-`v1.1.0` Research Track *(Active)*
+## M7 - Studio engine and distribution
+
+### Complete in the development tree
+
+- [x] Move the developer workflow to Codex with project-local build settings, serial inference checks and reproducible image comparisons. See [workflow review](WORKFLOW_REVIEW.md).
+- [x] Validate [FP16 Studio attention](../benchmarks/STUDIO_FP16_M6.md), [Reference cross-heap equality](../benchmarks/REFERENCE_HEAP_M6.md) and [M6 projection scheduling](../benchmarks/M6_DIT_KERNELS.md).
+- [x] Measure [memory pressure](../benchmarks/M6_MEMORY_PRESSURE.md) and consolidate production on Studio. Keep Reference in a separate offline macOS build. [Studio migration results](../benchmarks/STUDIO_ONLY_M6.md) cover both heaps, 32 exact tensor comparisons and two 100-tile export runs.
+
+### Active engineering work
+
+- [ ] Optimize Studio W8A8 projections and activation quantization on M6. Compare both heaps, isolate the feed-forward input and output work, verify unchanged raw pixels and check sustained throughput before adopting a schedule.
+- [ ] Qualify the Studio-only build on an Apple10 Mac and physical iPhone and iPad. Repeat memory, thermal, checkpoint and export checks on device. Verify the migration from an older Reference install.
+- [ ] Validate compact Mac settings layouts at their actual sizes. The previous UI test captured 1200 × 690 in all three attempts.
+
+### iOS Distribution & Post-`v1.1.0` Research Track *(Active)*
 - [ ] Ship `UpcelloiOS 1.1.0` (build `110`) through TestFlight & App Store once Apple Beta App Review resolves `v1.0.1` (`./scripts/release_ios.sh` + `verify_ios_release_artifacts.py` + `audit_ios_release_bundle.py`, `0` blocking findings)
 - [ ] *(Post-Launch Research)* Offline FP16 range-calibration research for FLUX.1 VAE; if torture suite passes `PSNR >= 48 dB`, ship optional `UpcelloANEBridge` (public Core ML + zero-copy `IOSurface` `outputBackings`) overlapping ANE VAE behind Metal 4.1 DiT on M5 Base/Pro Macs
-- [ ] *(Future Architecture Watch)* Track upstream `Kandinsky-ImageSR` / `KVAE-2D-3.0` (32-channel latent VAE) releases for a potential `UPCM` v2 next-generation model tier if compatible super-resolution weights are published
+- [ ] *(Future Architecture Watch)* Track upstream `Kandinsky-ImageSR` / `KVAE-2D-3.0` (32-channel latent VAE) releases for future offline evaluation of a potential Studio successor if compatible super-resolution weights are published

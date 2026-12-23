@@ -70,13 +70,13 @@ struct IOSModelOnboardingView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .tracking(0.9)
                         .foregroundStyle(UpcelloTheme.Brand.prism)
-                    Text("Choose Your Model Tier")
+                    Text("Download Studio")
                         .font(.system(.title2, design: .rounded, weight: .semibold))
                         .foregroundStyle(UpcelloTheme.Text.primary)
                 }
             }
 
-            Text("Upcello runs Kandinsky-ImageSR-2.0 locally on your \(store.formattedDeviceGPUName). Download one model tier once over Wi-Fi to upscale photos offline forever.")
+            Text("Upcello runs Kandinsky-ImageSR-2.0 locally on your \(store.formattedDeviceGPUName). Download Studio once over Wi-Fi to upscale photos offline.")
                 .font(.subheadline)
                 .foregroundStyle(UpcelloTheme.Text.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -134,21 +134,15 @@ struct IOSModelOnboardingView: View {
         VStack(spacing: 12) {
             ForEach(ModelCatalog.entries) { entry in
                 let status = store.modelStatuses.first { $0.id == entry.id }
-                let isRecommended = (entry.id == store.recommendedTierID)
-                tierCard(entry: entry, status: status, isRecommended: isRecommended)
+                tierCard(entry: entry, status: status)
             }
         }
     }
 
-    private func tierCard(entry: ModelCatalogEntry, status: InstalledModelStatus?, isRecommended: Bool) -> some View {
+    private func tierCard(entry: ModelCatalogEntry, status: InstalledModelStatus?) -> some View {
         let isDownloading = (store.downloadingTierID == entry.id)
         let exactSizeStr = ByteCountFormatter.string(fromByteCount: Int64(entry.approximateBytes), countStyle: .file)
-        let accent: Color = {
-            switch entry.tier {
-            case .studio: UpcelloTheme.Brand.prism
-            case .reference: UpcelloTheme.Brand.lavender
-            }
-        }()
+        let accent = UpcelloTheme.Brand.prism
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
@@ -157,15 +151,6 @@ struct IOSModelOnboardingView: View {
                         Text(entry.displayName)
                             .font(.headline.weight(.semibold))
                             .foregroundStyle(UpcelloTheme.Text.primary)
-
-                        if isRecommended {
-                            Text("Recommended")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(UpcelloTheme.Brand.prism)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(UpcelloTheme.Brand.prism.opacity(0.16), in: Capsule(style: .continuous))
-                        }
                     }
 
                     Text("\(exactSizeStr) download · \(entry.effectiveActivationHeapMiB(prefersStrip512MiB: store.shouldUseStrip512MiB)) MiB GPU heap")
@@ -182,7 +167,7 @@ struct IOSModelOnboardingView: View {
                 }
             }
 
-            Text(tierDescription(for: entry.tier))
+            Text(entry.summary)
                 .font(.caption)
                 .foregroundStyle(UpcelloTheme.Text.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -214,7 +199,6 @@ struct IOSModelOnboardingView: View {
                 }
             } else if case .installed = status?.state {
                 Button {
-                    store.selectedTierID = entry.id
                     store.dismissOnboarding()
                 } label: {
                     Text("Use \(entry.displayName)")
@@ -236,7 +220,7 @@ struct IOSModelOnboardingView: View {
                         .frame(maxWidth: .infinity)
                         .frame(minHeight: 44)
                 }
-                .buttonStyle(LitButtonStyle(accent: accent, prominence: isRecommended ? .primary : .subtle))
+                .buttonStyle(LitButtonStyle(accent: accent, prominence: .primary))
                 .disabled(store.downloadingTierID != nil)
             }
         }
@@ -244,7 +228,7 @@ struct IOSModelOnboardingView: View {
         .background(UpcelloTheme.Surface.stage, in: RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: UpcelloTheme.Radius.card, style: .continuous)
-                .strokeBorder(isRecommended ? accent.opacity(0.45) : UpcelloTheme.Surface.hairline, lineWidth: isRecommended ? 1.1 : 0.8)
+                .strokeBorder(accent.opacity(0.45), lineWidth: 1.1)
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ios_onboarding_card_\(entry.id)")
@@ -258,15 +242,6 @@ struct IOSModelOnboardingView: View {
                     .font(.caption)
                     .foregroundStyle(UpcelloTheme.Text.tertiary)
             }
-        }
-    }
-
-    private func tierDescription(for tier: ComputeTier) -> String {
-        switch tier {
-        case .studio:
-            "Full 50-block SmoothQuant W8A8 matching upstream PyTorch BF16 below human perceptual JND (44.6 dB PSNR, 0.56 ΔE₀₀). Runs within a 512 MiB strip heap on 12 GB iPhone and iPad."
-        case .reference:
-            "Unquantized pre-baked BF16 weights for archival reference fidelity. Best reserved for 16 GB+ iPads with ample free storage."
         }
     }
 

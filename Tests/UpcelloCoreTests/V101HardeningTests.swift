@@ -963,7 +963,7 @@ struct Phase2DRuntimeIOAndPipelineTests {
         #expect(unloadCount.withLock { $0 } == 2)
     }
 
-    @Test("R5: Direct GPU streaming PNG routing, pre-validation, and parity vs non-streaming export")
+    @Test("R5: Direct GPU streaming PNG routing, pre-validation, and unloaded-engine error")
     func directGPUStreamingPNGRoutingAndParity() async throws {
         // 1. Verify exact routing across formats, bit depths, alpha, color conversion, and checkpoints
         #expect(UpcelloImagePipeline.directStreamingPNGPixelFormat(
@@ -1015,9 +1015,12 @@ struct Phase2DRuntimeIOAndPipelineTests {
             threwNotLoaded = true
         }
         #expect(threwNotLoaded)
+    }
 
-        // 3. Optional live Metal 4.1 streaming PNG export parity vs non-streaming encode
-        //    (runs automatically whenever Studio UPCM is present in repo Models/ or ModelStore).
+    @Test("R5: Live Studio streaming PNG parity vs non-streaming export",
+          .enabled(if: ProcessInfo.processInfo.environment["UPCELLO_RUN_LIVE_STREAM_TEST"] == "1",
+                   "Run scripts/dev.sh live-test with Studio installed"))
+    func liveStudioStreamingPNGParity() async throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -1029,10 +1032,8 @@ struct Phase2DRuntimeIOAndPipelineTests {
         } else {
             resolvedStudioURL = try? await ModelStore.shared.resolveModelURL(specifier: "studio")
         }
-        guard let modelURL = resolvedStudioURL,
-              FileManager.default.fileExists(atPath: modelURL.path) else {
-            return
-        }
+        let modelURL = try #require(resolvedStudioURL, "Live parity requires Studio")
+        try #require(FileManager.default.fileExists(atPath: modelURL.path))
 
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("upcello-r5-stream-parity-\(UUID().uuidString)", isDirectory: true)

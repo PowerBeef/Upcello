@@ -3,7 +3,7 @@
 #   1. Builds & signs UpcelloiOS + UpcelloiOSTests + UpcelloiOSUITests
 #   2. Stages Studio UPCM weights (4.20 GB) + oracle & real-photo inputs onto the connected device
 #   3. Runs hosted hardware smoke, 3x Studio 512 MiB strip oracle benchmark + 25-bucket MTL4CounterHeap telemetry,
-#      multi-tile GPS/IPTC hygiene + bit-exact checkpoint resume, and 4K 25-tile soak
+#      multi-tile GPS stripping + bit-exact checkpoint resume, and 4K 25-tile soak
 #   4. Runs full automated XCUITest suite (Onboarding, Drawer, Settings Self-Check,
 #      Share Inbox handoff -> Preview -> 4x Upscale -> Export Sheet -> History -> Telemetry)
 #   5. Pulls device outputs & XCUITest screenshots and runs full PyTorch/NumPy image quality analysis
@@ -17,14 +17,17 @@ TEAM_ID="${UPCELLO_DEVELOPMENT_TEAM:-FK2D8X36G2}"
 DEVICE_UDID="${UPCELLO_IOS_DEVICE_UDID:-}"
 OUT_DIR="${UPCELLO_IOS_AUDIT_DIR:-$PROJECT_DIR/golden-dumps/ios-device-audit}"
 BUNDLE_ID="com.patricedery.upcello"
-APP_GROUP_ID="group.com.patricedery.upcello"
+MODELS_DIR="${UPCELLO_MODELS_DIR:-$PROJECT_DIR/Models/packed}"
+STUDIO_MODEL="$MODELS_DIR/kandinsky-sr2-studio.upcello"
+CLI_BIN="${UPCELLO_CLI_BIN:-$PROJECT_DIR/build/DerivedData/Build/Products/Release/upcello}"
 DERIVED_DATA="$PROJECT_DIR/build/DerivedData-iOSDevice"
 SKIP_4K_SOAK="${UPCELLO_SKIP_4K_SOAK:-0}"
 UI_ONLY="${UPCELLO_UI_ONLY:-0}"
 
 PYTHON_BIN="$PROJECT_DIR/tools/model-packer/.venv/bin/python"
 if [[ ! -x "$PYTHON_BIN" ]]; then
-    PYTHON_BIN="$(command -v python3)"
+    echo "Missing packer environment. Run ./scripts/dev.sh bootstrap" >&2
+    exit 1
 fi
 
 # Run xcodebuild detached from any controlling TTY so crash/failure diagnostics never hang on a sudo spindump Password prompt.
@@ -52,56 +55,15 @@ if [[ -z "$DEVICE_UDID" ]]; then
 fi
 
 echo "==> Target physical device UDID: $DEVICE_UDID (Team: $TEAM_ID)"
-mkdir -p "$OUT_DIR" "$OUT_DIR/device-outputs" "$OUT_DIR/screenshots" "$OUT_DIR/mac-reference" "$OUT_DIR/staged-inputs"
-
-# 1. Regenerate project & prepare deterministic photographic test inputs (with GPS EXIF for privacy verification)
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(mktemp -d "$OUT_DIR/run.XXXXXX")"
+echo "==> Verification run: $OUT_DIR"
+mkdir -p "$OUT_DIR/screenshots" "$OUT_DIR/mac-reference" "$OUT_DIR/staged-inputs"
 ./scripts/regenerate_project.sh >/dev/null
-
-echo "==> Preparing real photographic test fixtures (Display P3 + GPS EXIF)..."
-"$PYTHON_BIN" - "$OUT_DIR/staged-inputs" <<'PY'
-import os
-import sys
-from pathlib import Path
-from PIL import Image, ImageCms
-
-out_dir = Path(sys.argv[1])
-candidates = [
-    Path("docs/images/sample-wildlife-4x.png"),
-    Path("golden-dumps/e2e_bicubic_in.png"),
-]
-src_path = next((p for p in candidates if p.exists()), None)
-if src_path is None:
-    raise SystemExit("No source photo found for iOS device verification")
-
-img = Image.open(src_path).convert("RGB")
-p3_icc = None
-p3_path = Path("/System/Library/ColorSync/Profiles/Display P3.icc")
-if p3_path.exists():
-    p3_icc = p3_path.read_bytes()
-
-# Build EXIF with synthetic GPS coordinates so test03 verifies Strip GPS on iPhone PNG & HEIC exports
-exif = img.getexif()
-# GPSInfo IFD (tag 34853)
-exif[0x010F] = "Upcello Test Camera"
-exif[0x0110] = "iPhone 17 Pro Verification"
-gps_ifd = exif.get_ifd(0x8825)
-gps_ifd[1] = "N"
-gps_ifd[2] = (45.0, 30.0, 6.0)
-gps_ifd[3] = "W"
-gps_ifd[4] = (73.0, 34.0, 1.0)
-
-# 384x256 -> 1536x1024 (2 tiles at x4)
-small = img.resize((384, 256), Image.Resampling.LANCZOS)
-save_kw = {"exif": exif.tobytes()}
-if p3_icc:
-    save_kw["icc_profile"] = p3_icc
-small.save(out_dir / "wildlife_384x256.png", format="PNG", **save_kw)
-
-# 1024x1024 -> 4096x4096 (25 tiles at x4)
-large = img.resize((1024, 1024), Image.Resampling.LANCZOS)
-large.save(out_dir / "wildlife_1024x1024.png", format="PNG", **save_kw)
-print(f"Prepared fixtures from {src_path.name} -> {out_dir}")
-PY
+if [[ "$UI_ONLY" != "1" ]]; then
+    [[ -x "$CLI_BIN" ]] || { echo "Run ./scripts/dev.sh cli before device comparison" >&2; exit 1; }
+    ./scripts/quality_eval.sh prepare --device --out-dir "$OUT_DIR/staged-inputs" --verify-studio "$MODELS_DIR"
+fi
 
 # 2. Build for testing (signed with Development entitlements including get-task-allow for XCTest/XCUITest)
 echo "==> Building UpcelloiOS + UpcelloiOSTests + UpcelloiOSUITests for physical device..."
@@ -121,9 +83,6 @@ echo "==> Installing Upcello.app onto $DEVICE_UDID..."
 xcrun devicectl device install app --device "$DEVICE_UDID" "$APP_PATH"
 
 if [[ "$UI_ONLY" != "1" ]]; then
-# Clean old unit result bundles
-rm -rf "$OUT_DIR/ios-unit-smoke.xcresult" "$OUT_DIR/ios-unit-tests.xcresult"
-
 # 3. Run Test 01 first: verifies Apple10 + Metal 4.1 smoke/TOPS + creates backup-excluded App Group Models/ and Documents/inputs/ dirs
 echo "==> Running Test 01 (Hardware Floor, Memory Headroom, Guideline 2.23, Metal 4.1 Smoke + TOPS)..."
 xcodebuild \
@@ -137,27 +96,15 @@ xcodebuild \
     test-without-building </dev/null
 
 # 4. Stage Studio model + oracle & real-photo inputs directly into Documents/ (always writable on device)
-STUDIO_MODEL="$PROJECT_DIR/Models/packed/kandinsky-sr2-studio.upcello"
-if [[ ! -f "$STUDIO_MODEL" ]]; then
-    echo "Error: Missing $STUDIO_MODEL on host Mac." >&2
-    exit 1
-fi
-
 # Pull test01 smoke report to check if studioModelInstalled is already true in ModelStore
 xcrun devicectl device copy from \
     --device "$DEVICE_UDID" \
     --domain-type appDataContainer \
     --domain-identifier "$BUNDLE_ID" \
     --source "Documents/UpcelloDeviceVerification/outputs/ios_hardware_smoke_report.json" \
-    --destination "$OUT_DIR/ios_hardware_smoke_report.json" >/dev/null 2>&1 || true
+    --destination "$OUT_DIR/ios_hardware_smoke_report.json"
 
-REMOTE_HAS_MODEL=0
-if [[ -f "$OUT_DIR/ios_hardware_smoke_report.json" ]] && grep -q '"studioModelInstalled" : true' "$OUT_DIR/ios_hardware_smoke_report.json"; then
-    REMOTE_HAS_MODEL=1
-fi
-if [[ "$REMOTE_HAS_MODEL" -eq 0 ]] && xcrun devicectl device info files --device "$DEVICE_UDID" --domain-type appDataContainer --domain-identifier "$BUNDLE_ID" --subdirectory "Documents" 2>/dev/null | grep -q "kandinsky-sr2-studio.upcello"; then
-    REMOTE_HAS_MODEL=1
-fi
+REMOTE_HAS_MODEL="$("$PYTHON_BIN" -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["studioModelInstalled"]))' "$OUT_DIR/ios_hardware_smoke_report.json")"
 
 LOCAL_MODEL_SIZE="$(stat -f%z "$STUDIO_MODEL")"
 if [[ "$REMOTE_HAS_MODEL" -eq 0 ]]; then
@@ -173,26 +120,11 @@ else
 fi
 
 echo "==> Staging oracle and photographic test inputs into device Documents/..."
-if [[ -f "$PROJECT_DIR/golden-dumps/golden_bicubic.f32" ]]; then
+for fixture in golden_bicubic.f32 wildlife_384x256.png wildlife_1024x1024.png; do
     xcrun devicectl device copy to \
-        --device "$DEVICE_UDID" \
-        --domain-type appDataContainer \
-        --domain-identifier "$BUNDLE_ID" \
-        --source "$PROJECT_DIR/golden-dumps/golden_bicubic.f32" \
-        --destination "Documents/golden_bicubic.f32"
-fi
-xcrun devicectl device copy to \
-    --device "$DEVICE_UDID" \
-    --domain-type appDataContainer \
-    --domain-identifier "$BUNDLE_ID" \
-    --source "$OUT_DIR/staged-inputs/wildlife_384x256.png" \
-    --destination "Documents/wildlife_384x256.png"
-xcrun devicectl device copy to \
-    --device "$DEVICE_UDID" \
-    --domain-type appDataContainer \
-    --domain-identifier "$BUNDLE_ID" \
-    --source "$OUT_DIR/staged-inputs/wildlife_1024x1024.png" \
-    --destination "Documents/wildlife_1024x1024.png"
+        --device "$DEVICE_UDID" --domain-type appDataContainer --domain-identifier "$BUNDLE_ID" \
+        --source "$OUT_DIR/staged-inputs/$fixture" --destination "Documents/$fixture"
+done
 
 # 5. Run Hosted Benchmark, Telemetry, Quality, Checkpoint & 4K Soak Suite
 UNIT_TESTS=(
@@ -211,12 +143,9 @@ xcodebuild \
     -destination "id=$DEVICE_UDID" \
     -derivedDataPath "$DERIVED_DATA" \
     -resultBundlePath "$OUT_DIR/ios-unit-tests.xcresult" \
-    "${UNIT_TESTS[@]}" \
+    -parallel-testing-enabled NO "${UNIT_TESTS[@]}" \
     test-without-building </dev/null
 fi
-
-STUDIO_MODEL="$PROJECT_DIR/Models/packed/kandinsky-sr2-studio.upcello"
-rm -rf "$OUT_DIR/ios-ui-phase1.xcresult" "$OUT_DIR/ios-ui-phase2.xcresult" "$OUT_DIR/ios-stage-inbox.xcresult"
 
 # 6. Run XCUITest Phase 1 (Onboarding, Drawer, Batch, History, Settings, Live Metal 4.1 Self-Check + Telemetry Toggle)
 echo "==> Running UpcelloiOSUITests Phase 1 (Navigation, Onboarding, Settings Self-Check)..."
@@ -255,103 +184,35 @@ run_xcodebuild_notty xcodebuild \
     -only-testing:UpcelloiOSUITests/UpcelloiOSUITests/test03_LiveEndToEndShareImportPreviewUpscaleExportAndTelemetry \
     test-without-building
 
-# 8. Pull outputs & XCUITest screenshots back to Mac
-echo "==> Pulling device benchmark, telemetry, and image artifacts from iPhone..."
-xcrun devicectl device copy from \
-    --device "$DEVICE_UDID" \
-    --domain-type appDataContainer \
-    --domain-identifier "$BUNDLE_ID" \
-    --source "Documents/UpcelloDeviceVerification/outputs" \
-    --destination "$OUT_DIR/device-outputs"
-
-echo "==> Exporting XCUITest screenshots from .xcresult bundles..."
-rm -rf "$OUT_DIR/screenshots/phase1" "$OUT_DIR/screenshots/phase2"
-mkdir -p "$OUT_DIR/screenshots/phase1" "$OUT_DIR/screenshots/phase2"
-xcrun xcresulttool export attachments --path "$OUT_DIR/ios-ui-phase1.xcresult" --output-path "$OUT_DIR/screenshots/phase1" || true
-xcrun xcresulttool export attachments --path "$OUT_DIR/ios-ui-phase2.xcresult" --output-path "$OUT_DIR/screenshots/phase2" || true
-
-# 9. Generate Mac Studio output on wildlife_384x256.png for cross-silicon parity
-CLI_BIN="$PROJECT_DIR/build/DerivedData/Build/Products/Release/upcello"
-if [[ -x "$CLI_BIN" && -f "$STUDIO_MODEL" ]]; then
-    echo "==> Generating Apple M6 Mac Studio baseline for cross-silicon image quality analysis..."
-    "$CLI_BIN" upscale "$OUT_DIR/staged-inputs/wildlife_384x256.png" \
-        --output "$OUT_DIR/mac-reference/mac_wildlife_x4_studio.png" \
-        --model "$STUDIO_MODEL" \
-        --scale 4 --creativity 4 --format png --bit-depth 8 --strip-gps --json >/dev/null || true
+# Verify every selected case actually ran. XCTest permits successful all-skipped runs.
+verify_result() {
+    xcrun xcresulttool get test-results summary --path "$OUT_DIR/$1.xcresult" | \
+        "$PYTHON_BIN" -c 'import json,sys; r=json.load(sys.stdin); sys.exit(0 if r["passedTests"] == int(sys.argv[1]) and r["skippedTests"] == 0 else "Incomplete device test run")' "$2"
+}
+verify_result ios-ui-phase1 2
+verify_result ios-stage-inbox 1
+verify_result ios-ui-phase2 1
+for phase in phase1 phase2; do
+    xcrun xcresulttool export attachments --path "$OUT_DIR/ios-ui-$phase.xcresult" --output-path "$OUT_DIR/screenshots/$phase"
+done
+if [[ "$UI_ONLY" == "1" ]]; then
+    echo "==> UI-only results saved under $OUT_DIR. No device quality report requested."
+    exit 0
 fi
+verify_result ios-unit-smoke 1
+verify_result ios-unit-tests "${#UNIT_TESTS[@]}"
 
-# 10. Run deterministic Python image quality & cross-silicon analysis
-echo "==> Running full image quality & cross-silicon parity analysis..."
-"$PYTHON_BIN" - "$OUT_DIR" "$PROJECT_DIR" <<'PY'
-import json
-import subprocess
-import sys
-from pathlib import Path
+echo "==> Pulling device artifacts and generating fresh Mac Studio 512 MiB references..."
+xcrun devicectl device copy from \
+    --device "$DEVICE_UDID" --domain-type appDataContainer --domain-identifier "$BUNDLE_ID" \
+    --source "Documents/UpcelloDeviceVerification/outputs" --destination "$OUT_DIR/device-outputs"
 
-out_dir = Path(sys.argv[1])
-proj_dir = Path(sys.argv[2])
-eval_script = proj_dir / "tools/quality-harness/upcello_quality_eval.py"
+"$CLI_BIN" bench-tile "$STUDIO_MODEL" --strip-512 --t 0.244 --tidx 19 \
+    --rgb-in "$OUT_DIR/staged-inputs/golden_bicubic.f32" \
+    --out-rgb "$OUT_DIR/mac-reference/studio.f32" --json >"$OUT_DIR/mac-reference/tile.json"
+"$CLI_BIN" upscale "$OUT_DIR/staged-inputs/wildlife_384x256.png" \
+    --output "$OUT_DIR/mac-reference/wildlife.png" --model "$STUDIO_MODEL" --strip-512 \
+    --scale 4 --creativity 4 --format png --bit-depth 8 --strip-gps --json >"$OUT_DIR/mac-reference/photo.json"
 
-# devicectl copy from places files either directly in device-outputs/ or device-outputs/outputs/
-dev_out = out_dir / "device-outputs"
-if (dev_out / "outputs").is_dir():
-    dev_out = dev_out / "outputs"
-
-def run_compare(name: str, cand: Path, ref: Path, baseline: Path | None = None, contact_sheet: Path | None = None):
-    if not cand.exists() or not ref.exists():
-        return {"skipped": f"missing {cand.name if not cand.exists() else ref.name}"}
-    out_json = out_dir / f"quality_{name}.json"
-    cmd = [
-        sys.executable, str(eval_script), "compare",
-        "--candidate", str(cand),
-        "--reference", str(ref),
-        "--label", name,
-        "--out-json", str(out_json),
-    ]
-    if baseline and baseline.exists():
-        cmd += ["--baseline", str(baseline)]
-    if contact_sheet is not None:
-        cmd += ["--contact-sheet", str(contact_sheet)]
-    subprocess.run(cmd, check=True)
-    return json.loads(out_json.read_text())
-
-comparisons = {}
-comparisons["iphone_studio_vs_pytorch_bf16_golden"] = run_compare(
-    "iphone_studio_vs_pytorch_bf16_golden",
-    dev_out / "ios_studio_oracle_tile.f32",
-    proj_dir / "golden-dumps/e2e_pytorch_golden.png",
-    proj_dir / "golden-dumps/e2e_bicubic_in.png",
-    out_dir / "proof_iphone_studio_vs_pytorch_golden.png",
-)
-comparisons["iphone_studio_vs_mac_m6_studio_oracle"] = run_compare(
-    "iphone_studio_vs_mac_m6_studio_oracle",
-    dev_out / "ios_studio_oracle_tile.f32",
-    proj_dir / "golden-dumps/quality-audit-1.0/upcello_studio_tile.f32",
-    proj_dir / "golden-dumps/e2e_bicubic_in.png",
-    out_dir / "proof_iphone_vs_mac_m6_studio.png",
-)
-comparisons["iphone_wildlife_uninterrupted_vs_checkpoint_resumed"] = run_compare(
-    "iphone_wildlife_uninterrupted_vs_checkpoint_resumed",
-    dev_out / "ios_wildlife_x4_studio_resumed.png",
-    dev_out / "ios_wildlife_x4_studio.png",
-)
-comparisons["iphone_wildlife_studio_vs_mac_m6_studio"] = run_compare(
-    "iphone_wildlife_studio_vs_mac_m6_studio",
-    dev_out / "ios_wildlife_x4_studio.png",
-    out_dir / "mac-reference/mac_wildlife_x4_studio.png",
-    None,
-    out_dir / "proof_iphone_vs_mac_wildlife_studio.png",
-)
-comparisons["iphone_4k_25tile_self_seam_check"] = run_compare(
-    "iphone_4k_25tile_self_seam_check",
-    dev_out / "ios_4k_25tile_studio.png",
-    dev_out / "ios_4k_25tile_studio.png",
-)
-
-summary_path = out_dir / "ios_quality_analysis_summary.json"
-summary_path.write_text(json.dumps(comparisons, indent=2) + "\n")
-print(json.dumps(comparisons, indent=2))
-print(f"\n==> Saved full iOS quality analysis to {summary_path}")
-PY
-
-echo "==> Done! All iOS device verification artifacts saved under: $OUT_DIR"
+"$PYTHON_BIN" tools/quality-harness/device_report.py "$OUT_DIR" "$SKIP_4K_SOAK"
+echo "==> Device verification artifacts saved under $OUT_DIR"
