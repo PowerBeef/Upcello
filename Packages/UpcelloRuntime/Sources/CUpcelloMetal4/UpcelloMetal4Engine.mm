@@ -727,8 +727,11 @@ UpcelloEngineRef upcello_engine_create_with_metallib(
                 makeDiTSpecConstants(1u, false, kModelDim, 2u), @"dit_w8a8_ff_in_g512_64x512_swz2"
             });
             psoBatch.push_back(PSOBatchItem{
-                ditLib, @"dit_matmul_w8a8_ff_out_g512_64x256_8sg", 256, true, &eng->psoW8A8FFOutG512,
-                makeDiTSpecConstants(3u, false, kFFDim,    2u), @"dit_w8a8_ff_out_g512_64x256_swz2"
+                ditLib, eng->useMacDiTSchedule ? @"dit_matmul_w8a8_ff_out_g512_direct"
+                                              : @"dit_matmul_w8a8_ff_out_g512_64x256_8sg",
+                256, true, &eng->psoW8A8FFOutG512,
+                makeDiTSpecConstants(3u, false, kFFDim, 2u),
+                eng->useMacDiTSchedule ? @"dit_w8a8_ff_out_g512_64x256_direct" : @"dit_w8a8_ff_out_g512_64x256_swz2"
             });
         } else {
             psoBatch.push_back(PSOBatchItem{

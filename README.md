@@ -69,7 +69,7 @@ Upcello treats your photographs like a real darkroom should. The inspection canv
 
 ## How it performs
 
-The [current M6 validation](benchmarks/STUDIO_ONLY_M6.md) compares Studio with the previous tuned build. The release charts below retain historical timings for both weight formats. Reference is now a separate [offline quality check](docs/DEVELOPMENT.md#verify-reference-heap-parity) for developers.
+See the [Studio migration checks](benchmarks/STUDIO_ONLY_M6.md) and [M6 feed-forward measurements](benchmarks/STUDIO_W8A8_M6.md) for current development results. The release charts below retain historical timings for both weight formats. Reference is now a separate [offline quality check](docs/DEVELOPMENT.md#verify-reference-heap-parity) for developers.
 
 <picture>
   <source media="(max-width: 700px)" srcset="docs/readme/performance-narrow.svg">

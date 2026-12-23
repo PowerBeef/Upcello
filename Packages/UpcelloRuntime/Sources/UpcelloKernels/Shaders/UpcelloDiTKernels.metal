@@ -550,7 +550,7 @@ kernel void dit_matmul_w8a8_ff_out_g256_32x128(
 //   - ff_in (64x512 = 2x(64x256) 8-SG swz2, 1,280 TGs, 4.5 KiB TG, 64 regs/thr):
 //     2x input A reuse + BM=64 2x weight B reuse; writes 40.5 MiB INT8 to bufHBF16[0..40.5M)
 //     + 320 KiB actScaleGrp[20, 4096] at +44M (0 B extra heap).
-//   - ff_out (64x256 8-SG swz2, 640 TGs = 8 exact waves on 40-core M5 Max, 7.0 KiB TG):
+//   - ff_out (64x256 8-SG swz2, 640 TGs, 2 KiB TG with direct scales or 7 KiB staged):
 //     BM=64 BN=256 doubles both weight B and activation A reuse (AI 102.4 vs 51.2 OPS/B
 //     for 62 GB/s A19 Pro!) and halves K-groups from 40 (G=256) to 20 (G=512), beating
 //     Phase 2 32x128 on Apple M6 while keeping isolated Studio PSNR within -0.045 dB!
@@ -691,7 +691,8 @@ kernel void dit_matmul_w8a8_ff_in_g512(
     }
 }
 
-kernel void dit_matmul_w8a8_ff_out_g512_64x256_8sg(
+template <bool DirectScales>
+kernel void dit_ff_out_g512_impl(
     tensor<device int8_t, dextents<int32_t, 2>> A_i8        [[buffer(0)]],
     tensor<device int8_t, dextents<int32_t, 2>> B_i8        [[buffer(1)]],
     device bfloat*                              C_raw       [[buffer(2)]],
@@ -702,18 +703,22 @@ kernel void dit_matmul_w8a8_ff_out_g512_64x256_8sg(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint  tid  [[thread_index_in_threadgroup]])
 {
-    threadgroup float tgActAll[20][64]; // 5.0 KiB (local non-aliasing 2D array for LLVM hoisting!)
-    threadgroup float tgCh[256];        // 1.0 KiB
-    threadgroup float tgGate[256];      // 1.0 KiB -> 7.0 KiB total TG!
+    // The Mac schedule reads each group's FP32 scales at the point of use.
+    // Only the staged specialization needs the extra 5 KiB per threadgroup.
+    threadgroup float tgActAll[20][64];
+    threadgroup float tgCh[256];
+    threadgroup float tgGate[256];
 
     const uint2 tm = dit_compute_tile_mn<64u, 256u>(tgid, params.N, params.M);
     const uint32_t mBase = tm.y * 64u;
     const uint32_t nBase = tm.x * 256u;
 
-    for (uint32_t idx = tid; idx < 20u * 64u; idx += 256u) {
-        const uint32_t g  = idx >> 6;
-        const uint32_t lm = idx & 63u;
-        tgActAll[g][lm] = actScaleGrp[g * 4096u + (mBase + lm)];
+    if constexpr (!DirectScales) {
+        for (uint32_t idx = tid; idx < 20u * 64u; idx += 256u) {
+            const uint32_t g  = idx >> 6;
+            const uint32_t lm = idx & 63u;
+            tgActAll[g][lm] = actScaleGrp[g * 4096u + (mBase + lm)];
+        }
     }
     tgCh[tid] = chScale[nBase + tid];
     tgGate[tid] = gate[nBase + tid];
@@ -735,7 +740,9 @@ kernel void dit_matmul_w8a8_ff_out_g512_64x256_8sg(
     for (uint16_t i = 0; i < cI32.get_capacity(); ++i) {
         if (cI32.is_valid_element(i)) {
             auto idx = cI32.get_multidimensional_index(i);
-            cAcc[i] = float(cI32[i]) * tgActAll[0][uint32_t(idx[1])];
+            const uint32_t row = uint32_t(idx[1]);
+            const float scale = DirectScales ? actScaleGrp[mBase + row] : tgActAll[0][row];
+            cAcc[i] = float(cI32[i]) * scale;
         }
     }
 
@@ -747,7 +754,9 @@ kernel void dit_matmul_w8a8_ff_out_g512_64x256_8sg(
         for (uint16_t i = 0; i < cI32.get_capacity(); ++i) {
             if (cI32.is_valid_element(i)) {
                 auto idx = cI32.get_multidimensional_index(i);
-                cAcc[i] = fma(float(cI32[i]), tgActAll[g][uint32_t(idx[1])], cAcc[i]);
+                const uint32_t row = uint32_t(idx[1]);
+                const float scale = DirectScales ? actScaleGrp[g * 4096u + mBase + row] : tgActAll[g][row];
+                cAcc[i] = fma(float(cI32[i]), scale, cAcc[i]);
             }
         }
     }
@@ -766,6 +775,11 @@ kernel void dit_matmul_w8a8_ff_out_g512_64x256_8sg(
         }
     }
 }
+
+template [[host_name("dit_matmul_w8a8_ff_out_g512_64x256_8sg")]]
+kernel decltype(dit_ff_out_g512_impl<false>) dit_ff_out_g512_impl<false>;
+template [[host_name("dit_matmul_w8a8_ff_out_g512_direct")]]
+kernel decltype(dit_ff_out_g512_impl<true>) dit_ff_out_g512_impl<true>;
 
 // ============================================================================
 // Phase 2C (D3/A4): Fused QKV Linear (64x128, 4-SG) + K3 RMSNorm + 3D RoPE + Head-Major Split

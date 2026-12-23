@@ -126,6 +126,8 @@ Every item below was **empirically verified on live Apple M6 & Apple A19 Pro sil
    - **Metal 4 Blit/Compute Barriers:** `MTL4ComputeCommandEncoder` unifies compute and blit copies, so `encodeBarrier` MUST specify `MTLStageDispatch | MTLStageBlit`.
    - Chunk GPU work across command buffers (`13` DiT blocks per CB = `4` DiT CBs; `13` total CBs per tile on `768 MiB` heap, `15` CBs per tile on `512 MiB` strip heap) so no single CB approaches the GPU watchdog timeout.
 
+6. **Studio W8A8 feed-forward output.** The [M6 schedule](benchmarks/STUDIO_W8A8_M6.md) reads per-group activation scales directly on Apple11 Macs running macOS 27.3 or later. Preserve the staged Apple11 variant on earlier systems and mobile, and the Apple10 G=256 path until separately measured. Keep the FP32 accumulation order and BF16 rounding boundaries intact. Compare each Studio heap to its own control.
+
 ---
 
 ## 5. Kandinsky-ImageSR-2.0 & FLUX.1 VAE Mathematical Invariants

@@ -91,7 +91,9 @@ For a change that should preserve the desktop result, save the previous offline 
 
 ### Studio performance changes
 
-Use the [Studio migration measurements](../benchmarks/STUDIO_ONLY_M6.md) as prior evidence and capture a fresh control from the checkout you are changing. Record the commit, worktree status, device, OS, compiler, model digest and executable and shader hashes. The Swift package can load its bundled Metal library first, so keep the entire matching product set together.
+Use the [Studio migration](../benchmarks/STUDIO_ONLY_M6.md) and [W8A8 results](../benchmarks/STUDIO_W8A8_M6.md) for context. Capture a fresh control from the checkout you are changing. Record the commit, worktree status, device, OS, compiler, model digest and executable and shader hashes. The Swift package can load its bundled Metal library first, so keep the entire matching product set together.
+
+`scripts/check_studio_build.sh` checks the main Metal library and the package copy for the Studio projection symbols used by the host. A missing feed-forward kernel after an incremental build can mean the bundle still contains older shaders. Rebuild the CLI before testing the app, then rerun `./scripts/dev.sh verify`. Keep the saved control and its bundled shaders together.
 
 1. Compare the same Studio heap and workload with `./scripts/dev.sh bench --cases studio studio-strip --runs 6 --warmup 1 --profile`. Record the projection and quantization buckets, then compare unprofiled runs. Include any new reductions or conversion dispatches in the totals.
 2. Alternate which executable runs first. Preserve individual samples and report timing changes in both directions. Confirm small differences with the [sustained export](#measure-sustained-exports). Avoid attributing a single short kernel timing to end-to-end performance.
