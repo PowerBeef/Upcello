@@ -72,6 +72,7 @@ Each milestone ends in a deterministic, real-silicon verification gate. No miles
 - [x] Validate [FP16 Studio attention](../benchmarks/STUDIO_FP16_M6.md), [Reference cross-heap equality](../benchmarks/REFERENCE_HEAP_M6.md) and [M6 projection scheduling](../benchmarks/M6_DIT_KERNELS.md).
 - [x] Measure [memory pressure](../benchmarks/M6_MEMORY_PRESSURE.md) and consolidate production on Studio. Keep Reference in a separate offline macOS build. [Studio migration results](../benchmarks/STUDIO_ONLY_M6.md) cover both heaps, 32 exact tensor comparisons and two 100-tile export runs.
 - [x] Optimize [Studio W8A8 feed-forward output on M6](../benchmarks/STUDIO_W8A8_M6.md). Direct reads of activation scales cut mean export time by 2.54% across 100 tiles. Keep the existing quantizer and the original mobile and Apple10 schedules.
+- [x] Add [storage reporting and cleanup](DEVELOPMENT.md#storage-maintenance) for compiler caches and historical QC payloads, with previews and verification of the retained exact suite.
 
 ### Active engineering work
 

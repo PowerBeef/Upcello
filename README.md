@@ -226,6 +226,8 @@ cd Upcello
 
 → [Development, Codex setup and quality gates](docs/DEVELOPMENT.md) · [Architecture](docs/ARCHITECTURE.md) · [Model Spec](docs/MODEL_SPEC.md) · [Runtime Engine](docs/RUNTIME_ENGINE.md) · [Design System](docs/DESIGN_SYSTEM.md) · [Benchmarks](benchmarks/HISTORY.md) · [Quality Report](benchmarks/QUALITY_REPORT.md) · [Roadmap](docs/ROADMAP.md)
 
+Run `./scripts/dev.sh storage` to inspect local disk use. The [storage maintenance guide](docs/DEVELOPMENT.md#storage-maintenance) covers previewing and clearing compiler caches and old QC outputs.
+
 ## License and acknowledgements
 
 Upcello is available under the [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE)). It builds on [Kandinsky-ImageSR-2.0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) (MIT License) and the [FLUX.1-schnell](https://huggingface.co/black-forest-labs/FLUX.1-schnell) VAE (Apache License 2.0); pre-packed `.upcello` model containers are hosted at [PowerBeef02/Upcello-Models](https://huggingface.co/PowerBeef02/Upcello-Models).

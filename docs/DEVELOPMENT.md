@@ -38,6 +38,34 @@ The [project configuration](../.codex/config.toml) uses the Apple Silicon Homebr
 
 Normal core tests leave the two live Studio tests disabled by default. Keep `UPCELLO_RUN_LIVE_*` and `TEST_RUNNER_UPCELLO_RUN_LIVE_*` unset during ordinary checks. Neither `check` nor `verify` qualifies physical iOS, Mac UI, upstream parity or signed releases. A successful Swift Testing run includes the Swift Testing totals, even if the XCTest preamble mentions zero cases. For Xcode tests, inspect the result bundle with `xcrun xcresulttool get test-results summary --path <bundle.xcresult>`. Check passed and skipped counts against the selection.
 
+## Storage maintenance
+
+Run these commands at the repository root after `./scripts/dev.sh bootstrap`. They use the local Python environment and do not run inference or fetch weights. The planning commands are read-only.
+
+| Command | What it reports |
+|---|---|
+| `./scripts/dev.sh storage` | Checkout size, available volume space, large directories and estimated savings for both cleanup commands |
+| `./scripts/dev.sh clean` | Compiler caches and intermediates in local Xcode, SwiftPM, Metal and dated benchmark builds |
+| `./scripts/dev.sh prune-qc` | Older QC runs eligible for removal of generated `.f32`, `.bin` and `.png` files |
+
+Review the previews while builds, tests and QC are idle. To delete the selected files permanently, run the applicable command with `--apply`. Each invocation recalculates its plan. Run `storage` again to check the result.
+
+```sh
+./scripts/dev.sh clean --apply
+./scripts/dev.sh prune-qc --apply
+./scripts/dev.sh storage
+```
+
+`clean` leaves products, matching shader bundles, control executables, result bundles and benchmark records in place. The next build may take longer while the compiler recreates its caches. Neither command targets model weights, the Python environment, the golden NPZ, `golden-dumps/prepared/`, or global Xcode caches. The estimates use allocated blocks and account for hard links. APFS shared blocks, snapshots and other disk activity can change the space actually recovered.
+
+### Keeping QC evidence
+
+Use `golden-dumps/<label>-YYYYMMDD/suite` as the output directory for an exact run. Put related validation and export results in sibling folders under the same dated run. Reserve the entire dated folder for generated outputs. Store original photos elsewhere. A `.keep` file at the dated folder's root protects the whole run.
+
+- The newest complete, passing `--require-exact` suite is retained. The date suffix determines order, with the modification time of `suite/results.json` breaking ties. The command checks the retained per-scene outputs against their SHA-256 receipts before pruning. It keeps everything if there is no validated exact suite and stops on a missing or damaged baseline output.
+- Only older dated runs with a passing suite receipt are eligible by default. Runs with newer files, links or failed checks stay in place. All JSON, JSONL, Markdown and log files remain. Old reports can still show scores, but links to pruned images will no longer open.
+- For a reviewed run from before pass/fail receipts existed, supply `--legacy-run NAME` to `storage` and `prune-qc`. Use just the dated folder name and repeat the option for multiple runs. Preview with the same names before applying. This option does not override the retained suite, a `.keep` marker or an explicit failure.
+
 ## Prepare and inspect existing files without inference
 
 ```sh
@@ -108,12 +136,13 @@ After inference approval, save a known control before rebuilding. Keep its match
 products=build/DerivedData/Build/Products/Release
 qc=build/OfflineQC/Build/Products/Release
 control="$(mktemp -d "$PWD/build/attention-control.XXXXXX")"
+run="golden-dumps/attention-$(date +%H%M%S-%Y%m%d)"
 mkdir "$control/reference"
 cp -R "$qc/upcello-reference-qc" "$qc/default.metallib" "$qc/UpcelloRuntime_UpcelloKernels.bundle" "$control/reference/"
 cp -R "$products/upcello" "$products/default.metallib" "$products/UpcelloRuntime_UpcelloKernels.bundle" "$control/"
 ./scripts/build_offline_qc.sh
 ./scripts/dev.sh bench --profile --runs 6
-./scripts/quality_eval.sh attention --control-cli "$control/upcello" --out-dir "$control/qc" --reference-strip
+./scripts/quality_eval.sh attention --control-cli "$control/upcello" --out-dir "$run/suite" --reference-strip
 ```
 
 For a scheduling or synchronization change that should preserve every RGB bit, replace `--reference-strip` with `--require-exact --reference-control-cli "$control/reference/upcello-reference-qc"`. This requires two distinct offline QC builds, or a saved pre-split control that supports Reference. This runs 56 tiles sequentially across eight scenes and fails on any mismatched tensor. Each Studio heap must match its own control. Both Reference heaps must match the original 768 MiB output. Check `complete`, `passed` and the per-scene `exact_checks` in `results.json`. This mode retains the comparison sheets and results even if a tensor differs. Use a fresh output directory for each comparison.
@@ -127,8 +156,8 @@ The QC command compares the two Studio executables on both heap sizes with the c
 Save the controls as above, rebuild with `./scripts/dev.sh cli` and `./scripts/build_offline_qc.sh`, and prepare the repository's Display P3 fixture with `./scripts/quality_eval.sh prepare --device` if missing. Preparation is local and does not need a phone. With inference approval, run one tier at a time.
 
 ```sh
-./scripts/quality_eval.sh sustained --tier reference --control-cli "$control/reference/upcello-reference-qc" --out-dir "$control/reference-grid"
-./scripts/quality_eval.sh sustained --tier studio --control-cli "$control/upcello" --out-dir "$control/studio-grid"
+./scripts/quality_eval.sh sustained --tier reference --control-cli "$control/reference/upcello-reference-qc" --out-dir "$run/reference-grid"
+./scripts/quality_eval.sh sustained --tier studio --control-cli "$control/upcello" --out-dir "$run/studio-grid"
 ```
 
 Each invocation renders four 4096 × 4096 PNGs in separate processes, in control, candidate, candidate, control order. That is 100 tiles per tier. The command verifies the model before timing. This reads the file and can affect the OS page cache. A fresh process does not guarantee cold storage. The harness records the input, CLI, Metal library, model and output hashes. It requires 25 ordered tile events per export and identical PNGs across all four runs. A timing change alone does not change the pass status.

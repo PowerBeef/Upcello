@@ -115,6 +115,10 @@ refresh_derived_metallib_if_stale() {
 }
 
 case "$CMD" in
+    storage|clean|prune-qc)
+        require_python
+        exec "$PYTHON_BIN" -B "$SCRIPT_DIR/maintenance.py" "$CMD" "$@"
+        ;;
     doctor)
         for tool in xcodegen swift xcrun uv mobilebuildmcp asc shellcheck ruff; do
             printf '%-18s %s\n' "$tool" "$(command -v "$tool" || echo missing)"
@@ -245,7 +249,7 @@ case "$CMD" in
         "$CLI_BIN" smoke --bench
         ;;
     *)
-        echo "usage: ./scripts/dev.sh [doctor|bootstrap|quick|lint|regenerate|metal-check|runtime-test|cli|build|ios-test-build|test|smoke|mac-check|check|verify|live-test|bench]" >&2
+        echo "usage: ./scripts/dev.sh [doctor|bootstrap|storage|clean|prune-qc|quick|lint|regenerate|metal-check|runtime-test|cli|build|ios-test-build|test|smoke|mac-check|check|verify|live-test|bench]" >&2
         exit 2
         ;;
 esac

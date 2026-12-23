@@ -26,7 +26,8 @@ Upcello/
 ├── benchmarks/                         # HISTORY.md, QUALITY_REPORT.md, baselines/*.json
 ├── scripts/
 │   ├── regenerate_project.sh           # Runs xcodegen generate
-│   ├── dev.sh                          # doctor | bootstrap | quick | lint | test | check | verify | live-test | bench
+│   ├── dev.sh                          # doctor | bootstrap | quick | lint | test | check | verify | live-test | bench | storage | clean | prune-qc
+│   ├── maintenance.py                  # Local cache and QC retention plans, preview by default
 │   ├── release_macos.sh                # Developer ID sign + asc notarize + App & CLI DMGs
 │   ├── release_ios.sh                  # Release archive + signed App Store IPA + conformance audit
 │   ├── verify_ios_release_artifacts.py # Strict App Store / Mach-O / PrivacyInfo / SSOT gate
@@ -190,6 +191,7 @@ Never fabricate or extrapolate benchmarks in `README.md`, docs, or `benchmarks/H
 Before committing or marking a milestone complete, run the applicable gates and disclose skipped, failed or blocked checks. Run from the repository root. `./scripts/dev.sh bootstrap` provisions the locked Python 3.12 environment when needed.
 
 - `./scripts/dev.sh quick` checks the lock, shell syntax, README artwork, packer and image harness. `./scripts/dev.sh lint` runs ShellCheck and Ruff.
+- Run `./scripts/dev.sh storage` to inspect local disk use. Preview `clean` for compiler caches and `prune-qc` for historical QC images and tensors. Use `--apply` only for an authorized cleanup with builds and QC idle. Follow [storage maintenance](docs/DEVELOPMENT.md#storage-maintenance) for retention rules. Preserve models, prepared fixtures, the golden NPZ, the latest validated suite, saved controls and measurement receipts. Do not add cleanup to normal build or test gates.
 - `./scripts/dev.sh verify` combines quick and `check`. The latter regenerates XcodeGen, runs `metal-check` and `runtime-test`, builds the CLI, tests UpcelloMac, builds generic iOS and runs CLI doctor and kernel smoke. The two live model tests are opt-in. Compile iOS test targets separately with `./scripts/dev.sh ios-test-build`.
 - For authorized model verification use `./scripts/dev.sh live-test` for serial Studio export and checkpoint tests, then `./scripts/quality_eval.sh oracle` for parity and `./scripts/dev.sh bench` for repeated timings. For separate container validation use `MTL_DEBUG_LAYER=1 ./build/DerivedData/Build/Products/Release/upcello verify-upcm Models/packed/kandinsky-sr2-studio.upcello --w8 blk.0.ff.in.weight`.
 - For a requested release run the relevant signing workflow, `./scripts/release_ios.sh` or `./scripts/release_macos.sh --skip-notarize`. Inspect both iOS audit results. Keep distribution actions separate from local builds.
