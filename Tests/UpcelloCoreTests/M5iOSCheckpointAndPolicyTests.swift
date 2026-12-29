@@ -744,6 +744,90 @@ struct M5iOSCheckpointAndPolicyTests {
         #expect(onDisk.activeRingRowCount == 256)
     }
 
+    /// Priority the scheduler currently applies to the calling thread, including any QoS override.
+    private static func effectiveThreadPriority() -> Int32 {
+        var info = thread_extended_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<thread_extended_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            unsafe pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                unsafe thread_info(pthread_mach_thread_np(pthread_self()), thread_flavor_t(THREAD_EXTENDED_INFO), $0, &count)
+            }
+        }
+        return status == KERN_SUCCESS ? info.pth_priority : -1
+    }
+
+    private static func smallWrite(on writer: AsyncCheckpointWriter, onComplete: @escaping @Sendable () -> Void) {
+        let manifest = TileCheckpointManifest(
+            jobID: UUID(), inputPath: "/tmp/priority.png", inputFilename: "priority.png",
+            modelTierID: "kandinsky-sr2-studio", scale: 4, creativity: 4,
+            inputWidth: 4, inputHeight: 512, workingWidth: 4, workingHeight: 512,
+            outputWidth: 16, outputHeight: 2048, tileRows: 3, tileColumns: 3, totalTiles: 9,
+            completedTiles: 1, emittedRows: 0
+        )
+        writer.enqueueBoundaryWrite(
+            manifest: manifest, newlyEmittedStartRow: 0, newlyEmittedRowCount: 0,
+            newlyEmittedRGBData: nil, ringBufferData: nil
+        ) { _ in onComplete() }
+    }
+
+    @Test("drainSync raises a pending checkpoint write to the waiting thread's priority", arguments: [nil, 10.0])
+    func drainSyncAvoidsPriorityInversion(timeoutSeconds: Double?) async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upcello-drain-qos-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let writer = AsyncCheckpointWriter(store: UpcelloTileCheckpointStore(rootDirectory: tmpRoot))
+
+        // The write records its priority, lets the waiter start, then stays open until it is boosted or two
+        // seconds pass.
+        let sampled = DispatchSemaphore(value: 0)
+        let writePriority = OSAllocatedUnfairLock<(start: Int32, end: Int32)>(initialState: (-1, -1))
+        let waiterPriority = OSAllocatedUnfairLock<Int32>(initialState: .max)
+        Self.smallWrite(on: writer) {
+            let start = Self.effectiveThreadPriority()
+            sampled.signal()
+            let deadline = ContinuousClock.now + .seconds(2)
+            while Self.effectiveThreadPriority() < waiterPriority.withLock({ $0 }), ContinuousClock.now < deadline {
+                usleep(1_000)
+            }
+            writePriority.withLock { $0 = (start, Self.effectiveThreadPriority()) }
+        }
+        let drained = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                sampled.wait()
+                waiterPriority.withLock { $0 = Self.effectiveThreadPriority() }
+                continuation.resume(returning: writer.drainSync(timeoutSeconds: timeoutSeconds))
+            }
+        }
+
+        #expect(drained)
+        let write = writePriority.withLock { $0 }
+        let waiter = waiterPriority.withLock { $0 }
+        #expect(write.start < waiter, "The write must start at utility priority so tiles keep the CPU")
+        #expect(write.end >= waiter, "Write ran at \(write.end) while a thread at \(waiter) waited for it")
+    }
+
+    @Test("drainSync reports an expired timeout, then succeeds once the write finishes and when nothing is pending")
+    func drainSyncTimeoutSemantics() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upcello-drain-timeout-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let writer = AsyncCheckpointWriter(store: UpcelloTileCheckpointStore(rootDirectory: tmpRoot))
+        #expect(writer.drainSync(timeoutSeconds: 0), "Nothing pending must not count as a timeout")
+
+        let release = DispatchSemaphore(value: 0)
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        Self.smallWrite(on: writer) {
+            release.wait()
+            finished.withLock { $0 = true }
+        }
+        #expect(!writer.drainSync(timeoutSeconds: 0.05))
+        #expect(!finished.withLock { $0 })
+        release.signal()
+        #expect(writer.drainSync())
+        #expect(finished.withLock { $0 }, "drainSync must not return before the write completes")
+        #expect(writer.drainSync(timeoutSeconds: 0))
+    }
+
     // MARK: - 6. Phase 0A (R2d): Strip-Wise vImageConverter convertRGBColorSpace Parity
 
     @Test("Strip-wise vImageConverter convertRGBColorSpace matches CoreGraphics reference (< 1e-4) across multi-strip Display P3, sRGB, and Adobe RGB conversions")

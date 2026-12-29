@@ -872,11 +872,18 @@ public final class AsyncCheckpointWriter: @unchecked Sendable {
     /// Safe to invoke from synchronous C/Metal callbacks (e.g. before Tile N+1 mutates `bufRing`).
     @discardableResult
     public func drainSync(timeoutSeconds: Double? = nil) -> Bool {
-        if let timeoutSeconds {
-            return inFlightGroup.wait(timeout: .now() + max(0.0, timeoutSeconds)) == .success
+        if state.withLock({ $0.pendingWriteCount == 0 }) {
+            return true
         }
-        inFlightGroup.wait()
-        return true
+        // Waiting on an item at the tail of the serial queue raises every write ahead of it to this thread's
+        // QoS. A dispatch group cannot do that, so the wait would leave them at utility priority.
+        let tail = DispatchWorkItem {}
+        ioQueue.async(execute: tail)
+        guard let timeoutSeconds else {
+            tail.wait()
+            return true
+        }
+        return tail.wait(timeout: .now() + max(0.0, timeoutSeconds)) == .success
     }
 
     /// Non-blocking async drain that awaits all previously enqueued checkpoint writes (with optional
