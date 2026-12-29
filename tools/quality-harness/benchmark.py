@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from fixtures import MODELS, metallib_sha256, sha256, verify_models
+from preflight import concerns, host_conditions
 
 DEFAULT_CASES = ("studio", "studio-strip")
 CASES = {"studio": ("studio", 768), "studio-strip": ("studio", 512),
@@ -37,7 +38,10 @@ def capture(args, out: Path) -> None:
         "profile": args.profile, "max_regression_pct": args.max_regression_pct,
         "baseline": str(args.compare) if args.compare else None,
         "cases": {case: MODELS[CASES[case][0]]["sha256"] for case in cases},
+        "host_before": host_conditions(),
     }
+    for issue in concerns(manifest["host_before"]):
+        print(f"Host warning: {issue}", flush=True)
     if any(CASES[c][0] == "reference" for c in cases):
         manifest["reference_cli_sha256"] = sha256(args.reference_cli)
         manifest["reference_metallib_sha256"] = metallib_sha256(args.reference_cli)
@@ -82,6 +86,7 @@ def capture(args, out: Path) -> None:
         print(f"{case}: {data['meanTotalMs']:.2f} ms mean, {data['cvPercent']:.2f}% CV", flush=True)
         if args.compare:
             print(f"  change {data['comparison']['totalDeltaPercent']:+.2f}%")
+    manifest["host_after"] = host_conditions()
     manifest["complete"] = True
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 

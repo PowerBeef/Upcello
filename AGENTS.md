@@ -11,7 +11,7 @@
 Studio is the production engine for Mac, iPhone, iPad, CLI and MCP. The [current M6 baseline](benchmarks/STUDIO_ONLY_M6.md) covers Studio with FP16 DiT queries and keys on macOS 27.3. The v1.1.0 table below is historical. Keep the [roadmap](docs/ROADMAP.md) current when a measured optimization lands.
 
 - Profile the four W8A8 projections and activation quantizers separately. Include scale reductions and activation packing when comparing fused kernels. Preserve per-token and per-channel scale order, symmetric saturation, nearest-even rounding, BF16 residual boundaries and the exact GELU.
-- Save the control executable with its matching Metal library and Swift package bundle before rebuilding. Use [the measurement procedure](docs/DEVELOPMENT.md#studio-performance-changes) for paired timing, sustained exports and exact image comparisons. Judge a scheduling change against the same heap on the same device.
+- Before rebuilding, run `./scripts/dev.sh save-control LABEL`. It keeps each control executable with its matching Metal library and Swift package bundle. Use [the measurement procedure](docs/DEVELOPMENT.md#studio-performance-changes) for paired timing, sustained exports and exact image comparisons. Judge a scheduling change against the same heap on the same device.
 - For small timing changes repeat the [sustained export](docs/DEVELOPMENT.md#measure-sustained-exports) with `--candidate-first`. Run `./scripts/quality_eval.sh sustained-summary` on both output directories before pruning. Report kernel and full export changes separately.
 - Keep device-specific schedules gated to the measured hardware and OS. A generic iOS build only checks compilation. Track missing device and thermal evidence explicitly.
 
@@ -27,13 +27,14 @@ Upcello/
 ├── benchmarks/                         # HISTORY.md, QUALITY_REPORT.md, baselines/*.json
 ├── scripts/
 │   ├── regenerate_project.sh           # Runs xcodegen generate
-│   ├── dev.sh                          # doctor | bootstrap | quick | lint | test | check | verify | live-test | bench | storage | clean | prune-qc
+│   ├── dev.sh                          # doctor | bootstrap | preflight | quick | lint | test | results | check | verify | save-control | live-test | bench | storage | clean | prune-qc
+│   ├── test_summary.py                 # Test counts, failures and runtime warnings from an .xcresult
 │   ├── maintenance.py                  # Local cache and QC retention plans, preview by default
 │   ├── release_macos.sh                # Developer ID sign + asc notarize + App & CLI DMGs
 │   ├── release_ios.sh                  # Release archive + signed App Store IPA + conformance audit
 │   ├── verify_ios_release_artifacts.py # Strict App Store / Mach-O / PrivacyInfo / SSOT gate
 │   ├── ios_device_verify.sh            # Physical iPhone/iPad XCTest + XCUITest + quality suite
-│   ├── quality_eval.sh                 # Explicit fetch | prepare | oracle | photo | compare | seams
+│   ├── quality_eval.sh                 # Explicit fetch | prepare | compare | inspect | seams | oracle | photo | attention | sustained | study
 │   ├── generate_readme_art.py          # Deterministic README SVG & zero-em-dash generator (--check)
 │   ├── generate_app_icons.py           # Sculpted 3D satin 'U' icon generator
 │   └── create_dmg.sh                   # Compressed UDZO DMG builder
@@ -63,21 +64,21 @@ Upcello/
 
 ---
 
-## 2. Codex development workflow
+## 2. Agent development workflow
 
-Read [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for command selection, artifact locations, and troubleshooting. Use the repository skill `$upcello-verify` for Metal, benchmark and image QC work. Run `./scripts/dev.sh doctor` to check local prerequisites. Keep changes project-scoped. No user-specific paths, device IDs, credentials, private photos or weights in tracked settings.
+Read [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for command selection, artifact locations, and troubleshooting. The shared skills in `.agents/skills` are `upcello-verify` for choosing and running checks, `upcello-kernel-change` for engine work and `upcello-image-review` for judging outputs. Codex invokes them with `$name` and Claude Code with `/name`. Run `./scripts/dev.sh doctor` to check local prerequisites. Keep changes project-scoped. No user-specific paths, device IDs, credentials, private photos or weights in tracked settings.
 
 **Respect the user's inference boundary.** When asked to pause before inference, stop before any real model execution and ask for confirmation. Download permission covers download and integrity checks only. This includes automatic test, UI, benchmark, MCP, PyTorch oracle and physical-device inference paths. Model-free fixture conversion and image comparisons are independent. Never run two multi-GB inference processes concurrently.
 
-| Task | Preferred Codex tools and evidence |
+| Task | Preferred tools and evidence |
 |---|---|
 | Apple platforms | Use Axiom `axiom_search_skills` then `axiom_read_skill` with relevant sections before concurrency, strict memory safety, Metal, HDR, background tasks, storage or UI work. Verify API signatures with Sosumi and local SDK headers or Swift interfaces. |
-| Interactive builds, tests and UI | MobileBuildMCP `session_show_defaults` first, then set the project, target scheme and **Release**. Prefer its macOS, simulator, SwiftPM, UI automation and device tools when present. Use the checked-in scripts for composite gates, offline Metal compilation, fixture staging, signing and repeatable command-line verification. Use Codex Computer Use for native Mac UI inspection when needed. The simulator cannot qualify real GPU or thermal behavior. |
+| Interactive builds, tests and UI | MobileBuildMCP `session_show_defaults` first, then set the project, target scheme and **Release**. Prefer its macOS, simulator, SwiftPM, UI automation and device tools when present. Use the checked-in scripts for composite gates, offline Metal compilation, fixture staging, signing and repeatable command-line verification. Use the agent's computer-use tool for native Mac UI inspection when needed. The simulator cannot qualify real GPU or thermal behavior. |
 | Quality and profiling | Use Axiom testing, concurrency, accessibility, security and performance guidance, Impeccable for UI craft within the pinned palette, MemoryDetective for footprint, leaks, hitches and traces, and Axiom xcprof/xclog/axsym for profiling and symbolication. Distinguish placement heap from process footprint. Keep Metal validation and profiling separate from timing. |
 | Distribution | Use the `ios-app-store-conformance` skill and both IPA scanners in `scripts/release_ios.sh`. Use the installed asc CLI and asc skills for readiness, notarization, TestFlight and metadata. Confirm explicitly before uploads, notarization, publishing, submitting, releasing or destructive ASC changes. |
 | Models | Use Hugging Face `hf_whoami`, `hf_repo_info` and `hf_repo_paths_info` for repository inspection. Local fetch uses the catalog URLs and verifies size and SHA-256. Publish only after parity passes and the user confirms upload. |
 
-The project `.codex/config.toml` extends the installed MobileBuildMCP workflows. Discover actual tool availability in each session. Avoid adding redundant MCP servers or weakening the sandbox. Never start a release during a routine developer check.
+Agent-specific setup stays separate. Codex reads `.codex/config.toml`. Claude Code reads `CLAUDE.md`, `.claude/` and `.mcp.json`. Put shared rules in this file and shared skills in `.agents/skills`, then link each new skill from `.claude/skills`. Both configurations enable the MobileBuildMCP workflows this project uses. Discover actual tool availability in each session. Avoid adding redundant MCP servers or weakening the sandbox. Never start a release during a routine developer check.
 
 ---
 
@@ -193,6 +194,9 @@ Before committing or marking a milestone complete, run the applicable gates and 
 
 - `./scripts/dev.sh quick` checks the lock, shell syntax, README artwork, packer and image harness. `./scripts/dev.sh lint` runs ShellCheck and Ruff.
 - Run `./scripts/dev.sh storage` to inspect local disk use. Preview `clean` for compiler caches and `prune-qc` for historical QC images and tensors. Use `--apply` only for an authorized cleanup with builds and QC idle. Follow [storage maintenance](docs/DEVELOPMENT.md#storage-maintenance) for retention rules. Preserve models, prepared fixtures, the golden NPZ, the latest validated suite, saved controls and measurement receipts. Do not add cleanup to normal build or test gates.
+- Check a finished test run with `./scripts/dev.sh results`. It prints passed, failed and skipped counts plus runtime warnings that the quiet build log hides.
+- Run `./scripts/dev.sh preflight` before GPU timing. It checks power, Low Power Mode, thermal and memory pressure, Metal validation variables and other active engines without loading a model.
+- For an engine change, `./scripts/quality_eval.sh study --control build/controls/NAME --label LABEL` runs the exact image suite and then balanced sustained exports as one approved job. Preview it with `--dry-run`. Use `./scripts/quality_eval.sh inspect` to crop the regions with the highest color error in existing outputs.
 - `./scripts/dev.sh verify` combines quick and `check`. The latter regenerates XcodeGen, runs `metal-check` and `runtime-test`, builds the CLI, tests UpcelloMac, builds generic iOS and runs CLI doctor and kernel smoke. The two live model tests are opt-in. Compile iOS test targets separately with `./scripts/dev.sh ios-test-build`.
 - For authorized model verification use `./scripts/dev.sh live-test` for serial Studio export and checkpoint tests, then `./scripts/quality_eval.sh oracle` for parity and `./scripts/dev.sh bench` for repeated timings. For separate container validation use `MTL_DEBUG_LAYER=1 ./build/DerivedData/Build/Products/Release/upcello verify-upcm Models/packed/kandinsky-sr2-studio.upcello --w8 blk.0.ff.in.weight`.
 - For a requested release run the relevant signing workflow, `./scripts/release_ios.sh` or `./scripts/release_macos.sh --skip-notarize`. Inspect both iOS audit results. Keep distribution actions separate from local builds.

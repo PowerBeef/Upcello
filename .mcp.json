@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "MobileBuildMCP": {
+      "command": "/opt/homebrew/bin/mobilebuildmcp",
+      "args": ["mcp"],
+      "env": {
+        "MOBILEBUILDMCP_ENABLED_WORKFLOWS": "simulator,macos,device,swift-package,ui-automation,debugging",
+        "MOBILEBUILDMCP_SENTRY_DISABLED": "true",
+        "MOBILEBUILDMCP_PROJECT_PATH": "Upcello.xcodeproj",
+        "MOBILEBUILDMCP_SCHEME": "UpcelloMac",
+        "MOBILEBUILDMCP_CONFIGURATION": "Release",
+        "MOBILEBUILDMCP_DERIVED_DATA_PATH": "build/DerivedData",
+        "MOBILEBUILDMCP_ARCH": "arm64"
+      },
+      "timeout": 1800000
+    }
+  }
+}

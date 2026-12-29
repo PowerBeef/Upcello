@@ -182,6 +182,15 @@ def ciede2000(rgb1: np.ndarray, rgb2: np.ndarray) -> np.ndarray:
     return np.sqrt(np.maximum(0.0, term_L ** 2 + term_C ** 2 + term_H ** 2 + RT * term_C * term_H))
 
 
+def delta_e_map(candidate: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Per-pixel CIEDE2000. Bands limit peak Lab working buffers on large photos."""
+    de = np.empty(candidate.shape[:2], dtype=np.float64)
+    for row in range(0, candidate.shape[0], 128):
+        band = slice(row, row + 128)
+        de[band] = ciede2000(candidate[band], reference[band])
+    return de
+
+
 def _gaussian_blur_1d(arr: np.ndarray, kernel: np.ndarray, axis: int) -> np.ndarray:
     pad = len(kernel) // 2
     pad_spec = [(0, 0)] * arr.ndim
@@ -344,11 +353,7 @@ def evaluate_pair(candidate: np.ndarray, reference: np.ndarray) -> PairQualityMe
     psnr_y = 99.0 if mse_y <= 1e-12 else float(-10.0 * math.log10(mse_y))
 
     ssim_val, msssim_val = compute_ssim_and_msssim(candidate, reference)
-    # Limit peak Lab / CIEDE2000 working buffers on large photos.
-    de = np.empty(candidate.shape[:2], dtype=np.float64)
-    for row in range(0, candidate.shape[0], 128):
-        band = slice(row, row + 128)
-        de[band] = ciede2000(candidate[band], reference[band])
+    de = delta_e_map(candidate, reference)
     sc = compute_sharpness_metrics(candidate)
     sr = compute_sharpness_metrics(reference)
 
@@ -566,6 +571,59 @@ def cmd_compare(args: argparse.Namespace) -> int:
         failed.append("exact")
     result["failed_checks"] = failed
     return emit_report(args, result, bool(failed))
+
+
+def worst_regions(de: np.ndarray, crop: int, top: int) -> list[dict[str, Any]]:
+    """Rank square crops by mean CIEDE2000 on a half-crop grid and keep non-overlapping ones."""
+    h, w = de.shape
+    if min(h, w) < crop:
+        raise ValueError(f"Crop {crop} exceeds the {w}x{h} image")
+    step = max(1, crop // 2)
+    rows = sorted({*range(0, h - crop + 1, step), h - crop})
+    cols = sorted({*range(0, w - crop + 1, step), w - crop})
+    integral = np.pad(de, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    scored = sorted(((integral[y + crop, x + crop] - integral[y, x + crop] - integral[y + crop, x] + integral[y, x],
+                      y, x) for y in rows for x in cols), key=lambda item: (-item[0], item[1], item[2]))
+    kept: list[dict[str, Any]] = []
+    for score, y, x in scored:
+        if len(kept) == top or score <= 0:
+            break
+        if all(abs(y - k["y"]) >= crop or abs(x - k["x"]) >= crop for k in kept):
+            kept.append({"x": x, "y": y, "mean_delta_e": score / crop ** 2})
+    return kept
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    """Write the highest-error regions as images small enough to view without resampling."""
+    if args.top < 1 or args.crop < 32 or args.crop > 512:
+        raise ValueError("Expected --top >= 1 and --crop between 32 and 512")
+    cand, cand_meta = load_rgb_f32(Path(args.candidate))
+    ref, ref_meta = load_rgb_f32(Path(args.reference))
+    if cand.shape != ref.shape:
+        raise ValueError(f"Shape mismatch: candidate {cand.shape} vs reference {ref.shape}")
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=False)
+    de = delta_e_map(cand, ref)
+    zoom = 512 // args.crop  # Sheets stay within 1552 px, so an image viewer keeps every source pixel.
+    regions = worst_regions(de, args.crop, args.top)
+    for i, region in enumerate(regions, 1):
+        box = np.s_[region["y"]:region["y"] + args.crop, region["x"]:region["x"] + args.crop]
+        a, b = cand[box], ref[box]
+        side = args.crop * zoom
+        sheet = Image.new("RGB", (3 * side + 16, side), (122, 196, 186))
+        for slot, panel in enumerate((a, b, make_diff_heatmap(a, b))):
+            tile = Image.fromarray(np.round(np.clip(panel, 0, 1) * 255).astype(np.uint8))
+            sheet.paste(tile.resize((side, side), Image.Resampling.NEAREST), (slot * (side + 8), 0))
+        name = f"region-{i:02d}.png"
+        sheet.save(out / name)
+        region.update(file=name, mean_delta_e=round(float(region["mean_delta_e"]), 4),
+                      p95_delta_e=round(float(np.percentile(de[box], 95)), 4),
+                      max_delta_e=round(float(de[box].max()), 4))
+    result = {"candidate": cand_meta, "reference": ref_meta, "identical": bool(np.array_equal(cand, ref)),
+              "panels": ["candidate", "reference", "10x absolute error"], "crop": args.crop, "zoom": zoom,
+              "image_mean_delta_e": round(float(de.mean()), 4), "regions": regions}
+    args.out_json = str(out / "inspection.json")
+    return emit_report(args, result, False)
 
 
 def cmd_seams(args: argparse.Namespace) -> int:
@@ -819,6 +877,14 @@ def main() -> int:
     p_cmp.add_argument("--max-delta-e", type=float)
     p_cmp.add_argument("--exact", action="store_true", help="Require exact equality of decoded RGB samples")
     p_cmp.set_defaults(func=cmd_compare)
+
+    p_ins = sub.add_parser("inspect", help="Crop the regions with the highest color error for visual review")
+    p_ins.add_argument("--candidate", required=True)
+    p_ins.add_argument("--reference", required=True)
+    p_ins.add_argument("--out-dir", required=True, help="New directory for the crops and inspection.json")
+    p_ins.add_argument("--top", type=int, default=6)
+    p_ins.add_argument("--crop", type=int, default=128, help="Source pixels per side")
+    p_ins.set_defaults(func=cmd_inspect)
 
     p_seams = sub.add_parser("seams", help="Measure multi-tile seams without a self-comparison")
     p_seams.add_argument("--candidate", required=True)

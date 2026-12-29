@@ -1,0 +1,3 @@
+# Gitignored inputs that a fresh worktree needs. Models/ is linked by .claude/settings.json.
+# Run ./scripts/dev.sh bootstrap in the worktree for its own Python environment.
+golden-dumps/golden_tile_arch_x4_c4.npz

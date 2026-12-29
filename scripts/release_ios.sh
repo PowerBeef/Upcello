@@ -15,7 +15,7 @@ EXPORT_DIR="$OUT_DIR/export"
 EXPORT_PLIST="$OUT_DIR/ExportOptions.plist"
 IPA_PATH="$EXPORT_DIR/Upcello.ipa"
 
-AUDITOR="${UPCELLO_IOS_AUDITOR:-${CODEX_HOME:-$HOME/.codex}/skills/ios-app-store-conformance/scripts/audit_ios_release_bundle.py}"
+AUDITOR="${UPCELLO_IOS_AUDITOR:-$HOME/.claude/skills/ios-app-store-conformance/scripts/audit_ios_release_bundle.py}"
 if [[ ! -f "$AUDITOR" ]]; then
     echo "Missing iOS conformance scanner. Set UPCELLO_IOS_AUDITOR to audit_ios_release_bundle.py." >&2
     exit 1

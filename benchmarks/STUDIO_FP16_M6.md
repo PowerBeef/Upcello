@@ -97,7 +97,7 @@ The strip path normally uses eight split-KV chunks and the larger heap uses four
 
 ## Reproduction and checks
 
-Follow [Compare Studio attention builds](../docs/DEVELOPMENT.md#compare-studio-attention-builds) to preserve a matched control executable and shaders. The candidate timing commands used here were `./scripts/dev.sh bench --compare <control-directory>` and `./scripts/dev.sh bench --profile --runs 6 --cases reference studio-strip studio`. Use `--reference-strip` with the attention QC workflow. Its `summary.md` links per-scene proof sheets and reports cross-heap failures even when the run completes.
+Follow [Compare Studio attention builds](../docs/DEVELOPMENT.md#compare-studio-attention-builds-and-check-lossless-optimizations) to preserve a matched control executable and shaders. The candidate timing commands used here were `./scripts/dev.sh bench --compare <control-directory>` and `./scripts/dev.sh bench --profile --runs 6 --cases reference studio-strip studio`. Use `--reference-strip` with the attention QC workflow. Its `summary.md` links per-scene proof sheets and reports cross-heap failures even when the run completes.
 
 | Local Release executable | SHA-256 |
 |---|---|

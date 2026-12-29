@@ -1,10 +1,34 @@
 # Upcello development workflow review
 
+The [Claude Code review](#claude-code-review-december-2026) covers the current setup. The [Codex review](#codex-review) records the earlier migration.
+
+## Claude Code review, December 2026
+
+Reviewed the checkout at `54e3cc7` on an Apple M6 with 16 GiB, macOS 27.3 and Xcode 27.3. This pass changed the workflow, harness and agent configuration. It ran no model and set no new performance or quality baseline.
+
+| Area | Finding | Change or recommendation |
+|---|---|---|
+| Agent setup | Only Codex had project configuration. Claude Code does not document discovery of `.agents/skills`, and it stops reading AGENTS.md on its own once a CLAUDE.md exists. | Added [CLAUDE.md](../CLAUDE.md) that imports AGENTS.md, `.claude/` and `.mcp.json`. Skills stay in `.agents/skills` and are linked, so both agents share one copy. |
+| Inference boundary | The rule to ask before running a model existed only as text. | A [hook](../.claude/hooks/guard.py) now asks before model, device, release and deletion commands, and refuses overlapping model runs. It matches the usual command forms and is not a sandbox. |
+| Control builds | Controls were copied by hand. A missed bundle or a stale build invalidates the comparison. | Added `dev.sh save-control`, with hashes and a check for sources newer than the build. |
+| Study protocol | An engine change needed several long commands in the right order, each approved separately. | Added `quality_eval.sh study`, which runs exact images before timing and stops at the first failure. |
+| Timing evidence | Receipts lacked power, thermal and memory state. | Added `dev.sh preflight` and recorded host state in benchmark and sustained receipts. |
+| Kernel speed floor | The runtime smoke test failed `verify` intermittently, as it had in the earlier review. One pass times a few milliseconds of GPU work. The same binary read between 7.6 and 24.8 W8A8 TOPS against a floor of 10. Over 14 runs each, the median was 14.2 with the suite's other tests in parallel and 22.5 alone. | The test keeps the best of up to five passes with both floors unchanged. Each pass must still be exact. Do not quote a single smoke reading as performance. |
+| Image review | Proof sheets crop the most detailed area. That can miss the worst error. | Added `quality_eval.sh inspect` for the highest-error regions, with a review skill and agent. |
+| Test evidence | Quiet Xcode logs hid test counts and runtime warnings. | `test` and `check` now print them. `dev.sh results` reads any bundle. |
+| Runtime warning | The December 23 Mac test bundle reports a priority inversion in `Sources/UpcelloCore/TileCheckpointStore.swift`. User-initiated work waits on a utility queue. | Not changed here. Review the queue priority with checkpoint and resume tests. |
+| Tool versions | XcodeGen, ShellCheck and Ruff resolve from whichever copy is first on `PATH`. | Pin versions for this repository so generated projects and lint results do not depend on the machine. |
+| Continuous integration | None. | Add `quick` and `lint` when a runner is chosen. Keep Metal, models, signing and devices local. |
+
+**Tooling.** Keep Axiom, Sosumi, MobileBuildMCP, Impeccable and Apple's `game-porting-skills`, whose Metal 4 residency, synchronization, validation and capture guides match this engine. The Xcode MCP server adds SwiftUI previews and per-file diagnostics. MemoryDetective works as a CLI, so add its MCP server only for a memory investigation. No further plugin is needed.
+
+## Codex review
+
 Reviewed the checkout at `81f377e` and the local Codex setup on an Apple M6 with 16 GiB, macOS 27.3, Xcode 27.3 and MobileBuildMCP 2.7.1. This review covers development workflows, test selection, benchmark integrity, image QC, device handoff and release entry points. It does not certify a release or establish new inference baselines.
 
 **Recommendation.** Keep the existing Apple toolchain and plugins. Use the [project skill and command guide](DEVELOPMENT.md) to separate ordinary changes from live GPU measurements and release work. The [M6 benchmark and image QC study](../benchmarks/STUDIO_FP16_M6.md) documents the serial runs and Studio performance recovery. The [Reference follow-up](../benchmarks/REFERENCE_HEAP_M6.md) covers the heap parity correction.
 
-## Findings and changes
+### Findings and changes
 
 | Area | Finding | Change and recommendation |
 |---|---|---|
@@ -26,14 +50,14 @@ Reviewed the checkout at `81f377e` and the local Codex setup on an Apple M6 with
 | Release workflow | Source-build instructions invoked a signing and notarization script. The iOS script ran one of two required scanners and could use stale generated project settings. | Keep routine builds unsigned. Regenerate before archive, clear diagnostic flags, run both IPA checks with expected identity and build, and inspect warnings. The Mac distribution guide and README include Codex TOML examples. No distribution was performed. |
 | Audio QC | The product, input types, runtime, metrics and tests implement image super-resolution. The audio reference is to sibling Vocello. | Keep image fidelity, color, seams, metadata and checkpoints as the QC scope. No audio plugin or synthetic audio harness is warranted in this repository. |
 
-## Tooling decisions
+### Tooling decisions
 
 - **Keep** Axiom, Sosumi, MobileBuildMCP, MemoryDetective, Codex Computer Use, Impeccable, local Metal validation and capture skills, the asc skills and CLI, iOS conformance, GitHub and Hugging Face. They cover the observed workflows. The installed versions and tool names matter more than a marketplace listing.
 - **Added locally** the Upcello verification skill, extra workflows in the existing MCP server, ShellCheck and Ruff gates using installed executables, and ignored trace/result artifacts. No global plugin installations, token changes or sandbox overrides were needed. Apple Silicon Homebrew is assumed for the server path.
 - **Optional** enable MobileBuildMCP debugging on a specific LLDB investigation. Add an Apple Silicon CI lane for `quick` and `lint` when a runner is chosen. Keep hardware, private fixtures, signing and device jobs explicitly selected and serial. The repository currently has no CI configuration. No hosted jobs or scheduled automations were enabled.
 - **Avoid** a second Xcode integration, automatic server startup from an unsigned build, third-party image hosting, or sending local photos and models to a cloud evaluator. The connected plugin directory did not reveal a gap requiring another installation. The app's existing Copy JSON button remains for JSON clients. Use the README example for Codex TOML.
 
-## Evidence and remaining priorities
+### Evidence and remaining priorities
 
 The observations below record the original workflow audit. The [Studio migration report](../benchmarks/STUDIO_ONLY_M6.md) supersedes its model selection and timing guidance.
 

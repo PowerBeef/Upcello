@@ -1,0 +1,3 @@
+interface:
+  display_name: "Upcello Image Review"
+  short_description: "Locate and explain image differences"

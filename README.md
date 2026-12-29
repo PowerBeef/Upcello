@@ -224,7 +224,7 @@ cd Upcello
 
 `project.yml` is the single source of truth for the Xcode project, `./scripts/dev.sh check` compiles all four Metal 4.1 shader libraries with `-Werror`, builds macOS and iOS targets in Release, and runs the test and GPU smoke suites.
 
-→ [Development, Codex setup and quality gates](docs/DEVELOPMENT.md) · [Architecture](docs/ARCHITECTURE.md) · [Model Spec](docs/MODEL_SPEC.md) · [Runtime Engine](docs/RUNTIME_ENGINE.md) · [Design System](docs/DESIGN_SYSTEM.md) · [Benchmarks](benchmarks/HISTORY.md) · [Quality Report](benchmarks/QUALITY_REPORT.md) · [Roadmap](docs/ROADMAP.md)
+→ [Development, agent setup and quality gates](docs/DEVELOPMENT.md) · [Architecture](docs/ARCHITECTURE.md) · [Model Spec](docs/MODEL_SPEC.md) · [Runtime Engine](docs/RUNTIME_ENGINE.md) · [Design System](docs/DESIGN_SYSTEM.md) · [Benchmarks](benchmarks/HISTORY.md) · [Quality Report](benchmarks/QUALITY_REPORT.md) · [Roadmap](docs/ROADMAP.md)
 
 Run `./scripts/dev.sh storage` to inspect local disk use. The [storage maintenance guide](docs/DEVELOPMENT.md#storage-maintenance) covers previewing and clearing compiler caches and old QC outputs.
 

@@ -1,6 +1,6 @@
-# Developing Upcello in Codex
+# Developing Upcello
 
-Start in the repository root. Use [AGENTS.md](../AGENTS.md) for hardware, numerical and release constraints. See the [workflow review](WORKFLOW_REVIEW.md) for the migration findings, evidence and remaining work.
+Start in the repository root. Use [AGENTS.md](../AGENTS.md) for hardware, numerical and release constraints. The same scripts and skills serve Claude Code, Codex and manual work. See the [workflow review](WORKFLOW_REVIEW.md) for the findings, evidence and remaining work.
 
 ## Set up this checkout
 
@@ -15,12 +15,31 @@ Use Xcode 27.2 or newer with the Metal 4.1 toolchain, XcodeGen and uv. ShellChec
 
 Bootstrap syncs the packer's Python 3.12 environment from the tracked lock and can download packages. Run it on first setup or after a dependency change. All NumPy, PyTorch, packer and QC commands use `tools/model-packer/.venv/bin/python`. For intentional dependency edits, run `uv lock --directory tools/model-packer`, inspect the lock diff and bootstrap again.
 
-The [project configuration](../.codex/config.toml) uses the Apple Silicon Homebrew path for MobileBuildMCP. Check it with `codex mcp get mobilebuildmcp`. Codex loads [project MCP configuration](https://developers.openai.com/codex/mcp/) in trusted projects. Use a fresh session if the current tool list predates the change. The [repository skill](../.agents/skills/upcello-verify/SKILL.md) can be invoked with `$upcello-verify`. See [Codex skills](https://developers.openai.com/codex/skills/) for discovery.
+### Claude Code
 
-1. For an interactive Xcode session call MobileBuildMCP `session_show_defaults` before any build, then `session_set_defaults` using the absolute path to `Upcello.xcodeproj`, the intended scheme and `Release`. Keep device IDs and DerivedData settings local. Choose `UpcelloMac` for core tests and `UpcelloiOS` for the app. `UpcelloMacUITests` is a separate scheme.
+[CLAUDE.md](../CLAUDE.md) imports AGENTS.md and adds the Claude-only notes. Accept the project's MCP server prompt on first use. Install the plugins listed in [settings.json](../.claude/settings.json) with `/plugin` if they are missing, since a project can enable them but does not install them.
+
+| File | Purpose |
+|---|---|
+| [`.mcp.json`](../.mcp.json) | MobileBuildMCP with the workflows this project uses and defaults for the UpcelloMac scheme, Release and `build/DerivedData`. It replaces a user-level server of the same name here. |
+| [`guard.py`](../.claude/hooks/guard.py) | Runs before tool calls. Asks before model runs, device tests, releases, uploads and `--apply` deletions. Refuses a second model run, timing under Metal validation, and edits to generated projects, weights and the golden oracle. |
+| [`after_edit.py`](../.claude/hooks/after_edit.py) | Reports Ruff and ShellCheck findings on the edited file and reminds you to regenerate the project. |
+| [`.claude/agents`](../.claude/agents) | Two read-only reviewers, one for Metal changes and one for images. |
+| [`metal-runtime.md`](../.claude/rules/metal-runtime.md) | Loads when Claude opens the kernels or engine. Asks for a control before the first edit. |
+| [`.worktreeinclude`](../.worktreeinclude) | Copies the golden NPZ into new worktrees. Settings link `Models/` instead of copying it. |
+
+The guard recognizes the usual forms of these commands. It is a reminder at the right moment, not a sandbox. Test changes to it with `./scripts/dev.sh quick`.
+
+### Codex
+
+The [project configuration](../.codex/config.toml) uses the Apple Silicon Homebrew path for MobileBuildMCP. Check it with `codex mcp get mobilebuildmcp`. Codex loads [project MCP configuration](https://developers.openai.com/codex/mcp/) in trusted projects. Use a fresh session if the current tool list predates the change. Invoke the [repository skills](../.agents/skills) with `$upcello-verify`, `$upcello-kernel-change` and `$upcello-image-review`. See [Codex skills](https://developers.openai.com/codex/skills/) for discovery.
+
+### Working with either agent
+
+1. For an interactive Xcode session call MobileBuildMCP `session_show_defaults` before any build, then `session_set_defaults` using the absolute path to `Upcello.xcodeproj`, the intended scheme and `Release`. Keep device IDs and DerivedData settings local. Choose `UpcelloMac` for core tests and `UpcelloiOS` for the app. `UpcelloMacUITests` is a separate scheme. Claude Code already receives these defaults from `.mcp.json`. Confirm them, then pass a scheme only for iOS or UI tests.
 2. Use Axiom for platform guidance, Sosumi for declarations, and the selected Xcode SDK for exact type checking. Use MemoryDetective and Axiom profiling tools on targeted traces. A 512 MiB activation heap is only part of the process footprint.
 3. Run the scripts below for reproducible gates. Use the narrow command in an approved environment if Xcode services, caches or Metal access are sandboxed. Keep approval policies and global Codex settings unchanged.
-4. Use Codex Computer Use for native visual checks and MobileBuildMCP for simulator snapshots. Confirm inference permission before running end-to-end UI flows. For manual MCP integration, the [README](../README.md#install-and-requirements) shows an opt-in workspace for images. Development does not require a running Upcello MCP server.
+4. Use the agent's computer-use tool for native visual checks and MobileBuildMCP for simulator snapshots. Confirm inference permission before running end-to-end UI flows. For manual MCP integration, the [README](../README.md#install-and-requirements) shows an opt-in workspace for images. Development does not require a running Upcello MCP server.
 
 ## Select a verification path
 
@@ -33,10 +52,11 @@ The [project configuration](../.codex/config.toml) uses the Apple Silicon Homebr
 | Mac model management UI | `UpcelloMacUITests/UpcelloMacSmokeUITests/test02_ResponsiveWindowSizeMatrix` in the `UpcelloMacUITests` Release scheme | Use local ad hoc signing for the XCTest runner. Check actual sizes in attachment names because the window manager may ignore a resize. |
 | iOS test changes | `./scripts/dev.sh ios-test-build` | Unsigned app and hosted/UI test bundles in `build/DerivedData-iOSTests`. No install or execution |
 | Selected Mac tests | `./scripts/dev.sh test -only-testing:UpcelloCoreTests/UpcelloCoreTests` | Fast owned-target overrides within Release. Quote function selectors ending in `()` |
+| A finished test run | `./scripts/dev.sh results [bundle.xcresult]` | Passed, failed and skipped counts, failure messages and runtime warnings. Uses the newest bundle by default |
 | Shaders or runtime | `./scripts/dev.sh metal-check`, then `./scripts/dev.sh runtime-test` | Offline MSL 4.1 with warnings as errors, then SwiftPM tests including live kernel smoke on supported hardware |
 | Integrated changes | `./scripts/dev.sh check`, or `./scripts/dev.sh verify` to include quick first | Regeneration, shader compilation, runtime tests, CLI build, Mac core tests, generic iOS build, doctor and kernel smoke. No signing or upload |
 
-Normal core tests leave the two live Studio tests disabled by default. Keep `UPCELLO_RUN_LIVE_*` and `TEST_RUNNER_UPCELLO_RUN_LIVE_*` unset during ordinary checks. Neither `check` nor `verify` qualifies physical iOS, Mac UI, upstream parity or signed releases. A successful Swift Testing run includes the Swift Testing totals, even if the XCTest preamble mentions zero cases. For Xcode tests, inspect the result bundle with `xcrun xcresulttool get test-results summary --path <bundle.xcresult>`. Check passed and skipped counts against the selection.
+Normal core tests leave the two live Studio tests disabled by default. Keep `UPCELLO_RUN_LIVE_*` and `TEST_RUNNER_UPCELLO_RUN_LIVE_*` unset during ordinary checks. Neither `check` nor `verify` qualifies physical iOS, Mac UI, upstream parity or signed releases. A successful Swift Testing run includes the Swift Testing totals, even if the XCTest preamble mentions zero cases. `test`, `check` and `mac-check` end with the Xcode test counts and any runtime warnings, and fail if no test passed. Check passed and skipped counts against the selection.
 
 ## Storage maintenance
 
@@ -81,9 +101,20 @@ The existing packer archive defaults to `golden-dumps/golden_tile_arch_x4_c4.npz
 
 Use `compare --candidate FILE --reference FILE` on existing files. Optional `--min-psnr`, `--min-ms-ssim`, `--max-delta-e` and `--exact` return a failing exit status on unmet criteria and include `failed_checks` in JSON. Set limits from a matched control. Exact comparison covers decoded RGB values after color conversion and clipping. File images are compared in 8-bit sRGB and raw tensors in normalized RGB. Keep the native ImageIO tests for 16-bit, alpha, metadata and HDR. The PSNR identity sentinel is 99 dB. For large photos, prefer representative crops for full-reference metrics. Use `seams --candidate FILE` for the full multi-tile output. A single tile has no boundaries, so this command fails if none could be measured.
 
+Use `inspect` to see where two images differ. It crops the regions with the highest mean ΔE₀₀ and shows candidate, reference and a 10× difference at whole-pixel zoom. The proof sheets from the suites use one detailed crop, which can miss a local defect. The output directory must be new.
+
+```sh
+./scripts/quality_eval.sh inspect \
+  --candidate golden-dumps/prepared/golden_bicubic.f32 \
+  --reference golden-dumps/prepared/golden_tile_rgb.f32 \
+  --out-dir build/image-review/bicubic
+```
+
 Weights live in ignored `Models/packed`. Use `./scripts/quality_eval.sh fetch studio` for production. Add `reference` only for offline comparisons. The downloader checks `config/model-catalog.json` for Studio and `tools/quality-harness/reference-model.json` for the optional offline control. Fetching both downloads up to 12.33 GB, resumes incomplete downloads and checks bytes and SHA-256 before exposing each container. Keep partial downloads local. A mismatched existing file is left for inspection. Set `UPCELLO_MODELS_DIR` for audits and benchmarks that use another directory. The downloader and the live checkpoint test use the repository folder.
 
 ## Run only with inference approval
+
+Start with `./scripts/dev.sh preflight`. It checks power, Low Power Mode, thermal and memory pressure, validation variables, CLI eligibility and other active engines without loading a model. Benchmark and sustained receipts now record the same host state, so a slow run can be checked against its conditions.
 
 Run one model job at a time. Check the CLI `doctor --json` for eligibility and an active engine lease. Avoid other GPU workloads. The 16 GiB development host cannot run two model processes concurrently. Never use a simulator for timing or model parity.
 
@@ -94,6 +125,7 @@ Run one model job at a time. Check the CLI `doctor --json` for eligibility and a
 | One strip-heap run | `UPCELLO_TIERS=studio UPCELLO_STRIP_512=1 ./scripts/quality_eval.sh oracle golden-dumps/strip` | Studio at 512 MiB in its own directory |
 | Photo export | `./scripts/quality_eval.sh photo input.png golden-dumps/photo 4 4` | Studio and a Pillow bicubic baseline, independent of PyTorch |
 | Hardware timing | `./scripts/dev.sh bench` | CLI rebuild and serial Studio 768 and Studio 512. One warm-up and three samples per case, each saved under a unique `build/benchmarks/` directory |
+| Engine change | `./scripts/quality_eval.sh study --control build/controls/NAME --label LABEL` | Exact 56-tile suite, then sustained exports in both orders and their pooled summary under `golden-dumps/LABEL-YYYYMMDD/` |
 | Device evidence | `./scripts/ios_device_verify.sh --device DEVICE_ID` | Signs and installs on the selected provisioned device, runs real model and UI tests, then makes fresh Mac strip references. Use the device identifier from MobileBuildMCP. Allow for provisioning and several GB on device |
 
 Rebuild with `./scripts/dev.sh cli` before QC or physical-device comparisons. Use a distinct output directory for retained audit reports. `UPCELLO_CLI_BIN` selects another built executable for these checks. `--skip-4k-soak` omits that device comparison. `--ui-only` still upscales via UI and needs an installed model. It produces UI evidence only.
@@ -132,9 +164,24 @@ The [M6 VAE probe](../benchmarks/STUDIO_VAE_M6.md#reproduction) alternates the t
 3. For changes to dispatch or memory layout, compare each Studio heap byte for byte with its control. Run Metal API validation separately. Keep the offline BF16 output as a common image reference. A stable QC build can be checked against its saved, independently verified outputs when the change affects only Studio.
 4. Keep raw images, control builds and full logs in ignored local directories. Check in aggregate results and anonymized timing or hash tables. State which platforms actually ran the code.
 
+### Run the complete comparison
+
+Save the control before the first source edit, because the next build replaces it. The command copies the Studio CLI and, if present, the offline Reference build. It records hashes, the commit and any source newer than the build. Rebuild and save again if it reports newer sources.
+
+```sh
+./scripts/dev.sh save-control ff-reduction
+# edit, then
+./scripts/dev.sh cli
+./scripts/build_offline_qc.sh
+./scripts/dev.sh preflight
+./scripts/quality_eval.sh study --control build/controls/ff-reduction-YYYYMMDD-HHMMSS --label ff-reduction --dry-run
+```
+
+Remove `--dry-run` after inference approval. The study stops at the first failure, so a changed image never reaches the timing stage. It covers 56 single tiles and eight 25-tile exports. Use `--images-only` to skip timing. Use `--accept-host` only to record a run under known unfavorable conditions. The sections below explain each stage and how to run it alone.
+
 ### Compare Studio attention builds and check lossless optimizations
 
-After inference approval, save a known control before rebuilding. Keep its matching shader bundle beside the executable. Benchmark, attention and Reference receipts include `metallib_sha256` for the compiled library in the Release CLI layout. Shader-only comparisons can use identical executables when both libraries are present and differ. Use a fresh directory for every run. The following example expects the previous production and offline builds to be present. Keep the shader libraries in separate directories because their filenames match.
+`save-control` performs the copies shown here. Keep a control's matching shader bundle beside its executable. Benchmark, attention and Reference receipts include `metallib_sha256` for the compiled library in the Release CLI layout. Shader-only comparisons can use identical executables when both libraries are present and differ. Use a fresh directory for every run. The following example expects the previous production and offline builds to be present. Keep the shader libraries in separate directories because their filenames match.
 
 ```sh
 products=build/DerivedData/Build/Products/Release

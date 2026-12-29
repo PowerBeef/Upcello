@@ -1,0 +1,3 @@
+interface:
+  display_name: "Upcello Kernel Change"
+  short_description: "Prove a Metal change against a saved control"

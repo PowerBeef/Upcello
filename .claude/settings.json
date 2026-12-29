@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "env": {
+    "BASH_DEFAULT_TIMEOUT_MS": "600000"
+  },
+  "permissions": {
+    "ask": [
+      "Bash(./scripts/ios_device_verify.sh *)",
+      "Bash(./scripts/release_ios.sh *)",
+      "Bash(./scripts/release_macos.sh *)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|Edit|Write|NotebookEdit|mcp__MobileBuildMCP__(test|build_run)_.*|mcp__xcode__RunSomeTests)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/guard.py"],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/after_edit.py"],
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  },
+  "worktree": {
+    "baseRef": "head",
+    "symlinkDirectories": ["Models"]
+  },
+  "extraKnownMarketplaces": {
+    "axiom-marketplace": { "source": { "source": "github", "repo": "CharlesWiltgen/Axiom" } },
+    "sosumi-ai": { "source": { "source": "github", "repo": "NSHipster/sosumi.ai" } },
+    "impeccable": { "source": { "source": "github", "repo": "pbakaus/impeccable" } },
+    "game-porting-toolkit": { "source": { "source": "github", "repo": "apple/game-porting-toolkit" } }
+  },
+  "enabledPlugins": {
+    "axiom@axiom-marketplace": true,
+    "sosumi@sosumi-ai": true,
+    "impeccable@impeccable": true,
+    "game-porting-skills@game-porting-toolkit": true
+  }
+}

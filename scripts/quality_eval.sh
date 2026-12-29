@@ -15,11 +15,12 @@ shift || true
 case "$MODE" in
     prepare) exec "$PYTHON_BIN" "$HARNESS/fixtures.py" "$@" ;;
     fetch) exec "$PYTHON_BIN" "$HARNESS/fetch_models.py" "$@" ;;
-    compare|seams) exec "$PYTHON_BIN" "$HARNESS/upcello_quality_eval.py" "$MODE" "$@" ;;
+    compare|seams|inspect) exec "$PYTHON_BIN" "$HARNESS/upcello_quality_eval.py" "$MODE" "$@" ;;
     reference) exec "$PYTHON_BIN" "$HARNESS/reference_qc.py" --cli "$QC_BIN" "$@" ;;
     attention) exec "$PYTHON_BIN" "$HARNESS/attention_qc.py" --reference-cli "$QC_BIN" --cli "$CLI_BIN" "$@" ;;
     sustained) exec "$PYTHON_BIN" "$HARNESS/sustained.py" --reference-cli "$QC_BIN" --cli "$CLI_BIN" "$@" ;;
     sustained-summary) exec "$PYTHON_BIN" "$HARNESS/sustained_summary.py" "$@" ;;
+    study) exec "$PYTHON_BIN" "$HARNESS/study.py" "$@" ;;
     oracle|photo)
         [[ -x "$CLI_BIN" ]] || { echo "Missing $CLI_BIN. Run ./scripts/dev.sh cli" >&2; exit 1; }
         args=(--reference-cli "$QC_BIN" --cli "$CLI_BIN" --models-dir "${UPCELLO_MODELS_DIR:-Models/packed}" --tiers "${UPCELLO_TIERS:-studio}")
@@ -37,8 +38,8 @@ case "$MODE" in
         exec "$PYTHON_BIN" "$HARNESS/upcello_quality_eval.py" audit-tiers "${args[@]}" --out-dir "$out"
         ;;
     help|-h|--help)
-        echo "Usage: $0 {prepare|fetch|oracle|photo|attention|reference|sustained|sustained-summary|compare|seams} ..."
-        echo "Oracle, photo, attention, reference and sustained run model inference. See docs/DEVELOPMENT.md."
+        echo "Usage: $0 {prepare|fetch|oracle|photo|attention|reference|sustained|sustained-summary|study|compare|inspect|seams} ..."
+        echo "Oracle, photo, attention, reference, sustained and study run model inference. See docs/DEVELOPMENT.md."
         ;;
-    *) echo "Usage: $0 {prepare|fetch|oracle|photo|attention|reference|sustained|sustained-summary|compare|seams} ..." >&2; exit 2 ;;
+    *) echo "Usage: $0 {prepare|fetch|oracle|photo|attention|reference|sustained|sustained-summary|study|compare|inspect|seams} ..." >&2; exit 2 ;;
 esac

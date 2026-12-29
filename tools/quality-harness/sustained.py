@@ -12,6 +12,7 @@ import time
 from PIL import Image
 
 from fixtures import MODELS, metallib_sha256, require_distinct_builds, sha256, verify_models
+from preflight import host_conditions
 
 
 def analyze(events, tier):
@@ -132,7 +133,8 @@ def run(args):
         hardware = {k: doctor["result"][k] for k in ("deviceName", "physicalMemoryGiB")}
         if report.setdefault("hardware", hardware) != hardware:
             raise ValueError("Hardware changed between runs")
-        row = export(cli, model, tier, args.input, root / f"{i}-{name}.png")
+        host = host_conditions()
+        row = dict(host=host, **export(cli, model, tier, args.input, root / f"{i}-{name}.png"))
         report["runs"].append(dict(build=name, **row))
         save()
         print(f"{i} {name}  {row['wall_ms']:.1f} ms wall  {row['gpu_ms']:.1f} ms GPU", flush=True)

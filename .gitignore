@@ -32,7 +32,8 @@ xcuserdata/
 *.trace/
 *.gputrace/
 *.memgraph
-Models/
+# No trailing slash, so the symlink in a worktree is ignored too.
+/Models
 golden-dumps/
 
 # Python tooling (tools/model-packer)
@@ -48,3 +49,8 @@ __pycache__/
 .mobilebuildmcp/config.yaml
 .playwright-mcp/
 buildServer.json
+
+# Claude Code local state
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md

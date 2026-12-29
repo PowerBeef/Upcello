@@ -107,6 +107,7 @@ def test_sustained_reverses_order_and_fails_on_any_png_change(monkeypatch, tmp_p
     monkeypatch.setattr(sustained, "export", fake_export)
     hardware = dict(eligible=True, deviceName="Test GPU", physicalMemoryGiB=16)
     monkeypatch.setattr(sustained.subprocess, "check_output", lambda _: json.dumps(dict(ok=True, result=hardware)))
+    monkeypatch.setattr(sustained, "host_conditions", lambda: {})
     if mismatch:
         with pytest.raises(SystemExit, match="PNG bytes differ"):
             sustained.run(args)

@@ -132,3 +132,29 @@ def test_catalog_and_product_facts():
         assert round(catalog["bytes"] / 1e9, 2) == entry["downloadSizeGB"]
         assert catalog["downloadURL"] == f"https://huggingface.co/{model['packagedHostRepo']}/resolve/main/{catalog['filename']}"
         assert len(bytes.fromhex(catalog["sha256"])) == 32
+
+
+def test_inspect_crops_the_injected_error_at_whole_pixels(monkeypatch, tmp_path, capsys):
+    reference = np.full((1024, 1024, 3), 0.5, np.float32)
+    candidate = reference.copy()
+    candidate[600:640, 200:240, 0] = 0.9
+    paths = {}
+    for name, array in (("candidate", candidate), ("reference", reference)):
+        paths[name] = tmp_path / f"{name}.f32"
+        array.transpose(2, 0, 1).tofile(paths[name])
+    out = tmp_path / "crops"
+    base = ["inspect", "--reference", paths["reference"]]
+    assert invoke(monkeypatch, *base, "--candidate", paths["candidate"], "--out-dir", out) == 0
+    report = json.loads((out / "inspection.json").read_text())
+    first = report["regions"][0]
+    assert not report["identical"]
+    assert first["x"] <= 200 and first["x"] + 128 >= 240 and first["y"] <= 600 and first["y"] + 128 >= 640
+    # Every retained crop overlaps the only damaged area, so clean areas are never padded in.
+    assert all(region["mean_delta_e"] > 0 for region in report["regions"])
+    with Image.open(out / first["file"]) as sheet:
+        assert sheet.size == (1552, 512)
+    assert invoke(monkeypatch, *base, "--candidate", paths["reference"], "--out-dir", tmp_path / "same") == 0
+    same = json.loads((tmp_path / "same/inspection.json").read_text())
+    assert same["identical"] and same["regions"] == []
+    with pytest.raises(SystemExit):
+        invoke(monkeypatch, *base, "--candidate", paths["candidate"], "--out-dir", out)
