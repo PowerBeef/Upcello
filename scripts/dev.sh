@@ -217,7 +217,8 @@ case "$CMD" in
         export TEST_RUNNER_UPCELLO_RUN_LIVE_STREAM_TEST=1 TEST_RUNNER_UPCELLO_RUN_LIVE_CHECKPOINT_TEST=1
         run_dir="$(mktemp -d "$PROJECT_DIR/build/live-tests.XXXXXX")"
         echo "Live Studio receipts: $run_dir"
-        for test in Phase2DRuntimeIOAndPipelineTests/liveStudioStreamingPNGParity M5iOSCheckpointAndPolicyTests/liveMetal4MultiTileCheckpointResumeBitExact; do
+        for test in Phase2DRuntimeIOAndPipelineTests/liveStudioStreamingPNGParity M5iOSCheckpointAndPolicyTests/liveMetal4MultiTileCheckpointResumeBitExact \
+            M5iOSCheckpointAndPolicyTests/liveCheckpointedExportDrainsPendingWrites; do
             result="$run_dir/${test##*/}.xcresult"
             xcodebuild -quiet -project Upcello.xcodeproj -scheme UpcelloMac -configuration Release \
                 -destination "platform=macOS,arch=arm64" -derivedDataPath "$DERIVED_DATA" \

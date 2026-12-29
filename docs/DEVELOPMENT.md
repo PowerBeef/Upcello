@@ -56,7 +56,7 @@ The [project configuration](../.codex/config.toml) uses the Apple Silicon Homebr
 | Shaders or runtime | `./scripts/dev.sh metal-check`, then `./scripts/dev.sh runtime-test` | Offline MSL 4.1 with warnings as errors, then SwiftPM tests including live kernel smoke on supported hardware |
 | Integrated changes | `./scripts/dev.sh check`, or `./scripts/dev.sh verify` to include quick first | Regeneration, shader compilation, runtime tests, CLI build, Mac core tests, generic iOS build, doctor and kernel smoke. No signing or upload |
 
-Normal core tests leave the two live Studio tests disabled by default. Keep `UPCELLO_RUN_LIVE_*` and `TEST_RUNNER_UPCELLO_RUN_LIVE_*` unset during ordinary checks. Neither `check` nor `verify` qualifies physical iOS, Mac UI, upstream parity or signed releases. A successful Swift Testing run includes the Swift Testing totals, even if the XCTest preamble mentions zero cases. `test`, `check` and `mac-check` end with the Xcode test counts and any runtime warnings, and fail if no test passed. Check passed and skipped counts against the selection.
+Normal core tests leave the three live Studio tests disabled by default. Keep `UPCELLO_RUN_LIVE_*` and `TEST_RUNNER_UPCELLO_RUN_LIVE_*` unset during ordinary checks. Neither `check` nor `verify` qualifies physical iOS, Mac UI, upstream parity or signed releases. A successful Swift Testing run includes the Swift Testing totals, even if the XCTest preamble mentions zero cases. `test`, `check` and `mac-check` end with the Xcode test counts and any runtime warnings, and fail if no test passed. Check passed and skipped counts against the selection.
 
 ## Storage maintenance
 
@@ -120,7 +120,7 @@ Run one model job at a time. Check the CLI `doctor --json` for eligibility and a
 
 | Goal | Command | Result |
 |---|---|---|
-| Live Studio integration | `./scripts/dev.sh live-test` | Two sequential Release tests for PNG streaming and checkpoint resume. Separate result bundles under `build/live-tests.*` must each show one pass |
+| Live Studio integration | `./scripts/dev.sh live-test` | Three sequential Release tests for PNG streaming, checkpoint resume and an export that saves checkpoints in the background as the iOS app does. Separate result bundles under `build/live-tests.*` must each show one pass |
 | Matched golden tile | `./scripts/quality_eval.sh oracle` | Studio against the saved PyTorch float32 output, with proof sheet, JSON and Markdown in `golden-dumps/quality-oracle` |
 | One strip-heap run | `UPCELLO_TIERS=studio UPCELLO_STRIP_512=1 ./scripts/quality_eval.sh oracle golden-dumps/strip` | Studio at 512 MiB in its own directory |
 | Photo export | `./scripts/quality_eval.sh photo input.png golden-dumps/photo 4 4` | Studio and a Pillow bicubic baseline, independent of PyTorch |

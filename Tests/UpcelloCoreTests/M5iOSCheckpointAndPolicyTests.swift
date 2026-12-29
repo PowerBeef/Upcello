@@ -415,6 +415,100 @@ struct M5iOSCheckpointAndPolicyTests {
         await engine.unloadModel()
     }
 
+    @Test("Live checkpointed export waits for a pending write at raised priority, matches a plain export and resumes bit-exact",
+          .enabled(if: ProcessInfo.processInfo.environment["UPCELLO_RUN_LIVE_CHECKPOINT_TEST"] == "1",
+                   "Run scripts/dev.sh live-test with Studio installed"))
+    func liveCheckpointedExportDrainsPendingWrites() async throws {
+        let studioURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Models/packed/kandinsky-sr2-studio.upcello")
+        try #require(FileManager.default.fileExists(atPath: studioURL.path), "Missing Studio in Models/packed")
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("upcello-live-drain-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let inputURL = tmpRoot.appendingPathComponent("live_export.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: inputURL)
+
+        // 384x384 at x4 is 1536x1536 in 2x2 tiles, so tile 2 also emits finished rows into its checkpoint.
+        let side = 384
+        var rgb = [Float](repeating: 0, count: side * side * 3)
+        for y in 0..<side {
+            for x in 0..<side {
+                let p = (y * side + x) * 3
+                rgb[p + 0] = Float(x) / Float(side - 1)
+                rgb[p + 1] = Float(y) / Float(side - 1)
+                rgb[p + 2] = 0.25 + 0.5 * Float((x &* 3 + y &* 5) % 97) / 97.0
+            }
+        }
+        let decoded = UpcelloDecodedImage(
+            width: side, height: side, originalBitDepth: 8, hasAlpha: false, rgbHWC: rgb, alphaPlane: nil,
+            colorSpaceICCData: nil, colorSpaceName: nil, properties: nil, gainMap: nil
+        )
+        let engine = UpcelloInferenceEngine()
+
+        // 1. Plain export
+        let plain = try await UpcelloImagePipeline.upscaleInMemory(
+            decoded: decoded, inputPath: inputURL.path, modelURL: studioURL, scale: .x4,
+            forceStrip512MiB: true, engine: engine
+        )
+        #expect(plain.summary.totalTiles == 4)
+
+        // 2. Same export with checkpoints, through the call the iOS app makes. A checkpoint write normally ends
+        // long before the next tile needs the ring, so hold the queue until something waits on it.
+        let store = UpcelloTileCheckpointStore(rootDirectory: tmpRoot.appendingPathComponent("Checkpoints", isDirectory: true))
+        let copyURL = tmpRoot.appendingPathComponent("CheckpointsAfterTile3", isDirectory: true)
+        let writer = AsyncCheckpointWriter(store: store)
+        let heldPriority = OSAllocatedUnfairLock<(start: Int32, end: Int32)>(initialState: (-1, -1))
+        let checkpointed = try await UpcelloImagePipeline.upscaleInMemory(
+            decoded: decoded, inputPath: inputURL.path, modelURL: studioURL, scale: .x4,
+            forceStrip512MiB: true, checkpointStore: store, engine: engine,
+            onTileProgress: { completed, _, _ in
+                if completed == 2 {
+                    // Progress is reported just before the engine queues this tile's checkpoint behind the held write.
+                    Self.smallWrite(on: writer) {
+                        let start = Self.effectiveThreadPriority()
+                        let deadline = ContinuousClock.now + .seconds(20)
+                        while Self.effectiveThreadPriority() <= start, ContinuousClock.now < deadline {
+                            usleep(1_000)
+                        }
+                        heldPriority.withLock { $0 = (start, Self.effectiveThreadPriority()) }
+                    }
+                } else if completed == 3 {
+                    // Tile 3 has just changed the ring, so tile 2's checkpoint must already be complete on disk.
+                    try? FileManager.default.copyItem(at: store.rootDirectory, to: copyURL)
+                }
+            },
+            checkpointWriter: writer
+        )
+        let held = heldPriority.withLock { $0 }
+        #expect(held.start >= 0 && held.end > held.start, "Held write stayed at \(held.start) while the engine waited")
+        #expect(writer.lastErrorDescription == nil)
+        #expect(writer.completedWriteCount == 4, "Expected the held write and the checkpoints for tiles 1 to 3")
+        let checkpointedMatches = checkpointed.rgbHWC == plain.rgbHWC
+        #expect(checkpointedMatches, "Saving checkpoints changed the export")
+
+        // 3. Resume from tile 2's checkpoint. Any tile 3 data in it would be blended twice here.
+        let copy = UpcelloTileCheckpointStore(rootDirectory: copyURL)
+        let saved = try #require(copy.listResumableCheckpoints().first { $0.inputFilename == inputURL.lastPathComponent })
+        #expect(saved.completedTiles == 2)
+        #expect(saved.emittedRows > 0)
+        #expect(store.loadManifest(jobID: saved.jobID) == nil, "A finished export must remove its checkpoint")
+        let resumedTiles = OSAllocatedUnfairLock(initialState: 0)
+        let resumed = try await UpcelloImagePipeline.upscaleInMemory(
+            decoded: decoded, inputPath: inputURL.path, modelURL: studioURL, scale: .x4,
+            forceStrip512MiB: true, checkpointStore: copy, resumeManifest: saved, engine: engine,
+            onTileProgress: { _, _, _ in resumedTiles.withLock { $0 += 1 } }
+        )
+        #expect(resumedTiles.withLock { $0 } == 2, "Resume must run only tiles 3 and 4")
+        let resumedMatches = resumed.rgbHWC == plain.rgbHWC
+        #expect(resumedMatches, "Resuming from tile 2's checkpoint changed the export")
+        await engine.unloadModel()
+    }
+
     // MARK: - 5. Phase 0A (R1): Active-Band Ring Persistence, Alternating Slots & Crash Safety
 
     @Test("Active-band ring checkpoint persists only active modulo rows (incl. wrap-around), alternates ring.a/ring.b, survives mid-write crash, and loads legacy ring.bin")
