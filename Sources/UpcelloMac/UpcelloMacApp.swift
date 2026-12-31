@@ -12,6 +12,8 @@ struct UpcelloMacApp: App {
         WindowGroup {
             MacRootView(store: studioStore)
                 .preferredColorScheme(.dark)
+                // Without this, every file opened from outside the app gets its own window.
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 .onAppear {
                     appDelegate.store = studioStore
                     appDelegate.onOpenURLs = { urls in

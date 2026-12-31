@@ -80,6 +80,7 @@ public enum MacSettingsCategory: String, CaseIterable, Identifiable, Hashable, S
 public struct WatchFolderLogEntry: Identifiable, Sendable {
     public enum Status: Sendable {
         case waiting
+        case upscaling
         case succeeded
         case cancelled
         case failed
@@ -88,8 +89,8 @@ public struct WatchFolderLogEntry: Identifiable, Sendable {
     public let id = UUID()
     public let timestamp: Date
     public let filename: String
-    public let message: String
-    public let status: Status
+    public var message: String
+    public var status: Status
 }
 
 /// Work that has the GPU engine. A job stays active until the engine has let go of it, including while it is
@@ -1281,8 +1282,11 @@ final class StudioStore {
 
             // A separate task, so cancelling this image doesn't also stop watching the folder.
             let jobID = beginJob(.watchItem)
-            let itemTask = Task { [engine] in
-                try await engine.runBatch([url], cfg, "UpcelloMac-Watch") { _ in }
+            let itemTask = Task { [weak self, engine, waitingEntryID] in
+                try await engine.runBatch([url], cfg, "UpcelloMac-Watch") { event in
+                    guard let waitingEntryID, case .started = event else { return }
+                    Task { @MainActor in self?.markWatchedFileUpscaling(waitingEntryID) }
+                }
             }
             watchItemTask = itemTask
             let outcome = await withTaskCancellationHandler {
@@ -1324,6 +1328,13 @@ final class StudioStore {
         let entry = WatchFolderLogEntry(timestamp: Date(), filename: url.lastPathComponent, message: message, status: status)
         watchLog.insert(entry, at: 0)
         return entry.id
+    }
+
+    /// Does nothing if the image has already finished and its waiting entry is gone.
+    private func markWatchedFileUpscaling(_ entryID: UUID) {
+        guard let index = watchLog.firstIndex(where: { $0.id == entryID }) else { return }
+        watchLog[index].message = "Upscaling…"
+        watchLog[index].status = .upscaling
     }
 
     // MARK: - History Actions

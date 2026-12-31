@@ -109,7 +109,7 @@ Reproducible offline packaging via `tools/model-packer/` turns a pinned upstream
 
 The Mac and mobile apps, CLI and MCP all use Studio. The native loader checks the UPCM header, catalog identity, 50 blocks, 26 timesteps and every transformer projection before use, including files passed by path. Saved model preferences no longer select an engine. Old history stays readable, and a Reference checkpoint cannot be resumed with different weights.
 
-The Mac app runs one engine job at a time: an upscale, a preview, a batch or a watch folder image. A cancelled job stays active until the engine has let go, so the next job can start at once and a stopped batch still records its finished images in History. Opening or closing a photo cancels only work on that photo. A watch folder image waits while another Upcello process has the engine. Quitting asks first if work would be lost, then waits for the job to stop and for a running export to finish.
+The Mac app runs one engine job at a time: an upscale, a preview, a batch or a watch folder image. A cancelled job stays active until the engine has let go, so the next job can start at once and a stopped batch still records its finished images in History. Opening or closing a photo cancels only work on that photo. Files opened from Finder use the window that is already open. A watch folder image waits while another Upcello process has the engine. Quitting asks first if work would be lost, then waits for the job to stop and for a running export to finish.
 
 The [offline QC build](DEVELOPMENT.md#verify-reference-heap-parity) accepts only Reference. Its BF16 transformer kernels live outside the production shader resources. The two executables share the image pipeline and use separate compiled shader libraries.
 

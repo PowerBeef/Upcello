@@ -110,6 +110,29 @@ final class MacJobLifecycleTests {
         #expect(store.statusBanner == "Batch stopped (1/3 completed).")
     }
 
+    @Test("The batch counter goes up when an image is saved, not when the next one finishes")
+    func batchCountsEachSavedImage() async throws {
+        let finishSecond = Gate()
+        let store = try makeStore(runBatch: { inputs, _, _, onEvent in
+            await Self.runPipeline(inputs, onEvent: onEvent, gpu: { index in
+                if index == 1 { await finishSecond.wait() }
+            })
+        })
+        store.batchInputs = [try writeImage("1.png"), try writeImage("2.png"), try writeImage("3.png")]
+        store.runBatchQueue()
+
+        await eventually("the first image is counted while the second is still upscaling") {
+            store.batchCompletedCount == 1 && store.batchActiveItemName == "2.png"
+        }
+        #expect(store.batchOutcomes.map(\.index) == [0])
+        #expect(store.isRunningBatch)
+
+        await finishSecond.open()
+        await eventually("the batch finishes") { store.activeJob == nil }
+        #expect(store.batchCompletedCount == 3)
+        #expect(store.batchOutcomes.map(\.index) == [0, 1, 2])
+    }
+
     @Test("Upscaling again after a cancel waits for the engine instead of reporting it busy")
     func restartAfterCancel() async throws {
         let started = Gate()
@@ -172,11 +195,12 @@ final class MacJobLifecycleTests {
 
     @Test("A watch folder image waits for another Upcello process, then runs")
     func watchedImageWaitsForTheEngine() async throws {
+        let finish = Gate()
         let leases = root.appendingPathComponent("leases", isDirectory: true)
         let store = try makeStore(runBatch: { inputs, _, hostKind, onEvent in
             let lease = try await EngineHostLease.acquireAsync(hostKind: hostKind, leaseDirectory: leases)
             defer { lease.release() }
-            return await Self.runPipeline(inputs, onEvent: onEvent)
+            return await Self.runPipeline(inputs, onEvent: onEvent, gpu: { _ in await finish.wait() })
         })
         let otherProcess = try EngineHostLease.acquire(hostKind: "upcello-cli", leaseDirectory: leases)
         let folder = try startWatching(in: store)
@@ -189,6 +213,10 @@ final class MacJobLifecycleTests {
         #expect(store.watchLog.count == 1, "Retries must not repeat the log entry")
 
         otherProcess.release()
+        await eventually("the image has the engine") { store.watchLog.first?.status == .upscaling }
+        #expect(store.watchLog.map(\.message) == ["Upscaling…"])
+
+        await finish.open()
         await eventually("the image is upscaled") { store.watchLog.first?.status == .succeeded }
         await eventually("the waiting entry is gone") { store.watchLog.count == 1 }
         #expect(store.historyEntries.map(\.inputFilename) == ["new.png"])

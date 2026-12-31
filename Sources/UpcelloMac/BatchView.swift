@@ -397,6 +397,7 @@ struct BatchView: View {
     private func watchStatusTint(_ status: WatchFolderLogEntry.Status) -> Color {
         switch status {
         case .waiting: UpcelloTheme.Brand.gold
+        case .upscaling: UpcelloTheme.Brand.prism
         case .succeeded: UpcelloTheme.Status.healthy
         case .cancelled: UpcelloTheme.Text.tertiary
         case .failed: UpcelloTheme.Status.critical

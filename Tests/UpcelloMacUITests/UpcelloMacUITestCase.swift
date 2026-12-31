@@ -30,6 +30,7 @@ class UpcelloMacUITestCase: XCTestCase {
 
     override func setUp() async throws {
         try await super.setUp()
+        // Keep test methods synchronous. A failure in an async one deadlocks XCTest with this setting.
         continueAfterFailure = false
         app = XCUIApplication()
         app.launchArguments = [
@@ -228,11 +229,18 @@ class UpcelloMacUITestCase: XCTestCase {
         }
     }
 
-    // MARK: - Synthetic Test Image Pasteboard Helper (Zero Debug Hooks)
+    // MARK: - Synthetic Test Images (Zero Debug Hooks)
 
     func putSyntheticPNGOnPasteboard(width: Int = 512, height: Int = 384) throws {
+        let png = try syntheticPNG(width: width, height: height)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        XCTAssertTrue(pb.setData(png, forType: .png), "Must write synthetic PNG to NSPasteboard")
+    }
+
+    func syntheticPNG(width: Int = 512, height: Int = 384) throws -> Data {
         let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = unsafe CGContext(
+        let ctx = try XCTUnwrap(unsafe CGContext(
             data: nil,
             width: width,
             height: height,
@@ -240,10 +248,7 @@ class UpcelloMacUITestCase: XCTestCase {
             bytesPerRow: width * 4,
             space: cs,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            XCTFail("Failed to create CGContext for synthetic test image")
-            return
-        }
+        ), "Failed to create CGContext for synthetic test image")
 
         // Draw crisp darkroom-like gradient + geometric test pattern
         ctx.setFillColor(CGColor(red: 0.12, green: 0.16, blue: 0.22, alpha: 1.0))
@@ -256,21 +261,14 @@ class UpcelloMacUITestCase: XCTestCase {
         ctx.setLineWidth(6)
         ctx.stroke(CGRect(x: 36, y: 36, width: width - 72, height: height - 72))
 
-        guard let cgImg = ctx.makeImage() else {
-            XCTFail("Failed to create CGImage")
-            return
-        }
-
+        let cgImg = try XCTUnwrap(ctx.makeImage(), "Failed to create CGImage")
         let mutableData = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(mutableData as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
-            XCTFail("Failed to create PNG image destination")
-            return
-        }
+        let dest = try XCTUnwrap(
+            CGImageDestinationCreateWithData(mutableData as CFMutableData, UTType.png.identifier as CFString, 1, nil),
+            "Failed to create PNG image destination"
+        )
         CGImageDestinationAddImage(dest, cgImg, nil)
         XCTAssertTrue(CGImageDestinationFinalize(dest), "PNG destination must finalize")
-
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        XCTAssertTrue(pb.setData(mutableData as Data, forType: .png), "Must write synthetic PNG to NSPasteboard")
+        return mutableData as Data
     }
 }

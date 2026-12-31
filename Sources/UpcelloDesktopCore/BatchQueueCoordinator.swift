@@ -1,4 +1,5 @@
 import Foundation
+import os
 import UpcelloCore
 import UpcelloEngine
 import UpcelloPolicies
@@ -221,7 +222,13 @@ public enum BatchQueueCoordinator {
         precondition(inputs.count == outputURLs.count, "inputs and outputURLs must have identical counts")
         let wallStart = CFAbsoluteTimeGetCurrent()
         let total = inputs.count
-        onEvent?(.started(totalItems: total))
+        // Saving reports from its own task, so the lock keeps callers receiving one event at a time.
+        let eventLock = OSAllocatedUnfairLock()
+        @Sendable func report(_ event: BatchProgressEvent) {
+            guard let onEvent else { return }
+            eventLock.withLock { onEvent(event) }
+        }
+        report(.started(totalItems: total))
 
         var outcomes: [BatchItemOutcome] = []
         outcomes.reserveCapacity(total)
@@ -270,7 +277,6 @@ public enum BatchQueueCoordinator {
                     failedCount += 1
                 }
                 outcomes.append(outcome)
-                onEvent?(.itemCompleted(outcome))
             case .cancelled:
                 wasCancelled = true
             }
@@ -292,7 +298,6 @@ public enum BatchQueueCoordinator {
                         failedCount += 1
                     }
                     outcomes.append(outcome)
-                    onEvent?(.itemCompleted(outcome))
                 }
                 pendingEncode = nil
             }
@@ -327,7 +332,7 @@ public enum BatchQueueCoordinator {
                 pendingDecode = startDecodeTask(for: inputs[idx + 1])
             }
 
-            onEvent?(.itemStarted(index: idx, totalItems: total, inputURL: inputURL))
+            report(.itemStarted(index: idx, totalItems: total, inputURL: inputURL))
 
             let decoded: Decoded
             switch decodeResult {
@@ -352,7 +357,7 @@ public enum BatchQueueCoordinator {
                     error: err.localizedDescription
                 )
                 outcomes.append(outcome)
-                onEvent?(.itemCompleted(outcome))
+                report(.itemCompleted(outcome))
                 continue batchLoop
             }
 
@@ -362,7 +367,7 @@ public enum BatchQueueCoordinator {
             let gpuResult: GPUResult
             do {
                 gpuResult = try await gpuStage(idx, inputURL, outURL, decoded) { completed, totalTiles, tileMs in
-                    onEvent?(.tileCompleted(
+                    report(.tileCompleted(
                         itemIndex: idx,
                         totalItems: total,
                         completedTiles: completed,
@@ -390,11 +395,11 @@ public enum BatchQueueCoordinator {
                     error: error.localizedDescription
                 )
                 outcomes.append(outcome)
-                onEvent?(.itemCompleted(outcome))
+                report(.itemCompleted(outcome))
                 continue
             }
 
-            // Enforce strict `inFlight <= 1` encode-behind and ordered `.itemCompleted` delivery.
+            // Enforce strict `inFlight <= 1` encode-behind, which also keeps `.itemCompleted` in order.
             await drainPendingEncode()
             if wasCancelled || Task.isCancelled {
                 cancelPendingGPUOutput?(gpuResult)
@@ -404,10 +409,11 @@ public enum BatchQueueCoordinator {
 
             // Stage 3 (`Encode(idx)`): runs concurrently behind `Decode(idx+1)` + `GPU(idx+1)`.
             pendingEncode = Task.detached(priority: .userInitiated) {
+                let outcome: BatchItemOutcome
                 do {
                     try Task.checkCancellation()
                     let summary = try await encodeStage(idx, inputURL, outURL, gpuResult)
-                    return .completed(BatchItemOutcome(
+                    outcome = BatchItemOutcome(
                         index: idx,
                         totalItems: total,
                         inputPath: inputURL.path,
@@ -415,13 +421,13 @@ public enum BatchQueueCoordinator {
                         succeeded: true,
                         summary: summary,
                         error: nil
-                    ))
+                    )
                 } catch is CancellationError {
                     cancelPendingGPUOutput?(gpuResult)
                     return .cancelled
                 } catch {
                     cancelPendingGPUOutput?(gpuResult)
-                    return .completed(BatchItemOutcome(
+                    outcome = BatchItemOutcome(
                         index: idx,
                         totalItems: total,
                         inputPath: inputURL.path,
@@ -429,8 +435,11 @@ public enum BatchQueueCoordinator {
                         succeeded: false,
                         summary: nil,
                         error: error.localizedDescription
-                    ))
+                    )
                 }
+                // Reported as soon as the file is saved, not when the next image leaves the GPU.
+                report(.itemCompleted(outcome))
+                return .completed(outcome)
             }
         }
 

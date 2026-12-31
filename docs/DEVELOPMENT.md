@@ -50,6 +50,7 @@ The [project configuration](../.codex/config.toml) uses the Apple Silicon Homebr
 | macOS runtime and GPU work | `./scripts/dev.sh mac-check` | Offline Metal compilation, runtime tests, Release CLI build, Mac tests, CLI doctor and smoke. Skips the generic iOS build and live models. Use `verify` for cross-platform changes. |
 | CLI or app compilation | `./scripts/dev.sh cli` or `./scripts/dev.sh build` | Unsigned Release products under `build/DerivedData/Build/Products/`. Build CLI before Mac for the shared metallib |
 | Mac model management UI | `UpcelloMacUITests/UpcelloMacSmokeUITests/test02_ResponsiveWindowSizeMatrix` in the `UpcelloMacUITests` Release scheme | Use local ad hoc signing for the XCTest runner. Check actual sizes in attachment names because the window manager may ignore a resize. |
+| Mac windows and files opened from Finder | `UpcelloMacUITests/UpcelloMacSmokeUITests/test06_OpenedFilesReuseTheMainWindow` in the same scheme | Opens two files in the running app and expects one window. Loads no model |
 | iOS test changes | `./scripts/dev.sh ios-test-build` | Unsigned app and hosted/UI test bundles in `build/DerivedData-iOSTests`. No install or execution |
 | Selected Mac tests | `./scripts/dev.sh test -only-testing:UpcelloCoreTests/UpcelloCoreTests` | Fast owned-target overrides within Release. Quote function selectors ending in `()` |
 | Mac app jobs, cancelling and quitting | `./scripts/dev.sh test -only-testing:UpcelloCoreTests/MacJobLifecycleTests` | Drives the Mac app's `StudioStore` with a stand-in engine. Loads no model |

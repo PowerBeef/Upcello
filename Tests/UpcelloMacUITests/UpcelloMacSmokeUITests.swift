@@ -216,4 +216,34 @@ final class UpcelloMacSmokeUITests: UpcelloMacUITestCase {
         app.typeKey("a", modifierFlags: .command)
         app.typeKey(.delete, modifierFlags: [])
     }
+
+    /// Opens files the way Finder does. No model is needed.
+    func test06_OpenedFilesReuseTheMainWindow() throws {
+        let bundleID = "com.patricedery.upcello.mac"
+        let appURL = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.bundleURL)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("upcello-ui-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        XCTAssertEqual(app.windows.count, 1)
+
+        func open(_ name: String) throws {
+            let file = folder.appendingPathComponent(name)
+            try syntheticPNG(width: 256, height: 192).write(to: file)
+            NSWorkspace.shared.open([file], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+            let opened = app.windows.matching(NSPredicate(format: "title == %@", name)).firstMatch
+            XCTAssertTrue(opened.waitForExistence(timeout: 10), "\(name) must open in Studio")
+            XCTAssertFalse(
+                waitForCondition(timeout: 1) { self.app.windows.count != 1 },
+                "\(name) must open in one window, not add another"
+            )
+        }
+
+        try open("first.png")
+        try open("second.png")
+
+        // With the window closed, opening a file brings one back.
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(waitForCondition(timeout: 5) { self.app.windows.count == 0 }, "⌘W must close the window")
+        try open("third.png")
+    }
 }
