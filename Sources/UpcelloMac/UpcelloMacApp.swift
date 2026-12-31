@@ -3,27 +3,6 @@ import SwiftUI
 import UpcelloCore
 import UpcelloUI
 
-@MainActor
-final class UpcelloMacAppDelegate: NSObject, NSApplicationDelegate {
-    var onOpenURLs: (([URL]) -> Void)?
-    private var pendingURLs: [URL] = []
-
-    func application(_ application: NSApplication, open urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        if let handler = onOpenURLs {
-            handler(urls)
-        } else {
-            pendingURLs.append(contentsOf: urls)
-        }
-    }
-
-    func drainPendingURLs() -> [URL] {
-        let copy = pendingURLs
-        pendingURLs.removeAll()
-        return copy
-    }
-}
-
 @main
 struct UpcelloMacApp: App {
     @NSApplicationDelegateAdaptor(UpcelloMacAppDelegate.self) private var appDelegate
@@ -34,6 +13,7 @@ struct UpcelloMacApp: App {
             MacRootView(store: studioStore)
                 .preferredColorScheme(.dark)
                 .onAppear {
+                    appDelegate.store = studioStore
                     appDelegate.onOpenURLs = { urls in
                         handleIncomingURLs(urls)
                     }
@@ -118,7 +98,7 @@ struct UpcelloMacApp: App {
                     studioStore.cancelInference()
                 }
                 .keyboardShortcut(".", modifiers: .command)
-                .disabled(!studioStore.isAnyGPUWorkActive)
+                .disabled(!studioStore.canCancelActiveJob)
 
                 Divider()
 

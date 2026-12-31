@@ -86,7 +86,7 @@ graph TD
 | `UpcelloPolicies` | `framework.static` | iOS + macOS | `com.patricedery.upcello.policies` | Pure value-type policies & `TileGridPlanner` |
 | `UpcelloCore` | `framework.static` | iOS + macOS | `com.patricedery.upcello.core` | Imaging, HDR Gain Map, Parallel PNG, `ModelStore`, `UpcelloTileCheckpointStore`, SwiftData `UpcelloSchemaV1` |
 | `UpcelloUI` | `framework.static` | iOS + macOS | `com.patricedery.upcello.ui` | `-ello` design tokens, `GatedGlassModifier`, `AmbientBackdrop`, Display P3 Metal viewport |
-| `UpcelloDesktopCore` | `framework.static` | macOS | `com.patricedery.upcello.desktop-core` | Cross-process `EngineHostLease` (`flock`), Batch Queue, Watch Folder, MCP client config |
+| `UpcelloDesktopCore` | `framework.static` | macOS | `com.patricedery.upcello.desktop-core` | Cross-process `EngineHostLease` (`flock`, also keeps the Mac from idle sleeping while held), Batch Queue, Watch Folder, MCP client config |
 | `UpcelloCLICore` | `framework.static` | macOS | `com.patricedery.upcello.cli-core` | Declarative `UpcelloCommandTree`, `UpcelloCLIRunner`, v1 JSON/NDJSON contract, stdio MCP server |
 | `UpcelloCoreTests` / `UpcelloMacUITests` / `UpcelloiOSTests` / `UpcelloiOSUITests` | `bundle.unit-test` / `bundle.ui-testing` | macOS + iOS | `com.patricedery.upcello.{core.tests,mac.uitests,ios.tests,ios.uitests}` | macOS unit/integration tests, macOS XCUITests, physical iPhone hardware/4K soak suite, iOS XCUITests |
 
@@ -108,6 +108,8 @@ Reproducible offline packaging via `tools/model-packer/` turns a pinned upstream
 | `kandinsky-sr2-studio` | **Studio** | All supported Macs (`16 GB+`), iPhones (`12 GB`) & iPads (`12 GB+`) | **`4.20 GB`** (`3.91 GiB`) | `512 MiB` (12 GB iOS) / `768 MiB` (16 GB+) | **`4.68 GiB`** Metal (`0.83 GiB` RSS Mac / **`613.7 MiB`** dirty iOS) | `43.90 - 43.98 dB PSNR` / `0.9973 MS-SSIM` (`0.57` ΔE₀₀) |
 
 The Mac and mobile apps, CLI and MCP all use Studio. The native loader checks the UPCM header, catalog identity, 50 blocks, 26 timesteps and every transformer projection before use, including files passed by path. Saved model preferences no longer select an engine. Old history stays readable, and a Reference checkpoint cannot be resumed with different weights.
+
+The Mac app runs one engine job at a time: an upscale, a preview, a batch or a watch folder image. A cancelled job stays active until the engine has let go, so the next job can start at once and a stopped batch still records its finished images in History. Opening or closing a photo cancels only work on that photo. A watch folder image waits while another Upcello process has the engine. Quitting asks first if work would be lost, then waits for the job to stop and for a running export to finish.
 
 The [offline QC build](DEVELOPMENT.md#verify-reference-heap-parity) accepts only Reference. Its BF16 transformer kernels live outside the production shader resources. The two executables share the image pipeline and use separate compiled shader libraries.
 

@@ -2661,6 +2661,26 @@ public enum UpcelloImagePipeline {
         public let isPreviewCrop: Bool
         public let previewCropNormalizedRect: CGRect
         public let summary: UpcelloFileUpscaleSummary
+
+        public init(
+            rgbHWC: [Float],
+            alphaPlane: [Float]?,
+            gainMap: UpcelloGainMapData?,
+            width: Int,
+            height: Int,
+            isPreviewCrop: Bool,
+            previewCropNormalizedRect: CGRect,
+            summary: UpcelloFileUpscaleSummary
+        ) {
+            self.rgbHWC = rgbHWC
+            self.alphaPlane = alphaPlane
+            self.gainMap = gainMap
+            self.width = width
+            self.height = height
+            self.isPreviewCrop = isPreviewCrop
+            self.previewCropNormalizedRect = previewCropNormalizedRect
+            self.summary = summary
+        }
     }
 
     /// Runs full super-resolution in memory for interactive darkroom inspection prior to explicit export,

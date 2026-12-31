@@ -43,17 +43,42 @@ public enum EngineHostLeaseError: Error, LocalizedError, Sendable {
     }
 }
 
+/// Keeps the Mac from idle sleeping and the process from App Nap while the engine is in use.
+/// The display can still sleep. `ProcessInfo` activities are thread-safe, but their token isn't `Sendable`.
+private final class EngineActivity: @unchecked Sendable {
+    private let token: any NSObjectProtocol
+
+    init(hostKind: String) {
+        token = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiated,
+            reason: "Upcello is upscaling images (\(hostKind))"
+        )
+    }
+
+    func end() {
+        ProcessInfo.processInfo.endActivity(token)
+    }
+}
+
 /// Cross-process exclusive GPU inference lease preventing UpcelloMac and upcello CLI
 /// from loading two multi-GB `.upcello` containers concurrently on 16 GiB unified memory.
+/// The Mac stays awake for as long as a lease is held.
 public final class EngineHostLease: @unchecked Sendable {
     public let descriptor: EngineHostLeaseDescriptor
     public let lockFileURL: URL
-    private let fdLock: OSAllocatedUnfairLock<Int32>
+    private struct Held {
+        var fd: Int32
+        var activity: EngineActivity?
+    }
+
+    private let held: OSAllocatedUnfairLock<Held>
 
     private init(descriptor: EngineHostLeaseDescriptor, lockFileURL: URL, fd: Int32) {
         self.descriptor = descriptor
         self.lockFileURL = lockFileURL
-        self.fdLock = OSAllocatedUnfairLock(initialState: fd)
+        self.held = OSAllocatedUnfairLock(
+            initialState: Held(fd: fd, activity: EngineActivity(hostKind: descriptor.hostKind))
+        )
     }
 
     deinit {
@@ -61,15 +86,15 @@ public final class EngineHostLease: @unchecked Sendable {
     }
 
     public func release() {
-        let rawFD = fdLock.withLock { current -> Int32 in
-            let prev = current
-            current = -1
-            return prev
+        let released = held.withLock { state in
+            defer { state = Held(fd: -1, activity: nil) }
+            return state
         }
-        if rawFD >= 0 {
-            _ = flock(rawFD, LOCK_UN)
-            close(rawFD)
+        if released.fd >= 0 {
+            _ = flock(released.fd, LOCK_UN)
+            close(released.fd)
         }
+        released.activity?.end()
     }
 
     /// Non-blocking async acquisition (`LOCK_EX | LOCK_NB`) using `Task.sleep` so Swift's

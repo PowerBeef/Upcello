@@ -78,11 +78,45 @@ public enum MacSettingsCategory: String, CaseIterable, Identifiable, Hashable, S
 }
 
 public struct WatchFolderLogEntry: Identifiable, Sendable {
+    public enum Status: Sendable {
+        case waiting
+        case succeeded
+        case cancelled
+        case failed
+    }
+
     public let id = UUID()
     public let timestamp: Date
     public let filename: String
     public let message: String
-    public let succeeded: Bool
+    public let status: Status
+}
+
+/// Work that has the GPU engine. A job stays active until the engine has let go of it, including while it is
+/// being cancelled, so nothing else can start too early and the job can still report what it finished.
+struct EngineJob: Identifiable, Sendable {
+    enum Kind: Sendable {
+        case upscale
+        case preview
+        case batch
+        case watchItem
+    }
+
+    let id = UUID()
+    let kind: Kind
+    var isCancelling = false
+}
+
+/// The outcome of the last batch, shown on the Batch screen.
+struct BatchNotice: Equatable, Sendable {
+    let message: String
+    let isError: Bool
+}
+
+/// What the user would lose by quitting now.
+struct QuitWarning: Equatable, Sendable {
+    let title: String
+    let message: String
 }
 
 @MainActor
@@ -173,7 +207,12 @@ final class StudioStore {
     }
 
     // MARK: - Active Inference State (drives GatedGlass performance gate)
-    var isProcessing = false
+    private(set) var activeJob: EngineJob?
+    var isProcessing: Bool { activeJob?.kind == .upscale || activeJob?.kind == .preview }
+    var isRunningBatch: Bool { activeJob?.kind == .batch }
+    var isRunningWatchItem: Bool { activeJob?.kind == .watchItem }
+    var isCancelling: Bool { activeJob?.isCancelling ?? false }
+    var canCancelActiveJob: Bool { activeJob != nil && !isCancelling }
     var completedTiles = 0
     var totalTiles = 0
     var activeTileMs: Double?
@@ -197,14 +236,13 @@ final class StudioStore {
     var batchInputs: [URL] = []
     var batchOutputDirectory: URL?
     var batchFormatOverride: UpcelloImageFormat? = nil
-    var isRunningBatch = false
     var batchCompletedCount = 0
     var batchTotalCount = 0
     var batchActiveItemName: String?
     var batchOutcomes: [BatchItemOutcome] = []
+    var batchNotice: BatchNotice?
     var watchFolderURL: URL?
     var isWatchingFolder = false
-    var isRunningWatchItem = false
     var watchLog: [WatchFolderLogEntry] = []
 
     // MARK: - History State
@@ -212,19 +250,32 @@ final class StudioStore {
     var historySearchText: String = ""
 
     private var isRestoringPrefs = false
-    private var activeJobID: UUID?
     private var loadGeneration: UInt64 = 0
+    private var resultID = UUID()
+    private var exportingResultID: UUID?
+    private var exportedResultID: UUID?
     private var lastClipboardTempURL: URL?
     private var activeTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
     private var exportTask: Task<Void, Never>?
     private var downloadTask: Task<Void, Never>?
     private var watchTask: Task<Void, Never>?
+    private var watchItemTask: Task<BatchRunSummary, any Error>?
     private var folderWatcher: FolderWatcher?
-    private var historyStore: UpcelloHistoryStore?
+    private let historyStore: UpcelloHistoryStore?
+    private let engine: StudioEngineClient
+    private let watchRetryInterval: Duration
 
-    init(engineStore: EngineStore = EngineStore()) {
+    init(
+        engineStore: EngineStore = EngineStore(),
+        engine: StudioEngineClient = .live,
+        historyStore: UpcelloHistoryStore? = try? UpcelloHistoryStore(),
+        watchRetryInterval: Duration = .seconds(2)
+    ) {
         self.engineStore = engineStore
+        self.engine = engine
+        self.historyStore = historyStore
+        self.watchRetryInterval = watchRetryInterval
         self.isRestoringPrefs = true
         let defaults = UserDefaults.standard
         if let rawFmt = defaults.string(forKey: PrefKeys.exportFormat),
@@ -248,7 +299,6 @@ final class StudioStore {
             self.enableDetailedTelemetry = defaults.bool(forKey: PrefKeys.enableDetailedTelemetry)
         }
         self.isRestoringPrefs = false
-        self.historyStore = try? UpcelloHistoryStore()
     }
 
     var currentTilePlan: TileGridPlan? {
@@ -260,7 +310,7 @@ final class StudioStore {
     }
 
     var isAnyGPUWorkActive: Bool {
-        isProcessing || isRunningBatch || isRunningWatchItem || engineStore.isRunningSmokeCheck
+        activeJob != nil || engineStore.isRunningSmokeCheck
     }
 
     var filteredHistoryEntries: [UpscaleHistoryEntrySnapshot] {
@@ -341,19 +391,8 @@ final class StudioStore {
         }
     }
 
-    /// Returns the local URL for `entry` if installed in Application Support or workspace checkout.
-    func installedURL(for entry: ModelCatalogEntry) -> URL? {
-        let fm = FileManager.default
-        let appSupportURL = ModelStore.defaultModelsDirectory().appendingPathComponent(entry.filename)
-        if fm.fileExists(atPath: appSupportURL.path) { return appSupportURL }
-        let localPacked = URL(fileURLWithPath: fm.currentDirectoryPath)
-            .appendingPathComponent("Models/packed/\(entry.filename)")
-        if fm.fileExists(atPath: localPacked.path) { return localPacked }
-        return nil
-    }
-
     private var studioURL: URL? {
-        installedURL(for: ModelCatalog.entry(for: .studio))
+        engine.studioModelURL()
     }
 
     // MARK: - Document Loading (Open, Drop, Paste — Off-MainActor Decode)
@@ -371,7 +410,7 @@ final class StudioStore {
     }
 
     func loadImage(from url: URL, displayFilenameOverride: String? = nil, isTemporaryClipboardFile: Bool = false) {
-        cancelInference()
+        cancelDocumentRender()
         loadTask?.cancel()
         loadGeneration &+= 1
         let gen = loadGeneration
@@ -459,7 +498,7 @@ final class StudioStore {
     }
 
     func clearDocument() {
-        cancelInference()
+        cancelDocumentRender()
         loadTask?.cancel()
         loadGeneration &+= 1
         if let oldClip = lastClipboardTempURL {
@@ -512,88 +551,29 @@ final class StudioStore {
             inputSize: PixelSize(width: decoded.width, height: decoded.height),
             scale: scale.rawValue
         )
-        let inputPath = sourceURL?.path ?? sourceFilename
-        let chosenScale = scale
-        let chosenCreativity = creativity
-        let force512 = false
 
         // Release any previous 8K in-memory RGB buffer before allocating the next upscale output!
         lastInMemoryResult = nil
         resultCGImage = nil
-
-        let jobID = UUID()
-        activeJobID = jobID
-        errorMessage = nil
-        statusBanner = nil
-        isProcessing = true
-        completedTiles = 0
-        totalTiles = plan.totalTiles
-        activeTileMs = nil
         viewport.showPreviewCropReticle = false
 
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                if self.activeJobID == jobID {
-                    self.isProcessing = false
-                    self.activeTask = nil
-                    self.activeJobID = nil
-                }
-                self.activeLeaseOwner = EngineHostLease.currentOwner()
-            }
-
-            let lease: EngineHostLease
-            do {
-                lease = try await EngineHostLease.acquireAsync(hostKind: "UpcelloMac", waitTimeoutSeconds: 0.25)
-            } catch {
-                if self.activeJobID == jobID {
-                    self.errorMessage = error.localizedDescription
-                }
-                return
-            }
-            defer { lease.release() }
-
-            do {
-                let result = try await UpcelloImagePipeline.upscaleInMemory(
-                    decoded: decoded,
-                    inputPath: inputPath,
-                    modelURL: modelURL,
-                    scale: chosenScale,
-                    creativity: chosenCreativity,
-                    forceStrip512MiB: force512,
-                    onTileProgress: { [weak self = self] completed, total, tileMs in
-                        Task { @MainActor in
-                            guard let self, self.activeJobID == jobID else { return }
-                            self.completedTiles = completed
-                            self.totalTiles = total
-                            self.activeTileMs = tileMs
-                        }
-                    }
-                )
-                try Task.checkCancellation()
-                let cg = try await Task.detached(priority: .userInitiated) {
-                    try UpcelloImageIO.makeDisplayCGImage(
-                        rgbHWC: result.rgbHWC,
-                        alphaPlane: result.alphaPlane,
-                        width: result.width,
-                        height: result.height,
-                        colorSpace: decoded.resolvedColorSpace()
-                    )
-                }.value
-                guard self.activeJobID == jobID, !Task.isCancelled else { return }
-                self.lastInMemoryResult = result
-                self.resultCGImage = cg
-                self.viewport.isFlickerShowingOriginal = false
-                let sec = result.summary.totalGpuMilliseconds / 1000.0
-                self.statusBanner = "Rendered \(result.width)×\(result.height) (\(result.summary.totalTiles) \(result.summary.totalTiles == 1 ? "tile" : "tiles")) in \(sec.formatted(.number.precision(.fractionLength(2)))) s GPU · Ready to export."
-                await self.engineStore.refreshLastKernelProfile()
-            } catch is CancellationError {
-                if self.activeJobID == jobID { self.statusBanner = "Upscale cancelled." }
-            } catch UpcelloEngineError.cancelled {
-                if self.activeJobID == jobID { self.statusBanner = "Upscale cancelled." }
-            } catch {
-                if self.activeJobID == jobID { self.errorMessage = error.localizedDescription }
-            }
+        startRender(
+            StudioRenderRequest(
+                decoded: decoded,
+                inputPath: sourceURL?.path ?? sourceFilename,
+                modelURL: modelURL,
+                scale: scale,
+                creativity: creativity,
+                previewOrigin: nil
+            ),
+            kind: .upscale,
+            hostKind: "UpcelloMac",
+            expectedTiles: plan.totalTiles,
+            cancelledBanner: "Upscale cancelled."
+        ) { store, result in
+            store.viewport.isFlickerShowingOriginal = false
+            let sec = result.summary.totalGpuMilliseconds / 1000.0
+            store.statusBanner = "Rendered \(result.width)×\(result.height) (\(result.summary.totalTiles) \(result.summary.totalTiles == 1 ? "tile" : "tiles")) in \(sec.formatted(.number.precision(.fractionLength(2)))) s GPU · Ready to export."
         }
     }
 
@@ -608,53 +588,61 @@ final class StudioStore {
             inputHeight: decoded.height,
             scale: scale.rawValue
         )
-        let inputPath = sourceURL?.path ?? sourceFilename
-        let chosenScale = scale
         let chosenCreativity = creativity
-        let force512 = false
 
-        let jobID = UUID()
-        activeJobID = jobID
+        startRender(
+            StudioRenderRequest(
+                decoded: decoded,
+                inputPath: sourceURL?.path ?? sourceFilename,
+                modelURL: modelURL,
+                scale: scale,
+                creativity: chosenCreativity,
+                previewOrigin: StudioRenderRequest.PixelOrigin(x: crop.x, y: crop.y)
+            ),
+            kind: .preview,
+            hostKind: "UpcelloMac-Preview",
+            expectedTiles: 1,
+            cancelledBanner: "Preview cancelled."
+        ) { store, result in
+            store.viewport.showPreviewCropReticle = true
+            store.viewport.isFlickerShowingOriginal = false
+            let sec = result.summary.totalGpuMilliseconds / 1000.0
+            store.statusBanner = "1-Tile Preview (\(result.width)×\(result.height), Creativity \(chosenCreativity.rawValue)) in \(sec.formatted(.number.precision(.fractionLength(2)))) s GPU."
+        }
+    }
+
+    private func startRender(
+        _ request: StudioRenderRequest,
+        kind: EngineJob.Kind,
+        hostKind: String,
+        expectedTiles: Int,
+        cancelledBanner: String,
+        onPublish: @escaping @MainActor (StudioStore, UpcelloImagePipeline.InMemoryResult) -> Void
+    ) {
+        let jobID = beginJob(kind)
+        let generation = loadGeneration
         errorMessage = nil
         statusBanner = nil
-        isProcessing = true
         completedTiles = 0
-        totalTiles = 1
+        totalTiles = expectedTiles
         activeTileMs = nil
 
-        activeTask = Task { [weak self] in
+        activeTask = Task { [weak self, engine] in
             guard let self else { return }
-            defer {
-                if self.activeJobID == jobID {
-                    self.isProcessing = false
-                    self.activeTask = nil
-                    self.activeJobID = nil
-                }
-                self.activeLeaseOwner = EngineHostLease.currentOwner()
-            }
-
-            let lease: EngineHostLease
+            // Runs after the lease below is released, so the next job never finds this one still holding the engine.
+            defer { self.endJob(jobID) }
             do {
-                lease = try await EngineHostLease.acquireAsync(hostKind: "UpcelloMac-Preview", waitTimeoutSeconds: 0.25)
-            } catch {
-                if self.activeJobID == jobID {
-                    self.errorMessage = error.localizedDescription
-                }
-                return
-            }
-            defer { lease.release() }
+                let lease = try await engine.acquireLease(hostKind)
+                defer { lease.release() }
 
-            do {
-                let result = try await UpcelloImagePipeline.previewCropInMemory(
-                    decoded: decoded,
-                    inputPath: inputPath,
-                    modelURL: modelURL,
-                    scale: chosenScale,
-                    creativity: chosenCreativity,
-                    cropOriginX: crop.x,
-                    cropOriginY: crop.y,
-                    forceStrip512MiB: force512
-                )
+                let result = try await engine.render(request) { [weak self = self] completed, total, tileMs in
+                    Task { @MainActor in
+                        guard let self, self.activeJob?.id == jobID else { return }
+                        self.completedTiles = completed
+                        self.totalTiles = total
+                        self.activeTileMs = tileMs
+                    }
+                }
                 try Task.checkCancellation()
                 let cg = try await Task.detached(priority: .userInitiated) {
                     try UpcelloImageIO.makeDisplayCGImage(
@@ -662,40 +650,114 @@ final class StudioStore {
                         alphaPlane: result.alphaPlane,
                         width: result.width,
                         height: result.height,
-                        colorSpace: decoded.resolvedColorSpace()
+                        colorSpace: request.decoded.resolvedColorSpace()
                     )
                 }.value
-                guard self.activeJobID == jobID, !Task.isCancelled else { return }
+                try Task.checkCancellation()
+                guard self.loadGeneration == generation else { return }
                 self.lastInMemoryResult = result
                 self.resultCGImage = cg
-                self.viewport.showPreviewCropReticle = true
-                self.viewport.isFlickerShowingOriginal = false
-                let sec = result.summary.totalGpuMilliseconds / 1000.0
-                self.statusBanner = "1-Tile Preview (\(result.width)×\(result.height), Creativity \(chosenCreativity.rawValue)) in \(sec.formatted(.number.precision(.fractionLength(2)))) s GPU."
+                self.resultID = UUID()
+                onPublish(self, result)
                 await self.engineStore.refreshLastKernelProfile()
-            } catch is CancellationError {
-                if self.activeJobID == jobID { self.statusBanner = "Preview cancelled." }
-            } catch UpcelloEngineError.cancelled {
-                if self.activeJobID == jobID { self.statusBanner = "Preview cancelled." }
+            } catch is CancellationError, UpcelloEngineError.cancelled {
+                // A newly opened document shouldn't show a message about the previous one.
+                if self.loadGeneration == generation { self.statusBanner = cancelledBanner }
             } catch {
-                if self.activeJobID == jobID { self.errorMessage = error.localizedDescription }
+                if self.loadGeneration == generation { self.errorMessage = error.localizedDescription }
             }
         }
     }
 
-    func cancelInference() {
-        activeJobID = nil
-        activeTask?.cancel()
+    // MARK: - Engine Job Lifecycle
+
+    private func beginJob(_ kind: EngineJob.Kind) -> UUID {
+        let job = EngineJob(kind: kind)
+        activeJob = job
+        return job.id
+    }
+
+    private func endJob(_ id: UUID) {
+        guard activeJob?.id == id else { return }
+        activeJob = nil
         activeTask = nil
-        isProcessing = false
-        isRunningBatch = false
+        watchItemTask = nil
         batchActiveItemName = nil
+        activeLeaseOwner = EngineHostLease.currentOwner()
+    }
+
+    /// Asks the active job to stop. It stays active until the engine has let go, usually within one GPU command buffer.
+    func cancelInference() {
+        guard canCancelActiveJob else { return }
+        activeJob?.isCancelling = true
+        activeTask?.cancel()
+        watchItemTask?.cancel()
+    }
+
+    /// Opening or closing a document stops work on that document. A batch or watch-folder item keeps running.
+    private func cancelDocumentRender() {
+        if isProcessing { cancelInference() }
+    }
+
+    // MARK: - Quitting
+
+    /// True when the loaded full-size result exists only in memory.
+    var hasUnexportedResult: Bool {
+        guard let result = lastInMemoryResult, !result.isPreviewCrop else { return false }
+        return exportedResultID != resultID
+    }
+
+    /// What quitting now would lose, or `nil` when it is safe. An export in progress is finished first, so it isn't a risk.
+    var quitWarning: QuitWarning? {
+        var title: String?
+        var messages: [String] = []
+        if let job = activeJob, !job.isCancelling {
+            switch job.kind {
+            case .upscale:
+                title = "Quit while an image is upscaling?"
+                messages.append("The upscale will stop and its progress will be lost.")
+            case .batch:
+                title = "Quit while a batch is running?"
+                messages.append("Finished images are already saved. The rest won't be upscaled.")
+            case .watchItem:
+                title = "Quit while a watch folder image is upscaling?"
+                messages.append("This image won't be finished. You can add it to the batch queue later.")
+            case .preview:
+                break
+            }
+        }
+        if hasUnexportedResult, exportingResultID != resultID {
+            title = title ?? "Quit without exporting?"
+            messages.append("Your upscaled image hasn't been exported and will be lost.")
+        }
+        guard let title else { return nil }
+        return QuitWarning(title: title, message: messages.joined(separator: " "))
+    }
+
+    /// True while a job is stopping or a file is being written, so quitting has to wait briefly.
+    var hasWorkToFinishBeforeQuitting: Bool {
+        activeJob != nil || isExporting
+    }
+
+    /// Stops engine work, records what it finished and waits for a running export.
+    /// Returns `false` if that export failed, because quitting would then lose the image.
+    func finishWorkBeforeQuitting() async -> Bool {
+        let render = activeTask
+        let watch = watchTask
+        let export = exportTask
+        let exportedID = exportingResultID
+        stopWatchFolder()
+        cancelInference()
+        await render?.value
+        await watch?.value
+        await export?.value
+        return exportedID == nil || exportedResultID == exportedID
     }
 
     // MARK: - Atomic Export & Reveal (Off-MainActor Encode)
 
     func presentExportPanel() {
-        guard !isExporting, let result = lastInMemoryResult, let decoded = decodedImage else { return }
+        guard !isExporting, let result = lastInMemoryResult else { return }
         let panel = NSSavePanel()
         panel.title = result.isPreviewCrop ? "Export 1-Tile Preview" : "Export Upscaled Image"
         let baseName = (sourceURL?.deletingPathExtension().lastPathComponent ?? "Upcello")
@@ -707,13 +769,20 @@ final class StudioStore {
         panel.canCreateDirectories = true
 
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        exportResult(to: destURL)
+    }
 
+    /// Writes the current result to `destURL` and records full-size renders in History.
+    func exportResult(to destURL: URL) {
+        guard !isExporting, let result = lastInMemoryResult, let decoded = decodedImage else { return }
         let format = exportFormat
         let bitDepth = exportBitDepth
         let metaPolicy = activeMetadataPolicy
         let sourceMeta = decoded.metadata
         let inputPathForHistory = sourceURL?.path ?? sourceFilename
         let gps = stripGPS
+        let exportID = resultID
+        exportingResultID = exportID
         isExporting = true
         errorMessage = nil
         statusBanner = "Exporting \(destURL.lastPathComponent)…"
@@ -722,6 +791,7 @@ final class StudioStore {
             guard let self else { return }
             defer {
                 self.isExporting = false
+                self.exportingResultID = nil
                 self.exportTask = nil
             }
             do {
@@ -740,6 +810,7 @@ final class StudioStore {
                     )
                 }.value
 
+                self.exportedResultID = exportID
                 self.lastExportURL = destURL
                 self.statusBanner = "Exported \(destURL.lastPathComponent) (\(format.rawValue.uppercased()), \(bitDepth)-bit)."
 
@@ -913,7 +984,7 @@ final class StudioStore {
     }
 
     func revealModelInFinder(id: String) {
-        guard let entry = ModelCatalog.entry(id: id), let url = installedURL(for: entry) else { return }
+        guard let entry = ModelCatalog.entry(id: id), let url = StudioEngineClient.installedURL(for: entry) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
@@ -1068,69 +1139,68 @@ final class StudioStore {
         let inputs = batchInputs
         let gps = stripGPS
 
-        let jobID = UUID()
-        activeJobID = jobID
-        isRunningBatch = true
+        let jobID = beginJob(.batch)
         batchOutcomes = []
         batchCompletedCount = 0
         batchTotalCount = inputs.count
         batchActiveItemName = nil
+        batchNotice = nil
         errorMessage = nil
 
-        activeTask = Task { [weak self] in
+        activeTask = Task { [weak self, engine] in
             guard let self else { return }
-            defer {
-                if self.activeJobID == jobID {
-                    self.isRunningBatch = false
-                    self.activeTask = nil
-                    self.activeJobID = nil
-                    self.batchActiveItemName = nil
-                }
-                self.activeLeaseOwner = EngineHostLease.currentOwner()
-            }
+            defer { self.endJob(jobID) }
             do {
-                let summary = try await BatchQueueCoordinator.run(
-                    inputs: inputs,
-                    config: cfg,
-                    hostKind: "UpcelloMac-Batch",
-                    onEvent: { [weak self = self] event in
-                        Task { @MainActor in
-                            guard let self, self.activeJobID == jobID else { return }
-                            switch event {
-                            case .started(let total):
-                                self.batchTotalCount = total
-                            case .itemStarted(_, _, let url):
-                                self.batchActiveItemName = url.lastPathComponent
-                                self.completedTiles = 0
-                            case .tileCompleted(_, _, let done, let total, let tileMs):
-                                self.completedTiles = done
-                                self.totalTiles = total
-                                self.activeTileMs = tileMs
-                            case .itemCompleted(let outcome):
-                                self.batchOutcomes.append(outcome)
-                                self.batchCompletedCount = self.batchOutcomes.count
-                            }
-                        }
+                let summary = try await engine.runBatch(inputs, cfg, "UpcelloMac-Batch") { [weak self = self] event in
+                    Task { @MainActor in
+                        guard let self, self.activeJob?.id == jobID else { return }
+                        self.applyBatchEvent(event)
                     }
-                )
-                guard self.activeJobID == jobID else { return }
-                if let store = self.historyStore {
-                    for item in summary.items where item.succeeded {
-                        if let s = item.summary {
-                            _ = try? await store.record(from: s, modelTierID: ComputeTier.studio.rawValue, strippedGPS: gps)
-                        }
-                    }
-                    await self.refreshHistory()
                 }
-                self.statusBanner = summary.cancelled
+                // The summary is complete even if some progress events are still on their way.
+                self.batchOutcomes = summary.items
+                self.batchCompletedCount = summary.items.count
+                await self.recordInHistory(summary, strippedGPS: gps)
+                let message = summary.cancelled
                     ? "Batch stopped (\(summary.succeededCount)/\(summary.totalItems) completed)."
                     : "Batch finished: \(summary.succeededCount)/\(summary.totalItems) succeeded."
+                self.statusBanner = message
+                self.batchNotice = BatchNotice(message: message, isError: false)
+            } catch is CancellationError {
+                self.batchNotice = BatchNotice(message: "Batch stopped.", isError: false)
             } catch {
-                if self.activeJobID == jobID {
-                    self.errorMessage = error.localizedDescription
-                }
+                self.errorMessage = error.localizedDescription
+                self.batchNotice = BatchNotice(message: error.localizedDescription, isError: true)
             }
         }
+    }
+
+    private func applyBatchEvent(_ event: BatchProgressEvent) {
+        switch event {
+        case .started(let total):
+            batchTotalCount = total
+        case .itemStarted(_, _, let url):
+            batchActiveItemName = url.lastPathComponent
+            completedTiles = 0
+        case .tileCompleted(_, _, let done, let total, let tileMs):
+            completedTiles = done
+            totalTiles = total
+            activeTileMs = tileMs
+        case .itemCompleted(let outcome):
+            guard !batchOutcomes.contains(where: { $0.index == outcome.index }) else { return }
+            batchOutcomes.append(outcome)
+            batchCompletedCount = batchOutcomes.count
+        }
+    }
+
+    private func recordInHistory(_ summary: BatchRunSummary, strippedGPS: Bool) async {
+        guard let historyStore else { return }
+        for item in summary.items where item.succeeded {
+            if let s = item.summary {
+                _ = try? await historyStore.record(from: s, modelTierID: ComputeTier.studio.rawValue, strippedGPS: strippedGPS)
+            }
+        }
+        await refreshHistory()
     }
 
     func toggleWatchFolder() {
@@ -1161,68 +1231,12 @@ final class StudioStore {
             isWatchingFolder = true
 
             let outDir = directory.appendingPathComponent("Upcello-Output", isDirectory: true)
+            let previousWatch = watchTask
             watchTask = Task { [weak self] in
+                await previousWatch?.value
                 for await incomingURL in stream {
                     guard let self, !Task.isCancelled else { break }
-
-                    // Wait cleanly if Studio or Batch is currently using the GPU inside this process
-                    while (self.isProcessing || self.isRunningBatch) && !Task.isCancelled {
-                        try? await Task.sleep(for: .milliseconds(250))
-                    }
-                    guard !Task.isCancelled else { break }
-
-                    // Resolve the Studio file again for each item in the watch folder
-                    guard let modelURL = self.studioURL else {
-                        self.watchLog.insert(
-                            WatchFolderLogEntry(
-                                timestamp: Date(),
-                                filename: incomingURL.lastPathComponent,
-                                message: "Skipped — Studio is not installed.",
-                                succeeded: false
-                            ),
-                            at: 0
-                        )
-                        continue
-                    }
-
-                    self.isRunningWatchItem = true
-                    let cfg = BatchUpscaleConfiguration(
-                        modelURL: modelURL,
-                        outputDirectory: outDir,
-                        scale: self.scale,
-                        creativity: self.creativity,
-                        format: self.batchFormatOverride,
-                        metadataPolicy: self.activeMetadataPolicy,
-                        forceStrip512MiB: false
-                    )
-                    let gps = self.stripGPS
-
-                    do {
-                        let summary = try await BatchQueueCoordinator.run(
-                            inputs: [incomingURL],
-                            config: cfg,
-                            hostKind: "UpcelloMac-Watch"
-                        )
-                        let ok = summary.succeededCount == 1
-                        let msg = ok
-                            ? "Upscaled → \(summary.items.first?.outputPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "output")"
-                            : (summary.items.first?.error ?? "Failed")
-                        self.watchLog.insert(
-                            WatchFolderLogEntry(timestamp: Date(), filename: incomingURL.lastPathComponent, message: msg, succeeded: ok),
-                            at: 0
-                        )
-                        if ok, let s = summary.items.first?.summary, let store = self.historyStore {
-                            _ = try? await store.record(from: s, modelTierID: ComputeTier.studio.rawValue, strippedGPS: gps)
-                            await self.refreshHistory()
-                        }
-                    } catch {
-                        self.watchLog.insert(
-                            WatchFolderLogEntry(timestamp: Date(), filename: incomingURL.lastPathComponent, message: error.localizedDescription, succeeded: false),
-                            at: 0
-                        )
-                    }
-                    self.isRunningWatchItem = false
-                    self.activeLeaseOwner = EngineHostLease.currentOwner()
+                    await self.processWatchedFile(incomingURL, outputDirectory: outDir)
                 }
             }
         } catch {
@@ -1231,12 +1245,85 @@ final class StudioStore {
     }
 
     func stopWatchFolder() {
+        if isRunningWatchItem { cancelInference() }
+        // Kept after cancelling, so quitting can wait for an image that is still stopping.
         watchTask?.cancel()
-        watchTask = nil
         folderWatcher?.stop()
         folderWatcher = nil
         isWatchingFolder = false
-        isRunningWatchItem = false
+    }
+
+    /// Upscales one new file. Waits its turn while this app or another Upcello process is using the engine.
+    private func processWatchedFile(_ url: URL, outputDirectory: URL) async {
+        var waitingEntryID: UUID?
+        defer { watchLog.removeAll { $0.id == waitingEntryID } }
+
+        while !Task.isCancelled {
+            if isAnyGPUWorkActive {
+                try? await Task.sleep(for: .milliseconds(250))
+                continue
+            }
+            // Resolve the Studio file again for each item in the watch folder
+            guard let modelURL = studioURL else {
+                logWatchedFile(url, "Skipped — Studio is not installed.", .failed)
+                return
+            }
+            let cfg = BatchUpscaleConfiguration(
+                modelURL: modelURL,
+                outputDirectory: outputDirectory,
+                scale: scale,
+                creativity: creativity,
+                format: batchFormatOverride,
+                metadataPolicy: activeMetadataPolicy,
+                forceStrip512MiB: false
+            )
+            let gps = stripGPS
+
+            // A separate task, so cancelling this image doesn't also stop watching the folder.
+            let jobID = beginJob(.watchItem)
+            let itemTask = Task { [engine] in
+                try await engine.runBatch([url], cfg, "UpcelloMac-Watch") { _ in }
+            }
+            watchItemTask = itemTask
+            let outcome = await withTaskCancellationHandler {
+                await itemTask.result
+            } onCancel: {
+                itemTask.cancel()
+            }
+            endJob(jobID)
+
+            switch outcome {
+            case .success(let summary):
+                if summary.succeededCount == 1 {
+                    let output = summary.items.first?.outputPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "output"
+                    logWatchedFile(url, "Upscaled → \(output)", .succeeded)
+                    await recordInHistory(summary, strippedGPS: gps)
+                } else if summary.cancelled {
+                    logWatchedFile(url, "Cancelled.", .cancelled)
+                } else {
+                    logWatchedFile(url, summary.items.first?.error ?? "Failed", .failed)
+                }
+                return
+            case .failure(EngineHostLeaseError.leaseBusy(let owner)):
+                if waitingEntryID == nil {
+                    waitingEntryID = logWatchedFile(url, "Waiting for \(owner?.hostKind ?? "another Upcello process") to finish…", .waiting)
+                }
+                try? await Task.sleep(for: watchRetryInterval)
+            case .failure(is CancellationError):
+                logWatchedFile(url, "Cancelled.", .cancelled)
+                return
+            case .failure(let error):
+                logWatchedFile(url, error.localizedDescription, .failed)
+                return
+            }
+        }
+    }
+
+    @discardableResult
+    private func logWatchedFile(_ url: URL, _ message: String, _ status: WatchFolderLogEntry.Status) -> UUID {
+        let entry = WatchFolderLogEntry(timestamp: Date(), filename: url.lastPathComponent, message: message, status: status)
+        watchLog.insert(entry, at: 0)
+        return entry.id
     }
 
     // MARK: - History Actions

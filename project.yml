@@ -441,6 +441,10 @@ targets:
     platform: macOS
     sources:
       - path: Tests/UpcelloCoreTests
+      # The Mac app's job handling, compiled in so it can be tested without launching the app.
+      - path: Sources/UpcelloMac/StudioEngineClient.swift
+      - path: Sources/UpcelloMac/StudioStore.swift
+      - path: Sources/UpcelloMac/UpcelloMacAppDelegate.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.patricedery.upcello.core.tests

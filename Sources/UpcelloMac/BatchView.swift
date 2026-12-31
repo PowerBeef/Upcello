@@ -80,6 +80,7 @@ struct BatchView: View {
                 Button {
                     store.batchInputs.removeAll()
                     store.batchOutcomes.removeAll()
+                    store.batchNotice = nil
                 } label: {
                     Text("Clear")
                         .upcelloType(.badge)
@@ -94,12 +95,13 @@ struct BatchView: View {
                 Button {
                     store.cancelInference()
                 } label: {
-                    Label("Stop Batch", systemImage: "stop.fill")
+                    Label(store.isCancelling ? "Stopping…" : "Stop Batch", systemImage: "stop.fill")
                         .upcelloType(.buttonLabel)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                 }
                 .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Status.critical, prominence: .primary))
+                .disabled(store.isCancelling)
                 .accessibilityIdentifier("batch_stopButton")
             } else {
                 Button {
@@ -242,6 +244,11 @@ struct BatchView: View {
                         accessibilityIdentifier: "batch_progressBar"
                     )
                 }
+            } else if let notice = store.batchNotice {
+                Text(notice.message)
+                    .upcelloType(.rowMeta)
+                    .foregroundStyle(notice.isError ? UpcelloTheme.Status.critical : UpcelloTheme.Text.secondary)
+                    .accessibilityIdentifier("batch_notice")
             }
 
             ScrollView {
@@ -364,7 +371,7 @@ struct BatchView: View {
                     ForEach(store.watchLog.prefix(4)) { entry in
                         HStack(spacing: 8) {
                             Circle()
-                                .fill(entry.succeeded ? UpcelloTheme.Status.healthy : UpcelloTheme.Status.critical)
+                                .fill(watchStatusTint(entry.status))
                                 .frame(width: 6, height: 6)
                             Text(entry.filename)
                                 .upcelloType(.rowMeta)
@@ -385,5 +392,14 @@ struct BatchView: View {
         }
         .padding(14)
         .upcelloGatedGlass(cornerRadius: UpcelloTheme.Radius.card)
+    }
+
+    private func watchStatusTint(_ status: WatchFolderLogEntry.Status) -> Color {
+        switch status {
+        case .waiting: UpcelloTheme.Brand.gold
+        case .succeeded: UpcelloTheme.Status.healthy
+        case .cancelled: UpcelloTheme.Text.tertiary
+        case .failed: UpcelloTheme.Status.critical
+        }
     }
 }

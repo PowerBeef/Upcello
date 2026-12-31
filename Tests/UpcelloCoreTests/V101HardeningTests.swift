@@ -510,7 +510,7 @@ struct Phase2DRuntimeIOAndPipelineTests {
         )
     }
 
-    private static func makeSyntheticSummary(
+    static func makeSyntheticSummary(
         inputURL: URL,
         outputURL: URL,
         gpuMs: Double = 42.0

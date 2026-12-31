@@ -328,12 +328,13 @@ struct StudioView: View {
                 Button {
                     store.cancelInference()
                 } label: {
-                    Label("Cancel", systemImage: "xmark")
+                    Label(store.isCancelling ? "Cancelling…" : "Cancel", systemImage: "xmark")
                         .upcelloType(.badge)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
                 }
                 .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Status.critical, prominence: .primary))
+                .disabled(store.isCancelling)
                 .accessibilityIdentifier("studio_cancelButton")
             } else if store.resultCGImage != nil {
                 Button {
@@ -559,12 +560,13 @@ struct StudioView: View {
                 Button {
                     store.cancelInference()
                 } label: {
-                    Label("Cancel", systemImage: "xmark")
+                    Label(store.isCancelling ? "Cancelling…" : "Cancel", systemImage: "xmark")
                         .upcelloType(.buttonLabel)
                         .padding(.horizontal, 15)
                         .padding(.vertical, 8)
                 }
                 .buttonStyle(LitButtonStyle(accent: UpcelloTheme.Status.critical, prominence: .primary))
+                .disabled(store.isCancelling)
                 .accessibilityIdentifier("studio_cancelButton")
                 .help("Cancel upscale (⌘.)")
             } else {

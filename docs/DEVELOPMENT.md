@@ -52,6 +52,7 @@ The [project configuration](../.codex/config.toml) uses the Apple Silicon Homebr
 | Mac model management UI | `UpcelloMacUITests/UpcelloMacSmokeUITests/test02_ResponsiveWindowSizeMatrix` in the `UpcelloMacUITests` Release scheme | Use local ad hoc signing for the XCTest runner. Check actual sizes in attachment names because the window manager may ignore a resize. |
 | iOS test changes | `./scripts/dev.sh ios-test-build` | Unsigned app and hosted/UI test bundles in `build/DerivedData-iOSTests`. No install or execution |
 | Selected Mac tests | `./scripts/dev.sh test -only-testing:UpcelloCoreTests/UpcelloCoreTests` | Fast owned-target overrides within Release. Quote function selectors ending in `()` |
+| Mac app jobs, cancelling and quitting | `./scripts/dev.sh test -only-testing:UpcelloCoreTests/MacJobLifecycleTests` | Drives the Mac app's `StudioStore` with a stand-in engine. Loads no model |
 | A finished test run | `./scripts/dev.sh results [bundle.xcresult]` | Passed, failed and skipped counts, failure messages and runtime warnings. Uses the newest bundle by default |
 | Shaders or runtime | `./scripts/dev.sh metal-check`, then `./scripts/dev.sh runtime-test` | Offline MSL 4.1 with warnings as errors, then SwiftPM tests including live kernel smoke on supported hardware |
 | Integrated changes | `./scripts/dev.sh check`, or `./scripts/dev.sh verify` to include quick first | Regeneration, shader compilation, runtime tests, CLI build, Mac core tests, generic iOS build, doctor and kernel smoke. No signing or upload |
